@@ -19,7 +19,13 @@ pub mod bench;
 pub mod ffi;
 
 use ffi::*;
-use metal2vulkan::bind::{BindShape, BindState, BindingPlan, BoundBuffer, Dispatch, DispatchCommands, StageTable, WriteSource};
+use metal2vulkan::bind::{
+    sampler_desc, BindShape, BindState, BindingPlan, BoundBuffer, BoundSampler, BoundTexture, Dispatch, DispatchCommands,
+    ImageSource, SamplerSource, StageTable, TextureFacts, WriteSource,
+};
+pub use metal2vulkan::bind::SamplerDescriptor;
+pub use metal2vulkan::metal as mtl;
+use metal2vulkan::metal::sampler::OpaqueBlackBorder;
 use metal2vulkan::cache::SpecializationKey;
 use metal2vulkan::device::{Device as M2vDevice, DeviceDescription, DevicePolicy};
 use metal2vulkan::library::Library as M2vLibrary;
@@ -131,7 +137,24 @@ impl Device {
         if raw.is_null() {
             return Err(format!("cannot create a {}x{} texture of format {}", desc.width, desc.height, desc.pixel_format).into());
         }
-        Ok(Texture(Rc::new(TextureInner { dev: self.0.clone(), raw, desc: desc.clone(), bytes_per_pixel: bpp })))
+        let mut facts = TextureFacts::new(
+            match desc.texture_type {
+                TextureType::D2 => mtl::TextureType::Type2D,
+                TextureType::D2Array => mtl::TextureType::Type2DArray,
+                TextureType::D3 => mtl::TextureType::Type3D,
+            },
+            mtl::PixelFormat::try_from(desc.pixel_format)?,
+        );
+        facts.usage = mtl::TextureUsage::try_from(desc.usage)?;
+        facts.array_length = desc.array_length.max(1);
+        facts.mipmap_level_count = desc.mipmap_level_count.max(1);
+        Ok(Texture(Rc::new(TextureInner { dev: self.0.clone(), raw, desc: desc.clone(), bytes_per_pixel: bpp, facts })))
+    }
+
+    /// `newSamplerStateWithDescriptor:`. The gallium sampler states are made on first use, one per way a plan uses
+    /// the sampler (comparison, integer border, the texture format it reads).
+    pub fn new_sampler_state(&self, desc: SamplerDescriptor) -> SamplerState {
+        SamplerState(Rc::new(SamplerInner { dev: self.0.clone(), desc, states: RefCell::new(HashMap::new()) }))
     }
 
     pub fn new_command_queue(&self) -> CommandQueue {
@@ -260,6 +283,7 @@ struct TextureInner {
     raw: *mut rg_texture,
     desc: TextureDescriptor,
     bytes_per_pixel: u32,
+    facts: TextureFacts,
 }
 
 impl Drop for TextureInner {
@@ -270,6 +294,76 @@ impl Drop for TextureInner {
 
 #[derive(Clone)]
 pub struct Texture(Rc<TextureInner>);
+
+impl PartialEq for Texture {
+    fn eq(&self, other: &Texture) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+type SamplerKey = (bool, bool, OpaqueBlackBorder, Option<vk::Format>);
+
+struct SamplerCso {
+    dev: Rc<DeviceInner>,
+    raw: *mut rg_sampler,
+}
+
+impl Drop for SamplerCso {
+    fn drop(&mut self) {
+        unsafe { rg_sampler_destroy(self.dev.raw, self.raw) }
+    }
+}
+
+struct SamplerInner {
+    dev: Rc<DeviceInner>,
+    desc: SamplerDescriptor,
+    states: RefCell<HashMap<SamplerKey, Rc<SamplerCso>>>,
+}
+
+/// MTLSamplerState
+#[derive(Clone)]
+pub struct SamplerState(Rc<SamplerInner>);
+
+impl SamplerState {
+    fn cso(&self, key: SamplerKey) -> Result<Rc<SamplerCso>> {
+        if let Some(c) = self.0.states.borrow().get(&key) {
+            return Ok(c.clone());
+        }
+        let (compare, integer, opaque_black, format) = key;
+        let v = sampler_desc(&self.0.dev.m2v, &self.0.desc, compare, integer, opaque_black, format)?;
+        let d = rg_sampler_desc {
+            mag_filter: v.mag_filter.as_raw(),
+            min_filter: v.min_filter.as_raw(),
+            mipmap_mode: v.mipmap_mode.as_raw(),
+            address: [v.address_mode_u.as_raw(), v.address_mode_v.as_raw(), v.address_mode_w.as_raw()],
+            lod_bias: v.mip_lod_bias,
+            min_lod: v.min_lod,
+            max_lod: v.max_lod,
+            max_anisotropy: v.max_anisotropy.unwrap_or(0.0),
+            compare: v.compare.map(|c| c.as_raw()).unwrap_or(-1),
+            border_color: v.border_color.as_raw(),
+            reduction: v.reduction.as_raw(),
+            unnormalized: (!self.0.desc.normalized_coordinates) as u32,
+        };
+        let raw = unsafe { rg_sampler_create(self.0.dev.raw, &d) };
+        if raw.is_null() {
+            return Err("gallium could not make the sampler state".into());
+        }
+        let c = Rc::new(SamplerCso { dev: self.0.dev.clone(), raw });
+        self.0.states.borrow_mut().insert(key, c.clone());
+        Ok(c)
+    }
+}
+
+/// What a plan's descriptor write reads, by Metal slot.
+#[derive(Clone, Debug)]
+enum Source {
+    Buffer { slot: u32, inline: bool },
+    Texture { slot: u32, level: i32 },
+    Image { slot: u32, level: u32 },
+    Sampler { slot: u32, key: SamplerKey },
+    Combined { tex: u32, level: i32, smp: u32, key: SamplerKey },
+}
 
 impl Texture {
     pub fn descriptor(&self) -> &TextureDescriptor {
@@ -357,7 +451,7 @@ struct PlanEntry {
     plan: BindingPlan,
     bindings: Vec<rg_binding>,
     /// Per binding: the Metal buffer slot it reads and whether that is the slot's inline bytes.
-    sources: Vec<(u32, bool)>,
+    sources: Vec<Source>,
     states: RefCell<HashMap<SpecializationKey, Rc<ComputeState>>>,
 }
 
@@ -395,26 +489,57 @@ impl ComputePipelineState {
             return Err("this binding shape needs a pipeline variant (not handled yet)".into());
         }
         let (mut bindings, mut sources) = (Vec::new(), Vec::new());
-        let (mut ssbo, mut cbuf) = (0u32, 1u32);
+        // gallium slots: SSBOs, constant buffers (0 is the push constants), sampler views and sampler states (one
+        // numbering, so a combined image sampler takes the same index in both), shader images
+        let (mut ssbo, mut cbuf, mut tex, mut img) = (0u32, 1u32, 0u32, 0u32);
+        let next = |n: &mut u32| {
+            *n += 1;
+            *n - 1
+        };
+        let level_of = |l: Option<u32>| l.map(|l| l as i32).unwrap_or(-1);
         for w in &plan.descriptors {
-            let (slot, inline) = match &w.source {
-                WriteSource::Buffer { slot } if slot.class == SlotClass::Buffer => (slot.index, false),
-                WriteSource::InlineBytes { slot } if slot.class == SlotClass::Buffer => (slot.index, true),
-                other => return Err(format!("set {} binding {}: {other:?} (not handled yet)", w.set, w.binding).into()),
+            let not_yet = || -> Error { format!("set {} binding {}: {:?} (not handled yet)", w.set, w.binding, w.source).into() };
+            let (kind, uniform, index, source) = match &w.source {
+                WriteSource::Buffer { slot, .. } | WriteSource::InlineBytes { slot, .. } if slot.class == SlotClass::Buffer => {
+                    let inline = matches!(w.source, WriteSource::InlineBytes { .. });
+                    let uniform = w.ty == vk::DescriptorType::UNIFORM_BUFFER;
+                    if inline && !uniform {
+                        return Err(format!("setBytes at slot {} as a storage buffer (not handled yet)", slot.index).into());
+                    }
+                    let index = if uniform { next(&mut cbuf) } else { next(&mut ssbo) };
+                    (RG_BIND_BUFFER, uniform, index, Source::Buffer { slot: slot.index, inline })
+                }
+                WriteSource::Texture { slot, view, .. } if w.ty == vk::DescriptorType::STORAGE_IMAGE => {
+                    (RG_BIND_IMAGE, false, next(&mut img), Source::Image { slot: slot.index, level: view.level.unwrap_or(0) })
+                }
+                WriteSource::Texture { slot, view, .. } if w.ty == vk::DescriptorType::SAMPLED_IMAGE => {
+                    (RG_BIND_TEXTURE, false, next(&mut tex), Source::Texture { slot: slot.index, level: level_of(view.level) })
+                }
+                WriteSource::Sampler { slot, compare, integer, opaque_black, .. } => (
+                    RG_BIND_SAMPLER,
+                    false,
+                    next(&mut tex),
+                    Source::Sampler { slot: slot.index, key: (*compare, *integer, *opaque_black, None) },
+                ),
+                WriteSource::CombinedImageSampler {
+                    image: ImageSource::Texture { slot: ts, view, .. },
+                    sampler: SamplerSource::Slot { slot: ss, compare, integer, opaque_black, .. },
+                    ..
+                } => (
+                    RG_BIND_COMBINED,
+                    false,
+                    next(&mut tex),
+                    Source::Combined {
+                        tex: ts.index,
+                        level: level_of(view.level),
+                        smp: ss.index,
+                        key: (*compare, *integer, *opaque_black, Some(view.format)),
+                    },
+                ),
+                _ => return Err(not_yet()),
             };
-            let uniform = w.ty == vk::DescriptorType::UNIFORM_BUFFER;
-            if inline && !uniform {
-                return Err(format!("setBytes at slot {slot} as a storage buffer (not handled yet)").into());
-            }
-            let index = if uniform {
-                cbuf += 1;
-                cbuf - 1
-            } else {
-                ssbo += 1;
-                ssbo - 1
-            };
-            bindings.push(rg_binding { set: w.set, binding: w.binding, index, uniform });
-            sources.push((slot, inline));
+            bindings.push(rg_binding { set: w.set, binding: w.binding, index, uniform, kind });
+            sources.push(source);
         }
         let entry = Rc::new(PlanEntry { plan, bindings, sources, states: RefCell::new(HashMap::new()) });
         self.0.plans.borrow_mut().insert(shape.clone(), entry.clone());
@@ -506,8 +631,12 @@ impl CommandBuffer {
             s.forget_applied();
             dev.ctx_owner.set(s.id);
         }
-        let fresh = !s.bound.is_empty() || !s.table.threadgroup_lengths.is_empty() || s.pso.is_some();
-        ComputeCommandEncoder { cb: self, s, fresh, set_slots: 0, set_tg: 0, set_pso: false }
+        let fresh = !s.bound.is_empty()
+            || !s.textures.is_empty()
+            || !s.samplers.is_empty()
+            || !s.table.threadgroup_lengths.is_empty()
+            || s.pso.is_some();
+        ComputeCommandEncoder { cb: self, s, fresh, set_slots: 0, set_tg: 0, set_tex: 0, set_smp: 0, set_pso: false }
     }
 
     /// `blitCommandEncoder`: buffer copies and fills (textures come with M5).
@@ -585,6 +714,8 @@ struct EncState {
     pso: Option<ComputePipelineState>,
     table: StageTable,
     bound: BTreeMap<u32, Bound>,
+    textures: BTreeMap<u32, Texture>,
+    samplers: BTreeMap<u32, SamplerState>,
     /// bumped by every bind that can change the plan or the instantiation (not by new setBytes contents)
     gen: u64,
     shape: Option<(u64, BindShape)>,
@@ -594,6 +725,9 @@ struct EncState {
     applied_state: Option<Rc<ComputeState>>,
     applied_ssbo: Vec<Option<(Buffer, u64, u64)>>,
     applied_cbuf: Vec<AppliedCbuf>,
+    applied_tex: Vec<Option<(Texture, i32)>>,
+    applied_img: Vec<Option<(Texture, u32)>>,
+    applied_smp: Vec<Option<Rc<SamplerCso>>>,
     push: Vec<u8>,
 }
 
@@ -604,6 +738,8 @@ impl EncState {
             pso: None,
             table: StageTable::default(),
             bound: BTreeMap::new(),
+            textures: BTreeMap::new(),
+            samplers: BTreeMap::new(),
             gen: 1,
             shape: None,
             plan: None,
@@ -611,6 +747,9 @@ impl EncState {
             applied_state: None,
             applied_ssbo: Vec::new(),
             applied_cbuf: Vec::new(),
+            applied_tex: Vec::new(),
+            applied_img: Vec::new(),
+            applied_smp: Vec::new(),
             push: Vec::new(),
         }
     }
@@ -618,6 +757,9 @@ impl EncState {
         self.applied_state = None;
         self.applied_ssbo.clear();
         self.applied_cbuf.clear();
+        self.applied_tex.clear();
+        self.applied_img.clear();
+        self.applied_smp.clear();
         self.push.clear();
     }
 }
@@ -629,6 +771,8 @@ pub struct ComputeCommandEncoder<'a> {
     fresh: bool,
     set_slots: u64,
     set_tg: u64,
+    set_tex: u64,
+    set_smp: u64,
     set_pso: bool,
 }
 
@@ -686,6 +830,30 @@ impl ComputeCommandEncoder<'_> {
         s.gen += 1;
     }
 
+    /// `setTexture:atIndex:`
+    pub fn set_texture(&mut self, texture: &Texture, index: u32) {
+        self.set_tex |= 1u64 << (index & 63);
+        let s = &mut self.s;
+        if s.textures.get(&index) == Some(texture) {
+            return;
+        }
+        s.table.textures.insert(index, BoundTexture::Texture { facts: texture.0.facts, resource_id: None });
+        s.textures.insert(index, texture.clone());
+        s.gen += 1;
+    }
+
+    /// `setSamplerState:atIndex:`
+    pub fn set_sampler_state(&mut self, sampler: &SamplerState, index: u32) {
+        self.set_smp |= 1u64 << (index & 63);
+        let s = &mut self.s;
+        if s.samplers.get(&index).is_some_and(|x| Rc::ptr_eq(&x.0, &sampler.0)) {
+            return;
+        }
+        s.table.samplers.insert(index, BoundSampler::new(sampler.0.desc));
+        s.samplers.insert(index, sampler.clone());
+        s.gen += 1;
+    }
+
     pub fn set_threadgroup_memory_length(&mut self, length: u32, index: u32) {
         self.set_tg |= 1u64 << (index & 63);
         let s = &mut self.s;
@@ -709,6 +877,19 @@ impl ComputeCommandEncoder<'_> {
         let stale: Vec<u32> = s.table.threadgroup_lengths.keys().copied().filter(|i| tg & (1u64 << (i & 63)) == 0).collect();
         for i in stale {
             s.table.threadgroup_lengths.remove(&i);
+            s.gen += 1;
+        }
+        let (tm, sm) = (self.set_tex, self.set_smp);
+        let stale: Vec<u32> = s.textures.keys().copied().filter(|i| tm & (1u64 << (i & 63)) == 0).collect();
+        for i in stale {
+            s.textures.remove(&i);
+            s.table.textures.remove(&i);
+            s.gen += 1;
+        }
+        let stale: Vec<u32> = s.samplers.keys().copied().filter(|i| sm & (1u64 << (i & 63)) == 0).collect();
+        for i in stale {
+            s.samplers.remove(&i);
+            s.table.samplers.remove(&i);
             s.gen += 1;
         }
         if !self.set_pso {
@@ -743,6 +924,69 @@ impl ComputeCommandEncoder<'_> {
         }
     }
 
+}
+
+/// A texture, image or sampler binding: sent to gallium when it differs from what gallium holds.
+#[allow(clippy::too_many_arguments)]
+fn apply_texture_binding(
+    dev: *mut rg_device,
+    b: &rg_binding,
+    source: &Source,
+    textures: &BTreeMap<u32, Texture>,
+    samplers: &BTreeMap<u32, SamplerState>,
+    applied_tex: &mut Vec<Option<(Texture, i32)>>,
+    applied_img: &mut Vec<Option<(Texture, u32)>>,
+    applied_smp: &mut Vec<Option<Rc<SamplerCso>>>,
+) -> Result<()> {
+        let idx = b.index as usize;
+        let texture = |slot: u32| -> Result<Texture> {
+            match textures.get(&slot) {
+                Some(t) => Ok(t.clone()),
+                None => Err(format!("the kernel reads texture slot {slot}, which is unbound").into()),
+            }
+        };
+        let sampler = |slot: u32| -> Result<SamplerState> {
+            match samplers.get(&slot) {
+                Some(t) => Ok(t.clone()),
+                None => Err(format!("the kernel uses sampler slot {slot}, which is unbound").into()),
+            }
+        };
+        let (view, smp) = match source {
+            Source::Texture { slot, level } => (Some((texture(*slot)?, *level)), None),
+            Source::Combined { tex, level, smp, key } => (Some((texture(*tex)?, *level)), Some(sampler(*smp)?.cso(*key)?)),
+            Source::Sampler { slot, key } => (None, Some(sampler(*slot)?.cso(*key)?)),
+            Source::Image { slot, level } => {
+                let t = texture(*slot)?;
+                if applied_img.len() <= idx {
+                    applied_img.resize(idx + 1, None);
+                }
+                if applied_img[idx].as_ref() != Some(&(t.clone(), *level)) {
+                    unsafe { rg_set_image(dev, b.index, t.0.raw, *level) };
+                    applied_img[idx] = Some((t, *level));
+                }
+                return Ok(());
+            }
+            Source::Buffer { .. } => unreachable!(),
+        };
+        if let Some((t, level)) = view {
+            if applied_tex.len() <= idx {
+                applied_tex.resize(idx + 1, None);
+            }
+            if applied_tex[idx].as_ref() != Some(&(t.clone(), level)) {
+                unsafe { rg_set_texture(dev, b.index, t.0.raw, level) };
+                applied_tex[idx] = Some((t, level));
+            }
+        }
+        if let Some(c) = smp {
+            if applied_smp.len() <= idx {
+                applied_smp.resize(idx + 1, None);
+            }
+            if !applied_smp[idx].as_ref().is_some_and(|a| Rc::ptr_eq(a, &c)) {
+                unsafe { rg_set_sampler(dev, b.index, c.raw) };
+                applied_smp[idx] = Some(c);
+            }
+        }
+        Ok(())
 }
 
 impl EncState {
@@ -817,7 +1061,22 @@ impl EncState {
 
         // bindings: only what changed goes to gallium
         for (i, b) in plan.bindings.iter().enumerate() {
-            let (slot, inline) = plan.sources[i];
+            let (slot, inline) = match &plan.sources[i] {
+                Source::Buffer { slot, inline } => (*slot, *inline),
+                other => {
+                    apply_texture_binding(
+                        dev,
+                        b,
+                        other,
+                        &self.textures,
+                        &self.samplers,
+                        &mut self.applied_tex,
+                        &mut self.applied_img,
+                        &mut self.applied_smp,
+                    )?;
+                    continue;
+                }
+            };
             let (offset, range) = last.ranges[i];
             match (self.bound.get(&slot), inline) {
                 (Some(Bound::Bytes(bytes)), true) => {

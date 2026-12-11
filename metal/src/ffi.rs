@@ -32,6 +32,35 @@ pub struct rg_binding {
     pub binding: u32,
     pub index: u32,
     pub uniform: bool,
+    pub kind: u32,
+}
+
+pub const RG_BIND_BUFFER: u32 = 0;
+pub const RG_BIND_TEXTURE: u32 = 1;
+pub const RG_BIND_SAMPLER: u32 = 2;
+pub const RG_BIND_IMAGE: u32 = 3;
+pub const RG_BIND_COMBINED: u32 = 4;
+
+#[repr(C)]
+pub struct rg_sampler {
+    _p: [u8; 0],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct rg_sampler_desc {
+    pub mag_filter: i32,
+    pub min_filter: i32,
+    pub mipmap_mode: i32,
+    pub address: [i32; 3],
+    pub lod_bias: f32,
+    pub min_lod: f32,
+    pub max_lod: f32,
+    pub max_anisotropy: f32,
+    pub compare: i32,
+    pub border_color: i32,
+    pub reduction: i32,
+    pub unnormalized: u32,
 }
 
 #[repr(C)]
@@ -120,6 +149,12 @@ extern "C" {
         dst_level: u32,
         dst_origin: *const u32,
     );
+
+    pub fn rg_sampler_create(dev: *mut rg_device, desc: *const rg_sampler_desc) -> *mut rg_sampler;
+    pub fn rg_sampler_destroy(dev: *mut rg_device, smp: *mut rg_sampler);
+    pub fn rg_set_texture(dev: *mut rg_device, index: u32, tex: *mut rg_texture, level: i32);
+    pub fn rg_set_sampler(dev: *mut rg_device, index: u32, smp: *mut rg_sampler);
+    pub fn rg_set_image(dev: *mut rg_device, index: u32, tex: *mut rg_texture, level: u32);
 
     pub fn rg_flush(dev: *mut rg_device) -> *mut rg_fence;
     pub fn rg_fence_wait(dev: *mut rg_device, fence: *mut rg_fence, timeout_ns: u64) -> bool;

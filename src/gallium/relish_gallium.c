@@ -20,6 +20,7 @@
 #include "util/macros.h"
 #include "util/format/u_format.h"
 #include "util/u_inlines.h"
+#include "util/u_sampler.h"
 #include "util/u_math.h"
 #include "util/xmlconfig.h"
 
@@ -62,9 +63,17 @@ struct rg_fence {
    struct pipe_fence_handle *fence;
 };
 
+#define RG_MAX_VIEW_LEVELS 16
+
 struct rg_texture {
    struct pipe_resource *res;
    uint32_t type;
+   /* sampled views, made on first use: [0] every level, [1 + i] level i alone */
+   struct pipe_sampler_view *views[1 + RG_MAX_VIEW_LEVELS];
+};
+
+struct rg_sampler {
+   void *cso;
 };
 
 rg_device *
@@ -159,6 +168,7 @@ rg_buffer_destroy(rg_device *dev, rg_buffer *buf)
 struct lower_data {
    const rg_binding *bindings;
    uint32_t n;
+   bool failed;
 };
 
 /* vulkan_resource_index(set, binding, array) -> (gallium index + array, 0); reindex adds; load_vulkan_descriptor passes
@@ -190,6 +200,91 @@ lower_vk_resources(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    case nir_intrinsic_load_vulkan_descriptor:
       nir_def_replace(&intr->def, intr->src[0].ssa);
       return true;
+   default:
+      return false;
+   }
+}
+
+static const rg_binding *
+find_binding(const struct lower_data *ld, const nir_variable *var)
+{
+   for (unsigned i = 0; i < ld->n; i++)
+      if (ld->bindings[i].set == var->data.descriptor_set && ld->bindings[i].binding == var->data.binding)
+         return &ld->bindings[i];
+   return NULL;
+}
+
+/* the gallium index of a texture, sampler or image deref: the binding's index plus a constant array index */
+static bool
+deref_index(const struct lower_data *ld, nir_deref_instr *deref, const rg_binding **out, unsigned *index)
+{
+   unsigned offset = 0;
+   if (deref->deref_type == nir_deref_type_array) {
+      if (!nir_src_is_const(deref->arr.index))
+         return false; /* dynamic indexing of texture arrays: not yet */
+      offset = nir_src_as_uint(deref->arr.index);
+   }
+   nir_variable *var = nir_deref_instr_get_variable(deref);
+   const rg_binding *bd = var ? find_binding(ld, var) : NULL;
+   if (!bd)
+      return false;
+   *out = bd;
+   *index = bd->index + offset;
+   return true;
+}
+
+/* texture/sampler derefs -> texture_index/sampler_index; image_deref_* -> image_* with a constant index */
+static bool
+lower_textures(nir_builder *b, nir_instr *instr, void *data)
+{
+   struct lower_data *ld = data;
+   if (instr->type == nir_instr_type_tex) {
+      nir_tex_instr *tex = nir_instr_as_tex(instr);
+      bool progress = false;
+      for (int i = 0; i < (int)tex->num_srcs; i++) {
+         nir_tex_src_type type = tex->src[i].src_type;
+         if (type != nir_tex_src_texture_deref && type != nir_tex_src_sampler_deref)
+            continue;
+         const rg_binding *bd;
+         unsigned index;
+         if (!deref_index(ld, nir_src_as_deref(tex->src[i].src), &bd, &index)) {
+            ld->failed = true;
+            continue;
+         }
+         if (type == nir_tex_src_texture_deref) {
+            tex->texture_index = index;
+            if (bd->kind == RG_BIND_COMBINED)
+               tex->sampler_index = index;
+         } else {
+            tex->sampler_index = index;
+         }
+         nir_tex_instr_remove_src(tex, i);
+         i--;
+         progress = true;
+      }
+      return progress;
+   }
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   switch (intr->intrinsic) {
+   case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+   case nir_intrinsic_image_deref_size:
+   case nir_intrinsic_image_deref_samples:
+   case nir_intrinsic_image_deref_levels: {
+      const rg_binding *bd;
+      unsigned index;
+      if (!deref_index(ld, nir_src_as_deref(intr->src[0]), &bd, &index)) {
+         ld->failed = true;
+         return false;
+      }
+      b->cursor = nir_before_instr(instr);
+      nir_rewrite_image_intrinsic(intr, nir_imm_int(b, index), false);
+      return true;
+   }
    default:
       return false;
    }
@@ -247,7 +342,7 @@ rg_compute_create(rg_device *dev, const uint32_t *words, uint32_t nwords, const 
    if (!nir)
       return NULL;
 
-   struct lower_data ld = {bindings, nbindings};
+   struct lower_data ld = {bindings, nbindings, false};
    NIR_PASS(_, nir, nir_lower_variable_initializers, nir_var_function_temp);
    NIR_PASS(_, nir, nir_lower_returns);
    NIR_PASS(_, nir, nir_inline_functions);
@@ -259,6 +354,14 @@ rg_compute_create(rg_device *dev, const uint32_t *words, uint32_t nwords, const 
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
    NIR_PASS(_, nir, nir_lower_memcpy);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_vk_resources, nir_metadata_control_flow, &ld);
+   NIR_PASS(_, nir, nir_shader_instructions_pass, lower_textures, nir_metadata_control_flow, &ld);
+   if (ld.failed) {
+      fprintf(stderr, "relish_gallium: a texture, sampler or image the shader uses has no binding (or is indexed "
+                      "dynamically)\n");
+      ralloc_free(nir);
+      return NULL;
+   }
+   NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_uniform | nir_var_image, NULL);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ubo | nir_var_mem_ssbo, nir_address_format_32bit_index_offset);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const, nir_address_format_32bit_offset);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_push_constants, nir_metadata_control_flow, NULL);
@@ -270,15 +373,28 @@ rg_compute_create(rg_device *dev, const uint32_t *words, uint32_t nwords, const 
    NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp | nir_var_shader_temp, NULL);
    NIR_PASS(_, nir, nir_opt_dce);
 
-   unsigned ssbo = 0, cb = 1;
+   unsigned ssbo = 0, cb = 1, tex = 0, img = 0;
    for (uint32_t i = 0; i < nbindings; i++) {
-      if (bindings[i].uniform)
-         cb = MAX2(cb, bindings[i].index + 1);
-      else
-         ssbo = MAX2(ssbo, bindings[i].index + 1);
+      switch (bindings[i].kind) {
+      case RG_BIND_BUFFER:
+         if (bindings[i].uniform)
+            cb = MAX2(cb, bindings[i].index + 1);
+         else
+            ssbo = MAX2(ssbo, bindings[i].index + 1);
+         break;
+      case RG_BIND_IMAGE:
+         img = MAX2(img, bindings[i].index + 1);
+         break;
+      default:
+         tex = MAX2(tex, bindings[i].index + 1);
+         break;
+      }
    }
    nir->info.num_ssbos = ssbo;
    nir->info.num_ubos = cb;
+   nir->info.num_textures = tex;
+   nir->info.num_images = img;
+   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
    if (getenv("RG_PRINT_NIR"))
       nir_print_shader(nir, stdout);
 
@@ -446,6 +562,8 @@ rg_texture_destroy(rg_device *dev, rg_texture *tex)
 {
    if (!tex)
       return;
+   for (unsigned i = 0; i < ARRAY_SIZE(tex->views); i++)
+      pipe_sampler_view_release_ptr(&tex->views[i]);
    pipe_resource_reference(&tex->res, NULL);
    free(tex);
 }
@@ -498,6 +616,121 @@ rg_copy_texture(rg_device *dev, rg_texture *src, uint32_t src_slice, uint32_t sr
    unsigned dz = dst->type == RG_TEX_3D ? dst_origin[2] : dst_slice;
    dev->ctx->resource_copy_region(dev->ctx, dst->res, dst_level, dst_origin[0], dst_origin[1], dz, src->res, src_level,
                                   &box);
+}
+
+rg_sampler *
+rg_sampler_create(rg_device *dev, const rg_sampler_desc *d)
+{
+   static const unsigned wrap[] = {PIPE_TEX_WRAP_REPEAT, PIPE_TEX_WRAP_MIRROR_REPEAT, PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+                                   PIPE_TEX_WRAP_CLAMP_TO_BORDER, PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE};
+   struct pipe_sampler_state st = {0};
+   for (unsigned a = 0; a < 3; a++) {
+      unsigned w = d->address[a] >= 0 && d->address[a] < 5 ? wrap[d->address[a]] : PIPE_TEX_WRAP_CLAMP_TO_EDGE;
+      if (a == 0)
+         st.wrap_s = w;
+      else if (a == 1)
+         st.wrap_t = w;
+      else
+         st.wrap_r = w;
+   }
+   st.mag_img_filter = d->mag_filter == 1 ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST;
+   st.min_img_filter = d->min_filter == 1 ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST;
+   st.min_mip_filter = d->mipmap_mode == 1 ? PIPE_TEX_MIPFILTER_LINEAR : PIPE_TEX_MIPFILTER_NEAREST;
+   st.lod_bias = d->lod_bias;
+   st.min_lod = d->min_lod;
+   st.max_lod = d->max_lod;
+   st.max_anisotropy = d->max_anisotropy > 1 ? MIN2((unsigned)d->max_anisotropy, 16) : 0;
+   if (d->compare >= 0) {
+      st.compare_mode = PIPE_TEX_COMPARE_R_TO_TEXTURE;
+      st.compare_func = d->compare & 7; /* VkCompareOp and PIPE_FUNC_x share their order */
+   }
+   st.unnormalized_coords = d->unnormalized != 0;
+   st.reduction_mode = d->reduction & 3;
+   /* VkBorderColor: FLOAT/INT x TRANSPARENT_BLACK, OPAQUE_BLACK, OPAQUE_WHITE */
+   st.border_color_is_integer = d->border_color & 1;
+   float one = 1.0f;
+   uint32_t ione = 1;
+   switch (d->border_color >> 1) {
+   case 1: /* opaque black */
+      if (st.border_color_is_integer)
+         st.border_color.ui[3] = ione;
+      else
+         st.border_color.f[3] = one;
+      break;
+   case 2: /* opaque white */
+      for (unsigned c = 0; c < 4; c++) {
+         if (st.border_color_is_integer)
+            st.border_color.ui[c] = ione;
+         else
+            st.border_color.f[c] = one;
+      }
+      break;
+   default:
+      break;
+   }
+   rg_sampler *smp = calloc(1, sizeof(*smp));
+   smp->cso = dev->ctx->create_sampler_state(dev->ctx, &st);
+   if (!smp->cso) {
+      free(smp);
+      return NULL;
+   }
+   return smp;
+}
+
+void
+rg_sampler_destroy(rg_device *dev, rg_sampler *smp)
+{
+   if (!smp)
+      return;
+   dev->ctx->delete_sampler_state(dev->ctx, smp->cso);
+   free(smp);
+}
+
+static struct pipe_sampler_view *
+texture_view(rg_device *dev, rg_texture *tex, int32_t level)
+{
+   unsigned slot = level < 0 ? 0 : 1 + MIN2((unsigned)level, RG_MAX_VIEW_LEVELS - 1);
+   if (!tex->views[slot]) {
+      struct pipe_sampler_view templ;
+      u_sampler_view_default_template(&templ, tex->res, tex->res->format);
+      if (level >= 0) {
+         templ.u.tex.first_level = level;
+         templ.u.tex.last_level = level;
+      }
+      tex->views[slot] = dev->ctx->create_sampler_view(dev->ctx, tex->res, &templ);
+   }
+   return tex->views[slot];
+}
+
+void
+rg_set_texture(rg_device *dev, uint32_t index, rg_texture *tex, int32_t level)
+{
+   struct pipe_sampler_view *view = tex ? texture_view(dev, tex, level) : NULL;
+   dev->ctx->set_sampler_views(dev->ctx, MESA_SHADER_COMPUTE, index, 1, 0, &view);
+}
+
+void
+rg_set_sampler(rg_device *dev, uint32_t index, rg_sampler *smp)
+{
+   void *cso = smp ? smp->cso : NULL;
+   dev->ctx->bind_sampler_states(dev->ctx, MESA_SHADER_COMPUTE, index, 1, &cso);
+}
+
+void
+rg_set_image(rg_device *dev, uint32_t index, rg_texture *tex, uint32_t level)
+{
+   struct pipe_image_view iv = {0};
+   if (tex) {
+      iv.resource = tex->res;
+      iv.format = tex->res->format;
+      iv.access = PIPE_IMAGE_ACCESS_READ_WRITE;
+      iv.shader_access = PIPE_IMAGE_ACCESS_READ_WRITE;
+      iv.u.tex.level = level;
+      iv.u.tex.first_layer = 0;
+      iv.u.tex.last_layer = tex->res->target == PIPE_TEXTURE_3D ? u_minify(tex->res->depth0, level) - 1
+                                                                 : tex->res->array_size - 1;
+   }
+   dev->ctx->set_shader_images(dev->ctx, MESA_SHADER_COMPUTE, index, 1, 0, &iv);
 }
 
 rg_fence *

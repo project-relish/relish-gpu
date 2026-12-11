@@ -25,11 +25,34 @@ enum { RG_USAGE_SHADER_READ = 1, RG_USAGE_SHADER_WRITE = 2, RG_USAGE_RENDER_TARG
 
 /* One binding of a pipeline's Vulkan layout: set/binding -> a gallium SSBO (uniform = false) or constant buffer (true)
  * index. Constant buffer 0 is reserved for push constants. */
+enum rg_binding_kind {
+   RG_BIND_BUFFER = 0,   /* SSBO, or constant buffer when `uniform` */
+   RG_BIND_TEXTURE = 1,  /* sampled image: sampler view `index` */
+   RG_BIND_SAMPLER = 2,  /* sampler state `index` */
+   RG_BIND_IMAGE = 3,    /* storage image: shader image `index` */
+   RG_BIND_COMBINED = 4, /* combined image sampler: sampler view and sampler state `index` */
+};
+
 typedef struct rg_binding {
    uint32_t set, binding;
    uint32_t index;
    bool uniform;
+   uint32_t kind;
 } rg_binding;
+
+/* A sampler: Vulkan sampler values (VkFilter, VkSamplerMipmapMode, VkSamplerAddressMode, VkBorderColor,
+ * VkSamplerReductionMode), as metal2vulkan derives them from an MTLSamplerDescriptor. compare < 0: none. */
+typedef struct rg_sampler_desc {
+   int32_t mag_filter, min_filter, mipmap_mode;
+   int32_t address[3];
+   float lod_bias, min_lod, max_lod;
+   float max_anisotropy; /* 0: off */
+   int32_t compare;
+   int32_t border_color;
+   int32_t reduction;
+   uint32_t unnormalized;
+} rg_sampler_desc;
+typedef struct rg_sampler rg_sampler;
 
 typedef struct rg_spec {
    uint32_t id, size;
@@ -72,6 +95,14 @@ void rg_texture_read(rg_device *dev, rg_texture *tex, uint32_t level, uint32_t s
 void rg_copy_texture(rg_device *dev, rg_texture *src, uint32_t src_slice, uint32_t src_level, const uint32_t src_origin[3],
                      const uint32_t size[3], rg_texture *dst, uint32_t dst_slice, uint32_t dst_level,
                      const uint32_t dst_origin[3]);
+
+rg_sampler *rg_sampler_create(rg_device *dev, const rg_sampler_desc *desc);
+void rg_sampler_destroy(rg_device *dev, rg_sampler *smp);
+
+/* Compute bindings for textures. level < 0: every level (a sampled view); a storage image is one level. */
+void rg_set_texture(rg_device *dev, uint32_t index, rg_texture *tex, int32_t level);
+void rg_set_sampler(rg_device *dev, uint32_t index, rg_sampler *smp);
+void rg_set_image(rg_device *dev, uint32_t index, rg_texture *tex, uint32_t level);
 
 /* Blit encoder work on buffers (the a6xx 2D engine; freedreno falls back to the CPU only for what it cannot do).
  * Ordered with dispatches on the same context by freedreno's resource tracking. */

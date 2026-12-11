@@ -1,0 +1,10 @@
+EXC_BAD_ACCESS KERN_INVALID_ADDRESS at 0x000000000000004c
+  relish-metalbench-release+0x2ce494  fd6_check_valid_format(fd_resource*, pipe_format) (in relish-metalbench-release) + 20
+  relish-metalbench-release+0x2cea84  fd6_validate_format(fd_context*, fd_resource*, pipe_format) (in relish-metalbench-release) + 60
+  relish-metalbench-release+0x2d31ec  void fd6_set_sampler_views<(chip)6>(pipe_context*, mesa_shader_stage, unsigned int, unsigned int, unsigned int, pipe_sampler_view**) (in relish-metalbench-release) + 100
+  relish-metalbench-release+0x3b08  rg_set_texture (in relish-metalbench-release) + 208
+  relish-metalbench-release+0x3dfb3c  _RNvMsi_CsgeiowiqB4Qz_12relish_metalNtB5_8EncState8dispatch (in relish-metalbench-release) + 6376
+  relish-metalbench-release+0x3dcca4  _RNvMsh_CsgeiowiqB4Qz_12relish_metalNtB5_21ComputeCommandEncoder3run (in relish-metalbench-release) + 5420
+  relish-metalbench-release+0x3ecb9c  _RNvNtCsgeiowiqB4Qz_12relish_metal5bench8selftest (in relish-metalbench-release) + 28940
+  relish-metalbench-release+0x3f7c44  relish_metal_main (in relish-metalbench-release) + 1076
+  dyld+0x31d7c  start

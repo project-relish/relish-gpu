@@ -27,3 +27,22 @@ kernel void fillb(device uint *out [[buffer(0)]], constant uint &base [[buffer(1
 {
     out[id] = base + id;
 }
+
+// M5: textures in kernels -- read(), write(), and sample() with a runtime sampler
+kernel void texread(texture2d<float, access::read> t [[texture(0)]], device float4 *out [[buffer(0)]],
+                    uint2 gid [[thread_position_in_grid]])
+{
+    out[gid.y * t.get_width() + gid.x] = t.read(gid);
+}
+
+kernel void texwrite(texture2d<float, access::write> t [[texture(0)]], uint2 gid [[thread_position_in_grid]])
+{
+    t.write(float4(float(gid.x) / 255.0, float(gid.y) / 255.0, 0.25, 1.0), gid);
+}
+
+kernel void texsample(texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], device float4 *out [[buffer(0)]],
+                      uint2 gid [[thread_position_in_grid]])
+{
+    float2 uv = (float2(gid) + 0.5) / float2(t.get_width(), t.get_height());
+    out[gid.y * t.get_width() + gid.x] = t.sample(s, uv);
+}

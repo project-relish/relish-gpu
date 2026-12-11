@@ -6,7 +6,7 @@
 use std::ffi::{c_char, c_int, CStr};
 use std::time::Instant;
 
-use crate::{pixel_format as pf, Buffer, CommandBufferStatus, Device, Library, Region, Result, TextureDescriptor, TextureType};
+use crate::{pixel_format as pf, SamplerDescriptor, USAGE_SHADER_READ, USAGE_SHADER_WRITE, Buffer, CommandBufferStatus, Device, Library, Region, Result, TextureDescriptor, TextureType};
 
 fn u32s(b: &Buffer) -> Vec<u32> {
     b.as_slice().chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
@@ -311,6 +311,63 @@ fn selftest(dev: &Device, lib: &Library) -> Result<bool> {
         }
     }
     report("texcopy", good, total, t.elapsed().as_secs_f64() * 1e3);
+
+    // kernels on textures: read() of an RGBA8 texture into floats, write() into one, sample() with a nearest sampler
+    let (w, h) = (40u32, 24u32);
+    let src = dev.new_texture(&TextureDescriptor::new_2d(pf::RGBA8_UNORM, w, h, false))?;
+    let data = texels(pf::RGBA8_UNORM, w, h, 5);
+    src.replace_region(Region::new_2d(0, 0, w, h), 0, 0, &data, w * 4, 0)?;
+    let unorm = |b: u8| b as f32 / 255.0;
+    let close = |a: f32, b: f32| (a - b).abs() <= 1e-6;
+    for (name, kernel) in [("texread", "texread"), ("texsample", "texsample")] {
+        let t = Instant::now();
+        let pso = dev.new_compute_pipeline_state(lib, kernel)?;
+        let out = dev.new_buffer((w * h * 16) as u64)?;
+        let smp = dev.new_sampler_state(SamplerDescriptor::new());
+        let mut cb = queue.command_buffer();
+        let mut enc = cb.compute_command_encoder();
+        enc.set_compute_pipeline_state(&pso);
+        enc.set_texture(&src, 0);
+        enc.set_sampler_state(&smp, 0);
+        enc.set_buffer(&out, 0, 0);
+        enc.dispatch_threads([w, h, 1], [8, 8, 1]);
+        enc.end_encoding();
+        cb.commit();
+        cb.wait_until_completed();
+        if let Some(e) = cb.error() {
+            return Err(format!("{name}: {e}").into());
+        }
+        let got = f32s(&out);
+        let good = (0..(w * h * 4) as usize).filter(|&i| close(got[i], unorm(data[i]))).count();
+        report(name, good, (w * h * 4) as usize, t.elapsed().as_secs_f64() * 1e3);
+    }
+    let t = Instant::now();
+    let pso = dev.new_compute_pipeline_state(lib, "texwrite")?;
+    let mut d = TextureDescriptor::new_2d(pf::RGBA8_UNORM, w, h, false);
+    d.usage = USAGE_SHADER_READ | USAGE_SHADER_WRITE;
+    let dst = dev.new_texture(&d)?;
+    let mut cb = queue.command_buffer();
+    let mut enc = cb.compute_command_encoder();
+    enc.set_compute_pipeline_state(&pso);
+    enc.set_texture(&dst, 0);
+    enc.dispatch_threads([w, h, 1], [8, 8, 1]);
+    enc.end_encoding();
+    cb.commit();
+    cb.wait_until_completed();
+    if let Some(e) = cb.error() {
+        return Err(format!("texwrite: {e}").into());
+    }
+    let mut back = vec![0u8; (w * h * 4) as usize];
+    dst.get_bytes(&mut back, w * 4, 0, Region::new_2d(0, 0, w, h), 0, 0)?;
+    let mut good = 0;
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let p = &back[(y * w as usize + x) * 4..][..4];
+            // 0.25 * 255 = 63.75: 64 by round-to-nearest
+            good += (p[0] as usize == x && p[1] as usize == y && p[2] == 64 && p[3] == 255) as usize;
+        }
+    }
+    report("texwrite", good, (w * h) as usize, t.elapsed().as_secs_f64() * 1e3);
     Ok(all)
 }
 

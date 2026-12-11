@@ -1,0 +1,13 @@
+diff -ruN a/src/gallium/drivers/freedreno/a6xx/fd6_texture.cc b/src/gallium/drivers/freedreno/a6xx/fd6_texture.cc
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_texture.cc	2026-12-11 09:59:19.752004454 +0000
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_texture.cc	2026-12-11 09:59:19.761004454 +0000
+@@ -580,7 +580,8 @@
+       return;
+ 
+    for (unsigned i = 0; i < nr; i++) {
+-      struct fd6_pipe_sampler_view *so = fd6_pipe_sampler_view(views[i + start]);
++      /* views[] holds the nr views for slots start..start+nr-1 (as fd_set_sampler_views reads it) */
++      struct fd6_pipe_sampler_view *so = fd6_pipe_sampler_view(views[i]);
+ 
+       if (!so)
+          continue;

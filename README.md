@@ -67,6 +67,9 @@ fine in userland, and the driver as a whole is then LGPL-3.0 if we link it. Noth
   32 BOs; its two hash tables are only built then (was: created, filled and destroyed for every submit)
 - `patches/mesa/0010-freedreno-ring-heap-spares.patch`: idle command-ring BOs kept whole (up to 16) and handed out again
   instead of freed and re-suballocated for every batch
+- `patches/mesa/0011-freedreno-a6xx-sampler-views-start-index.patch`: fd6_set_sampler_views read `views[i + start]`
+  where the array holds the views from `start` on: any bind at a non-zero first slot read past the array (crash).
+  A Mesa bug; worth sending upstream
 - `FD_DARWIN_STATS=1`: per-method call counts and time of the darwin backend, printed at exit
 - `tools/symbolize-profile.sh`: the kernel profiler's report (`kern.sweet_profile`) symbolized with the Mac's binary
 - `metal/` (Rust, `relish-metal`): the Metal-shaped API (Device, Library, ComputePipelineState, Buffer, CommandQueue,
@@ -77,12 +80,16 @@ fine in userland, and the driver as a whole is then LGPL-3.0 if we link it. Noth
   engine), range-checked like Metal's validation; texture blits come with textures (M5)
 - M5 groundwork, textures: `Texture` (2D, 2D array, 3D; mipmaps; 16 MTLPixelFormats mapped to gallium formats in
   relish_gallium.c), `replace_region` / `get_bytes` through gallium transfers (they wait for GPU work on the texture),
-  and the blit encoder's `copy_from_texture`. Shader access to textures and render passes come next
+  and the blit encoder's `copy_from_texture`. Kernels on textures: `set_texture` / `set_sampler_state` and
+  `SamplerState` (metal2vulkan's sampler mapping -> gallium sampler states, one per way a plan uses it); the plan's
+  sampled images, storage images, samplers and combined image samplers become gallium sampler views, shader images
+  and sampler states, and relish_gallium.c lowers the shader's texture/sampler/image derefs to those slots. Render
+  passes come next
 - `src/gallium/relish_gallium.{h,c}`: the C interface it drives (buffers, SPIR-V compute states, bindings, dispatch,
   buffer copy/fill, flush/fence), M3's lowering
 - `tools/m4/relish_metalbench.c` + `metal/src/bench.rs`: self-test (fill, saxpy with setBytes, reverse64, fillb, blit copy, blit fill,
   dispatch -> blit -> dispatch ordering in one command buffer, texture round trips per format and mip, array and 3D
-  textures, texture copies) and
+  textures, texture copies, kernels that read(), write() and sample() textures) and
   the metalbench loop; `patches/mesa/0007-relish-metalbench-target.patch` adds the target
 - `build-m4.sh`: kernels.air, the Rust library for arm64e (cargo +1.98.0 -Z build-std), and
   `out/relish-metalbench-release`
