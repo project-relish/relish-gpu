@@ -1,0 +1,132 @@
+diff -ruN a/src/freedreno/drm/freedreno_bo_heap.c b/src/freedreno/drm/freedreno_bo_heap.c
+--- a/src/freedreno/drm/freedreno_bo_heap.c	2026-12-11 09:46:04.772004075 +0000
++++ b/src/freedreno/drm/freedreno_bo_heap.c	2026-12-11 09:46:04.786004075 +0000
+@@ -36,6 +36,7 @@
+    heap->flags = flags;
+    simple_mtx_init(&heap->lock, mtx_plain);
+    list_inithead(&heap->freelist);
++   list_inithead(&heap->spares);
+ 
+    /* Note that util_vma_heap_init doesn't like offset==0, so we shift the
+     * entire range by one block size (see block_idx()):
+@@ -182,6 +183,28 @@
+    return s->heap->blocks[block_idx(s)];
+ }
+ 
++#define HEAP_MAX_SPARES 16
++
++/* An idle BO kept for reuse: its fences done, its range and its block reference kept. */
++static void
++sa_spare(struct fd_bo *bo)
++{
++   struct sa_bo *s = to_sa_bo(bo);
++
++   simple_mtx_assert_locked(&s->heap->lock);
++
++   fd_bo_fini_fences(bo);
++   bo->nr_fences = 0;
++   bo->max_fences = 1;
++   bo->fences = &bo->_inline_fence;
++
++   fd_alloc_log(bo, FD_ALLOC_NONE, FD_ALLOC_HEAP);
++
++   list_del(&bo->node);
++   list_addtail(&bo->node, &s->heap->spares);
++   s->heap->nr_spares++;
++}
++
+ static void
+ heap_clean(struct fd_bo_heap *heap, bool idle)
+ {
+@@ -190,11 +213,58 @@
+       /* It might be nice if we could keep freelist sorted by fence # */
+       if (idle && !sa_idle(bo))
+          break;
+-      sa_release(bo);
++      if (idle && heap->flags == RING_FLAGS && heap->nr_spares < HEAP_MAX_SPARES)
++         sa_spare(bo);
++      else
++         sa_release(bo);
++   }
++   if (!idle) {
++      foreach_bo_safe (bo, &heap->spares)
++         sa_release(bo);
++      heap->nr_spares = 0;
+    }
+    simple_mtx_unlock(&heap->lock);
+ }
+ 
++/* A spare of exactly this size, made a new BO, or NULL. */
++static struct fd_bo *
++heap_reuse(struct fd_bo_heap *heap, uint32_t size, uint32_t flags)
++{
++   struct sa_bo *s = NULL;
++
++   simple_mtx_lock(&heap->lock);
++   foreach_bo (bo, &heap->spares) {
++      if (bo->size == size) {
++         list_del(&bo->node);
++         heap->nr_spares--;
++         s = to_sa_bo(bo);
++         break;
++      }
++   }
++   simple_mtx_unlock(&heap->lock);
++   if (!s)
++      return NULL;
++
++   struct fd_bo *bo = &s->base;
++   void *map = bo->map;
++
++   /* as fd_bo_heap_alloc() makes a new one: */
++   memset(bo, 0, sizeof(*bo));
++   bo->size = size;
++   bo->funcs = &heap_bo_funcs;
++   bo->handle = 1; /* dummy handle to make fd_bo_init_common() happy */
++   bo->alloc_flags = flags;
++   bo->map = map;
++
++   fd_bo_init_common(bo, heap->dev);
++
++   bo->handle = FD_BO_SUBALLOC_HANDLE;
++
++   fd_alloc_log(bo, FD_ALLOC_HEAP, FD_ALLOC_ACTIVE);
++
++   return bo;
++}
++
+ struct fd_bo *
+ fd_bo_heap_alloc(struct fd_bo_heap *heap, uint32_t size, uint32_t flags)
+ {
+@@ -207,6 +277,12 @@
+ 
+    size = align(size, SUBALLOC_ALIGNMENT);
+ 
++   if (heap->nr_spares) {
++      struct fd_bo *bo = heap_reuse(heap, size, flags);
++      if (bo)
++         return bo;
++   }
++
+    simple_mtx_lock(&heap->lock);
+    /* Allocate larger buffers from the bottom, and smaller buffers from top
+     * to help limit fragmentation:
+diff -ruN a/src/freedreno/drm/freedreno_priv.h b/src/freedreno/drm/freedreno_priv.h
+--- a/src/freedreno/drm/freedreno_priv.h	2026-12-11 09:46:04.770004075 +0000
++++ b/src/freedreno/drm/freedreno_priv.h	2026-12-11 09:46:04.786004075 +0000
+@@ -166,6 +166,15 @@
+    struct list_head freelist;
+ 
+    /**
++    * Idle ring BOs kept whole for reuse (Project Relish): a submit allocates its
++    * command rings from the ring heap and frees them when idle, so instead of
++    * returning the range to the vma heap and freeing the object, keep a few of
++    * each size and hand them back out (ring heap only).
++    */
++   struct list_head spares;
++   unsigned nr_spares;
++
++   /**
+     * The backing buffers.  Maximum total heap size is:
+     *   FD_BO_HEAP_BLOCK_SIZE * ARRAY_SIZE(heap->blocks)
+     */

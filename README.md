@@ -18,7 +18,8 @@ a barrier) translated by metal2vulkan, through spirv_to_nir and gallium freedren
 **M4 compute frontend running 2026-12-11**: `relish-metal` (Rust) on gallium passes its self-test, and against today's stack
 (metalbench) on the same loop: 100 dispatches per command buffer 17.8 µs encode / 46 µs commit / 39,833 dispatches/s
 (was 60.7 / 637 / 12,449, 3.2×); 1 per command buffer 82.6 µs encode / 46 µs commit / 39 µs wait / 5,782/s (was
-158 / 288 / 268 / 1,175, 4.9×). Blit encoder (buffer copies and fills) passes copy, fill and dispatch→blit→dispatch ordering; latest 100-per-buffer run 14.4 µs encode, 45,964 dispatches/s (3.7×). Next: freedreno's per-batch cost (most of the 1-per-buffer encode).
+158 / 288 / 268 / 1,175, 4.9×). Blit encoder (buffer copies and fills) passes copy, fill and dispatch→blit→dispatch ordering; latest 100-per-buffer run 14.4 µs encode, 45,964 dispatches/s (3.7×). Per-batch tuning (patches 0008-0010): 1 dispatch per command buffer now 68.1 µs encode / 33.8 µs commit / 6,926/s
+(5.9× today's stack); 100 per buffer 13-18 µs encode, 40-49k dispatches/s over three runs (it varies run to run).
 
 ## M1: freedreno's drm layer on Darwin
 
@@ -62,6 +63,10 @@ fine in userland, and the driver as a whole is then LGPL-3.0 if we link it. Noth
 - `patches/mesa/0008-freedreno-u_trace-flush-only-when-tracing.patch`: freedreno queued an (empty) u_trace flush record
   to the trace thread for every batch with tracing off: a calloc and a thread wakeup per submit (1 dispatch per flush:
   flush 44 -> 34.5 µs, 6,653 -> 7,011/s). Worth sending upstream
+- `patches/mesa/0009-freedreno-submit-bo-tables-lazy.patch`: a submit's BO lookups by linear scan until it holds more than
+  32 BOs; its two hash tables are only built then (was: created, filled and destroyed for every submit)
+- `patches/mesa/0010-freedreno-ring-heap-spares.patch`: idle command-ring BOs kept whole (up to 16) and handed out again
+  instead of freed and re-suballocated for every batch
 - `FD_DARWIN_STATS=1`: per-method call counts and time of the darwin backend, printed at exit
 - `tools/symbolize-profile.sh`: the kernel profiler's report (`kern.sweet_profile`) symbolized with the Mac's binary
 - `metal/` (Rust, `relish-metal`): the Metal-shaped API (Device, Library, ComputePipelineState, Buffer, CommandQueue,

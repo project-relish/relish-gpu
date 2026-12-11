@@ -56,3 +56,8 @@ Next, as freedreno patches, each measured on its own:
 3. compute-only batches: skip the sysmem render prep that only draws need (keep the state restore: the GPU is shared
    with WindowServer's Turnip contexts, so state is not preserved between our submits)
 4. see whether the fence wait spins (fd_pipe_fence_finish samples while the GPU runs): wait in the kernel instead
+
+Done: 1 = patch 0010, 2 = patch 0009. 3: already so upstream (fd6_emit_sysmem_prep returns before the draw-only setup
+for nondraw batches; what remains is the state restore, which stays). 4: no spin. The "wait" samples are freedreno's
+deferred submit: submits are held for merging and the kernel Submit runs when the fence is first waited on, so the
+fence wait carries the flush_submit_list + Submit cost, and darwin_wait_kfence sleeps in the kernel.

@@ -1,0 +1,117 @@
+diff -ruN a/src/freedreno/drm/freedreno_ringbuffer_sp.c b/src/freedreno/drm/freedreno_ringbuffer_sp.c
+--- a/src/freedreno/drm/freedreno_ringbuffer_sp.c	2026-12-11 09:45:21.188004054 +0000
++++ b/src/freedreno/drm/freedreno_ringbuffer_sp.c	2026-12-11 09:45:21.197004054 +0000
+@@ -35,6 +35,39 @@
+                       enum fd_ringbuffer_flags flags);
+ 
+ 
++/* A submit usually holds a few dozen BOs: find them with a linear scan, and build the hash table only once the submit
++ * outgrows that (Project Relish: creating and destroying two hash tables per submit, and hashing every BO into them,
++ * was ~10% of the CPU of a one-dispatch submit). */
++#define SP_LINEAR_MAX 32
++
++static inline int
++sp_lookup(struct hash_table *table, struct fd_bo **arr, uint32_t n, struct fd_bo *bo)
++{
++   if (!table) {
++      for (uint32_t i = 0; i < n; i++)
++         if (arr[i] == bo)
++            return (int)i;
++      return -1;
++   }
++   struct hash_entry *entry = _mesa_hash_table_search(table, bo);
++   return entry ? (int)(uintptr_t)entry->data : -1;
++}
++
++/* after appending arr[idx] = bo (n entries now) */
++static inline void
++sp_insert(struct hash_table **table, struct fd_bo **arr, uint32_t n, struct fd_bo *bo, uint32_t idx)
++{
++   if (!*table) {
++      if (n <= SP_LINEAR_MAX)
++         return;
++      *table = _mesa_pointer_hash_table_create(NULL);
++      for (uint32_t i = 0; i < n; i++)
++         _mesa_hash_table_insert(*table, arr[i], (void *)(uintptr_t)i);
++      return;
++   }
++   _mesa_hash_table_insert(*table, bo, (void *)(uintptr_t)idx);
++}
++
+ static inline bool
+ check_append_suballoc_bo(struct fd_submit_sp *submit, struct fd_bo *bo, bool check)
+ {
+@@ -42,21 +75,14 @@
+ 
+    if (unlikely((idx >= submit->nr_suballoc_bos) ||
+        (submit->suballoc_bos[idx] != bo))) {
+-      uint32_t hash = _mesa_hash_pointer(bo);
+-      struct hash_entry *entry;
+-
+-      entry = _mesa_hash_table_search_pre_hashed(
+-            submit->suballoc_bo_table, hash, bo);
+-      if (entry) {
+-         /* found */
+-         idx = (uint32_t)(uintptr_t)entry->data;
++      int found = sp_lookup(submit->suballoc_bo_table, submit->suballoc_bos, submit->nr_suballoc_bos, bo);
++      if (found >= 0) {
++         idx = (uint32_t)found;
+       } else if (unlikely(check)) {
+          return false;
+       } else {
+          idx = APPEND(submit, suballoc_bos, fd_bo_ref(bo));
+-
+-         _mesa_hash_table_insert_pre_hashed(
+-               submit->suballoc_bo_table, hash, bo, (void *)(uintptr_t)idx);
++         sp_insert(&submit->suballoc_bo_table, submit->suballoc_bos, submit->nr_suballoc_bos, bo, idx);
+       }
+       bo->idx = idx;
+    }
+@@ -86,20 +112,14 @@
+    uint32_t idx = READ_ONCE(bo->idx);
+ 
+    if (unlikely((idx >= submit->nr_bos) || (submit->bos[idx] != bo))) {
+-      uint32_t hash = _mesa_hash_pointer(bo);
+-      struct hash_entry *entry;
+-
+-      entry = _mesa_hash_table_search_pre_hashed(submit->bo_table, hash, bo);
+-      if (entry) {
+-         /* found */
+-         idx = (uint32_t)(uintptr_t)entry->data;
++      int found = sp_lookup(submit->bo_table, submit->bos, submit->nr_bos, bo);
++      if (found >= 0) {
++         idx = (uint32_t)found;
+       } else if (unlikely(check)) {
+          return ~0;
+       } else {
+          idx = APPEND(submit, bos, fd_bo_ref(bo));
+-
+-         _mesa_hash_table_insert_pre_hashed(submit->bo_table, hash, bo,
+-                                            (void *)(uintptr_t)idx);
++         sp_insert(&submit->bo_table, submit->bos, submit->nr_bos, bo, idx);
+       }
+       bo->idx = idx;
+    }
+@@ -434,8 +454,10 @@
+    if (fd_submit->suballoc_ring)
+       fd_ringbuffer_del(fd_submit->suballoc_ring);
+ 
+-   _mesa_hash_table_destroy(fd_submit->bo_table, NULL);
+-   _mesa_hash_table_destroy(fd_submit->suballoc_bo_table, NULL);
++   if (fd_submit->bo_table)
++      _mesa_hash_table_destroy(fd_submit->bo_table, NULL);
++   if (fd_submit->suballoc_bo_table)
++      _mesa_hash_table_destroy(fd_submit->suballoc_bo_table, NULL);
+ 
+    // TODO it would be nice to have a way to assert() if all
+    // rb's haven't been free'd back to the slab, because that is
+@@ -466,8 +488,7 @@
+    struct fd_submit_sp *fd_submit = calloc(1, sizeof(*fd_submit));
+    struct fd_submit *submit;
+ 
+-   fd_submit->bo_table = _mesa_pointer_hash_table_create(NULL);
+-   fd_submit->suballoc_bo_table = _mesa_pointer_hash_table_create(NULL);
++   /* bo_table and suballoc_bo_table: created only for a submit with many BOs (sp_insert) */
+ 
+    slab_create_child(&fd_submit->ring_pool, &pipe->ring_pool);
+ 
