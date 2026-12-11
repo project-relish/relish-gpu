@@ -20,8 +20,15 @@
 - M2  gallium freedreno screen on the darwin backend, built for macOS arm64 (-Dgallium-drivers=freedreno
       -Dfreedreno-kmds=darwin). Test: pipe_screen create, resource_create, a compute shader built with nir_builder
       fills a buffer (launch_grid), map and check. First real GPU work through gallium.
-- M3  AIR -> NIR for compute kernels (Rust, on metal2vulkan-air's typed IR, through a small C shim over
-      nir_builder). Test: real metallib compute kernels, results compared with the current stack.
+      DONE 2026-12-11 (relish-m2test: PASS, 4096/4096; needed driconf options, the glsl type singleton, and a u_trace
+      fence fix for non-futex platforms).
+- M3  Metal compute kernels through gallium, shaders via metal2vulkan's AIR -> SPIR-V and Mesa's spirv_to_nir (the
+      same path lavapipe uses for Vulkan on gallium). metal2vulkan already handles Metal's semantics (argument tables,
+      precision, refusals) and its binding plan; the native driver's CPU win is in the API layers, not the one-time
+      shader translation, so a direct AIR -> NIR front end is later and optional. m3prep (Rust, on the Mac) writes a
+      bundle per kernel (SPIR-V, set/binding -> Metal buffer slot, push constants, specialization, group counts);
+      m3run (on the phone) lowers it to gallium's model and checks the results.
+      DONE 2026-12-11 (fill, saxpy, reverse64: PASS).
 - M4  Metal state tracker, compute + blit: MTLDevice/queue/command buffer/compute + blit encoders/buffers/textures
       on pipe_context. Test tool runs Metal compute programs on it.
 - M5  Render: render pipelines (vertex/fragment AIR -> NIR), render encoders, IOSurface textures, drawables.

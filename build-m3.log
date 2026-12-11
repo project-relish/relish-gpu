@@ -1,0 +1,3 @@
+relish-m3prep: fill: 404 SPIR-V words, 1 bindings, 1 regions -> /Users/coreycusick/Documents/Codex/2026-11-06/ok/work/relish/relish-gpu/out/m3
+relish-m3prep: saxpy: 729 SPIR-V words, 3 bindings, 1 regions -> /Users/coreycusick/Documents/Codex/2026-11-06/ok/work/relish/relish-gpu/out/m3
+relish-m3prep: reverse64: 555 SPIR-V words, 1 bindings, 1 regions -> /Users/coreycusick/Documents/Codex/2026-11-06/ok/work/relish/relish-gpu/out/m3

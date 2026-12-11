@@ -1,0 +1,6 @@
+m2test: creating the screen
+m2test: screen FD640 / freedreno
+m2test: compiling the compute shader (4096 invocations, 64 per group)
+m2test: dispatched and waited: done, 15.393 ms
+m2test: 4096/4096 values written by the shader (first 0xcafe0000)
+m2test: PASS

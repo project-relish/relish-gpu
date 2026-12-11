@@ -1,0 +1,21 @@
+diff -ruN a/src/util/perf/u_trace.c b/src/util/perf/u_trace.c
+--- a/src/util/perf/u_trace.c	2026-12-11 08:45:34.129002344 +0000
++++ b/src/util/perf/u_trace.c	2026-12-11 08:45:34.139002344 +0000
+@@ -96,6 +96,7 @@
+ 
+    u_trace_fini(ut);
+ 
++   util_queue_fence_destroy(&flush->fence);
+    free(flush);
+ }
+ 
+@@ -1095,6 +1096,9 @@
+ {
+ 
+    struct u_trace_flush *flush = calloc(1, sizeof(struct u_trace_flush));
++   /* A zeroed fence is "signalled" only in the futex implementation; where there is no futex (macOS, Project Relish)
++    * util_queue_add_job() asserts on it. Initialize it as every other util_queue job does. */
++   util_queue_fence_init(&flush->fence);
+    flush->flush_data = flush_data;
+    flush->free_flush_data = free_data;
+    flush->frame_nr = frame_nr;

@@ -42,7 +42,7 @@ DRM=$MESA_SRC/src/freedreno/drm
 cp "$DRM/freedreno_device.c" "$OUT/drm/freedreno_device.c"
 patch -s -p4 -d "$OUT/drm" < "$here/patches/mesa/0001-freedreno-drm-darwin-device.patch"
 
-EXTRA="-I$here/compat -I$DRM -I$here/src/freedreno/drm/darwin -I$ABI_DIR -I$MESA_SRC/src/freedreno/drm \
+EXTRA="-I$here/src/freedreno/drm/darwin/compat -I$DRM -I$here/src/freedreno/drm/darwin -I$ABI_DIR -I$MESA_SRC/src/freedreno/drm \
  -DHAVE_FREEDRENO_DARWIN=1 -DFD_BO_NO_HARDPIN=1 -Wno-error=missing-prototypes"
 objs=
 for f in "$DRM/freedreno_bo.c" "$DRM/freedreno_bo_cache.c" "$DRM/freedreno_bo_heap.c" "$OUT/drm/freedreno_device.c" \

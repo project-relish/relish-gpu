@@ -1,0 +1,13 @@
+# M3 prep (runs on the Mac): a Metal compute kernel -> metal2vulkan (AIR -> SPIR-V + binding plan + dispatch) -> a bundle
+# that tools/m3run.c runs on the phone through gallium freedreno. Copyright 2026 Project Relish. SPDX-License-Identifier: MIT
+[package]
+name = "relish-m3prep"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+metal2vulkan = { path = "../../../metal-work/metal2vulkan/crates/metal2vulkan" }
+
+[workspace]

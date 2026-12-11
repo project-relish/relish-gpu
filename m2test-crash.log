@@ -1,0 +1,11 @@
+EXC_CRASH 
+  libsystem_kernel.dylib+0x9650  __pthread_kill
+  libsystem_pthread.dylib+0x6960  pthread_kill
+  libsystem_c.dylib+0x7b480  abort
+  libsystem_c.dylib+0x7a6c8  __assert_rtn
+  relish-m2test+0x3ce504  util_queue_add_job_locked.cold.2 (in relish-m2test) (u_queue.c:0)
+  relish-m2test+0x1ecd2c  util_queue_add_job_locked (in relish-m2test) (u_queue.c:590)
+  relish-m2test+0x1e1f08  u_trace_context_process (in relish-m2test) (u_trace.c:808)
+  relish-m2test+0x2232f0  fd_context_flush (in relish-m2test) (freedreno_context.c:133)
+  relish-m2test+0x1c84  main (in relish-m2test) (m2test.c:110)
+  dyld+0x31d7c  start

@@ -1,0 +1,17 @@
+diff -ruN a/src/gallium/targets/relish/meson.build b/src/gallium/targets/relish/meson.build
+--- a/src/gallium/targets/relish/meson.build	2026-12-11 08:51:31.430002514 +0000
++++ b/src/gallium/targets/relish/meson.build	2026-12-11 08:51:31.431002514 +0000
+@@ -9,3 +9,13 @@
+   dependencies : [driver_freedreno, idep_nir, idep_mesautil, dep_thread],
+   install : false,
+ )
++
++# M3: a Metal kernel translated by metal2vulkan (a bundle from relish-gpu/m3prep) through spirv_to_nir and gallium
++relish_m3run = executable(
++  'relish-m3run',
++  ['m3run.c', 'relish_renderonly.c'],
++  include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_gallium_drivers, inc_freedreno],
++  link_with : [libgallium],
++  dependencies : [driver_freedreno, idep_nir, idep_vtn, idep_mesautil, dep_thread],
++  install : false,
++)

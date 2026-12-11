@@ -1,0 +1,91 @@
+diff -ruN a/meson.build b/meson.build
+--- a/meson.build	2026-12-11 08:39:11.715002162 +0000
++++ b/meson.build	2026-12-11 08:39:11.724002162 +0000
+@@ -986,6 +986,7 @@
+ 
+ with_gfx_compute = [
+   with_tools.contains('freedreno'),
++  with_gallium_freedreno and freedreno_kmds.contains('darwin'),   # Project Relish: the full NIR + gallium aux for relish-gpu
+   with_any_opengl,
+   with_any_vk,
+   with_clc,
+diff -ruN a/src/freedreno/drm/meson.build b/src/freedreno/drm/meson.build
+--- a/src/freedreno/drm/meson.build	2026-12-11 08:34:06.427002016 +0000
++++ b/src/freedreno/drm/meson.build	2026-12-11 08:34:19.441002022 +0000
+@@ -45,7 +45,22 @@
+   'msm/msm_ringbuffer.c',
+   'msm/msm_ringbuffer_sp.c',
+ )
+-libfreedreno_drm_files += libfreedreno_drm_msm_files
++if not freedreno_kmds.contains('darwin')
++  libfreedreno_drm_files += libfreedreno_drm_msm_files
++endif
++
++libfreedreno_drm_darwin_files = files(
++  'darwin/darwin_bo.c',
++  'darwin/darwin_device.c',
++  'darwin/darwin_pipe.c',
++  'darwin/darwin_priv.h',
++)
++if freedreno_kmds.contains('darwin')
++  libfreedreno_drm_files += libfreedreno_drm_darwin_files
++  libfreedreno_drm_flags += '-DHAVE_FREEDRENO_DARWIN=1'
++  libfreedreno_drm_includes += include_directories(get_option('tu-darwin-abi-dir'), is_system : false)
++  libfreedreno_drm_deps += dependency('appleframeworks', modules : ['IOKit', 'CoreFoundation'])
++endif
+ 
+ libfreedreno_drm_virtio_files = files(
+   'virtio/virtio_bo.c',
+diff -ruN a/src/freedreno/meson.build b/src/freedreno/meson.build
+--- a/src/freedreno/meson.build	2026-12-11 08:34:06.423002016 +0000
++++ b/src/freedreno/meson.build	2026-12-11 08:34:19.441002022 +0000
+@@ -2,6 +2,11 @@
+ # SPDX-License-Identifier: MIT
+ 
+ inc_freedreno = include_directories(['.', './registers', './registers/adreno', './common'])
++# Darwin (Project Relish): freedreno's drm layer and gallium driver on the NativeAdreno IOKit client; no libdrm, so a
++# stand-in xf86drm.h (drm/darwin/compat) for the few drm calls the common code names
++if freedreno_kmds.contains('darwin')
++  inc_freedreno = include_directories(['.', './registers', './registers/adreno', './common', './drm/darwin/compat'])
++endif
+ inc_freedreno_rnn = include_directories('rnn')
+ 
+ rnn_src_path = dir_source_root + '/src/freedreno/registers'
+@@ -22,7 +27,7 @@
+ subdir('ir3')
+ subdir('fdl')
+ 
+-if system_has_kms_drm
++if system_has_kms_drm or freedreno_kmds.contains('darwin')
+   subdir('drm')
+ endif
+ 
+diff -ruN a/src/gallium/meson.build b/src/gallium/meson.build
+--- a/src/gallium/meson.build	2026-12-11 08:34:06.430002016 +0000
++++ b/src/gallium/meson.build	2026-12-11 08:34:19.441002022 +0000
+@@ -209,6 +209,10 @@
+ else
+   driver_d3d12 = declare_dependency()
+ endif
++# Project Relish: gallium freedreno test tools on the Darwin backend (relish-gpu tools/)
++if with_gallium_freedreno and freedreno_kmds.contains('darwin')
++  subdir('targets/relish')
++endif
+ if with_gallium_rusticl
+   subdir('frontends/rusticl')
+   subdir('targets/rusticl')
+diff -ruN a/src/gallium/targets/relish/meson.build b/src/gallium/targets/relish/meson.build
+--- a/src/gallium/targets/relish/meson.build	1970-01-01 00:00:00.000000000 +0000
++++ b/src/gallium/targets/relish/meson.build	2026-12-11 08:39:11.724002162 +0000
+@@ -0,0 +1,11 @@
++# Project Relish (relish-gpu): test tools for gallium freedreno on the Darwin (NativeAdreno) backend.
++# m2test.c is copied here from relish-gpu/tools by build-m2.sh. SPDX-License-Identifier: MIT
++relish_m2test = executable(
++  'relish-m2test',
++  'm2test.c',
++  'relish_renderonly.c',
++  include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_gallium_drivers, inc_freedreno],
++  link_with : [libgallium],
++  dependencies : [driver_freedreno, idep_nir, idep_mesautil, dep_thread],
++  install : false,
++)

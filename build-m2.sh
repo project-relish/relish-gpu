@@ -1,0 +1,80 @@
+#!/bin/sh
+# M2: gallium freedreno on the Darwin backend, built by Mesa's own meson for macOS arm64e, plus relish-m2test.
+#   sh build-m2.sh              -> out/relish-m2test (ad-hoc signed)
+#   FRESH=1 sh build-m2.sh      remake the private Mesa copy (after a change in patches/mesa) and reconfigure
+# The Mesa tree is only read: a private copy is made under ../build/relish-gpu/mesa (HEAD + its local changes + our
+# patches), and our darwin backend and tools are copied into it on every run.
+#   MESA_SRC   Mesa git tree (default ../../metal-work/turnip/mesa, Turnip's; it has the gallium sources)
+#   MESON      meson (default UniXNU's venv one, which has mako); ninja must be in PATH
+#   CROSS      meson cross file (default UniXNU's mesa-tu-macos27.cross: arm64e, macOS 27 SDK)
+#   ABI_DIR    the folder holding NativeAdrenoABI.h (default ../relish-userland/macos/turnip)
+#   TOOLS      a folder with bison >= 3 (default UniXNU's .cache/mesa-tools/bin)
+set -e
+here=$(cd "$(dirname "$0")" && pwd)
+top=$(dirname "$here"); work=$(dirname "$top")
+MESA_SRC=${MESA_SRC:-$work/metal-work/turnip/mesa}
+MESON=${MESON:-$work/ios-sweet-latest/work/UniXNU/.cache/mesa-venv/bin/meson}
+CROSS=${CROSS:-$work/ios-sweet-latest/work/UniXNU/build/mesa-tu-macos27.cross}
+ABI_DIR=${ABI_DIR:-$top/relish-userland/macos/turnip}
+B=$top/build/relish-gpu; TREE=$B/mesa; BUILD=$B/build-macos; OUT=$here/out
+for f in "$MESA_SRC/meson.build" "$MESON" "$CROSS" "$ABI_DIR/NativeAdrenoABI.h"; do
+	[ -e "$f" ] || { echo "build-m2.sh: missing $f (see the variables at the top)"; exit 1; }
+done
+# Mesa wants python3 >= 3.10 with mako: the venv that holds meson has both, so it goes first in PATH
+# ...and bison >= 3 (Apple's is 2.3): UniXNU keeps one in .cache/mesa-tools
+TOOLS=${TOOLS:-$work/ios-sweet-latest/work/UniXNU/.cache/mesa-tools/bin}
+export PATH="$(dirname "$MESON"):$TOOLS:$PATH"
+command -v ninja >/dev/null || { echo "build-m2.sh: ninja not in PATH"; exit 1; }
+mkdir -p "$B" "$OUT"
+
+if [ -n "$FRESH" ] || [ ! -f "$TREE/.relish-stamp" ]; then
+	echo "== private Mesa copy from $MESA_SRC ($(git -C "$MESA_SRC" rev-parse --short HEAD) + local changes)"
+	rm -rf "$TREE" "$BUILD"; mkdir -p "$TREE"
+	git -C "$MESA_SRC" archive HEAD | tar -x -C "$TREE"
+	git -C "$MESA_SRC" diff HEAD > "$B/mesa-local.diff"
+	[ -s "$B/mesa-local.diff" ] && patch -s -p1 -d "$TREE" < "$B/mesa-local.diff"
+	git -C "$MESA_SRC" ls-files --others --exclude-standard | grep -v '\.DS_Store$' | while read -r f; do
+		mkdir -p "$TREE/$(dirname "$f")"; cp "$MESA_SRC/$f" "$TREE/$f"
+	done
+	: > "$TREE/.relish-patches"
+	touch "$TREE/.relish-stamp"
+fi
+# a copy made before the patch list existed had 0001 and 0002 applied
+if [ -f "$TREE/.relish-stamp" ] && [ ! -f "$TREE/.relish-patches" ]; then
+	printf '%s\n' 0001-freedreno-drm-darwin-device.patch 0002-relish-meson-darwin-gallium-freedreno.patch > "$TREE/.relish-patches"
+fi
+# patches not applied to this copy yet (a new one is applied without remaking the copy; a CHANGED one needs FRESH=1)
+for p in "$here"/patches/mesa/*.patch; do
+	grep -qx "$(basename "$p")" "$TREE/.relish-patches" 2>/dev/null && continue
+	echo "   patch $(basename "$p")"; patch -s -p1 -d "$TREE" < "$p"
+	basename "$p" >> "$TREE/.relish-patches"
+done
+
+# our code, every run
+mkdir -p "$TREE/src/freedreno/drm/darwin/compat" "$TREE/src/gallium/targets/relish"
+cp "$here"/src/freedreno/drm/darwin/*.c "$here"/src/freedreno/drm/darwin/*.h "$TREE/src/freedreno/drm/darwin/"
+cp "$here"/src/freedreno/drm/darwin/compat/*.h "$TREE/src/freedreno/drm/darwin/compat/"
+cp "$here/tools/m2test.c" "$here/tools/m3run.c" "$here/tools/relish_renderonly.c" "$TREE/src/gallium/targets/relish/"
+
+# a configured build that found Apple's old bison (before TOOLS was in PATH) is set up again
+if [ -f "$BUILD/build.ninja" ] && grep -q "/usr/bin/bison " "$BUILD/build.ninja"; then
+	rm -f "$BUILD/build.ninja"
+fi
+if [ ! -f "$BUILD/build.ninja" ]; then
+	echo "== meson setup $BUILD"
+	rm -rf "$BUILD"          # a failed setup leaves a half-configured dir behind
+	"$MESON" setup "$BUILD" "$TREE" --cross-file "$CROSS" \
+		-Dgallium-drivers=freedreno -Dvulkan-drivers= -Dfreedreno-kmds=darwin -Dtu-darwin-abi-dir="$ABI_DIR" \
+		-Dplatforms=macos -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled \
+		-Dllvm=disabled -Dxmlconfig=disabled -Dtools= -Dbuild-tests=false -Dvideo-codecs= \
+		-Dvulkan-layers= -Dlibunwind=disabled -Dlmsensors=disabled -Dvalgrind=disabled -Dexpat=disabled -Dzstd=disabled \
+		-Dshader-cache=disabled -Dperfetto=false -Dbuildtype=debugoptimized -Db_ndebug=false -Dwrap_mode=nodownload
+fi
+TARGETS=${TARGETS:-relish-m2test relish-m3run}
+for t in $TARGETS; do
+	echo "== ninja $t"
+	ninja -C "$BUILD" "src/gallium/targets/relish/$t"
+	cp "$BUILD/src/gallium/targets/relish/$t" "$OUT/$t"
+	codesign -f -s - "$OUT/$t" 2>/dev/null
+	ls -la "$OUT/$t"
+done
