@@ -183,6 +183,44 @@ rg_buffer_create(rg_device *dev, uint64_t size)
    return buf;
 }
 
+rg_buffer *
+rg_buffer_create_user(rg_device *dev, void *ptr, uint64_t size)
+{
+   if (!dev->screen->resource_from_user_memory || !ptr || ((uintptr_t)ptr & 4095) || !size || size > UINT32_MAX)
+      return NULL;
+   struct pipe_resource templ = {0};
+   templ.target = PIPE_BUFFER;
+   templ.format = PIPE_FORMAT_R8_UNORM;
+   templ.width0 = (uint32_t)size;
+   templ.height0 = 1;
+   templ.depth0 = 1;
+   templ.array_size = 1;
+   templ.usage = PIPE_USAGE_STAGING;
+   templ.bind = PIPE_BIND_SHADER_BUFFER | PIPE_BIND_CONSTANT_BUFFER | PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_INDEX_BUFFER;
+   rg_buffer *buf = calloc(1, sizeof(*buf));
+   buf->res = dev->screen->resource_from_user_memory(dev->screen, &templ, ptr);
+   if (!buf->res) {
+      free(buf);
+      return NULL;
+   }
+   buf->size = size;
+   buf->map = ptr;            /* the caller's mapping: no transfer of ours */
+   return buf;
+}
+
+void
+rg_cpu_cache_flush(const void *ptr, uint64_t size)
+{
+   /* 64 bytes: the SM8150's (Kryo 485, Cortex-A76/A55) data cache line. Not read from CTR_EL0: this kernel does not
+    * let EL0 read it (SCTLR_EL1.UCT clear), and the mrs was a SIGILL (surftest, 2026-12-11). dc civac itself is
+    * allowed at EL0 (the turnip v2test cleans imports the same way). */
+   const uintptr_t line = 64;
+   uintptr_t p = (uintptr_t)ptr & ~(line - 1), end = (uintptr_t)ptr + size;
+   for (; p < end; p += line)
+      __asm__ volatile("dc civac, %0" ::"r"(p) : "memory");
+   __asm__ volatile("dsb sy" ::: "memory");
+}
+
 void *
 rg_buffer_contents(rg_buffer *buf)
 {
@@ -661,6 +699,47 @@ rg_texture_create(rg_device *dev, uint32_t mtl_pixel_format, uint32_t type, uint
       return NULL;
    }
    tex->type = type;
+   return tex;
+}
+
+/* Mesa patch 0013 (freedreno_resource.c) */
+struct pipe_resource *relish_fd_texture_over_buffer(struct pipe_screen *pscreen, struct pipe_resource *pbuf,
+                                                    const struct pipe_resource *tmpl, uint32_t offset, uint32_t pitch);
+
+rg_texture *
+rg_texture_over_buffer(rg_device *dev, rg_buffer *buf, uint32_t mtl_pixel_format, uint32_t width, uint32_t height,
+                       uint64_t offset, uint32_t bytes_per_row, uint32_t usage)
+{
+   enum pipe_format pf = mtl_format(mtl_pixel_format);
+   if (!buf || pf == PIPE_FORMAT_NONE || util_format_is_depth_or_stencil(pf) || !width || !height ||
+       offset > UINT32_MAX)
+      return NULL;
+   struct pipe_resource templ = {0};
+   templ.format = pf;
+   templ.width0 = width;
+   templ.height0 = height;
+   templ.depth0 = 1;
+   templ.array_size = 1;
+   templ.target = PIPE_TEXTURE_2D;
+   templ.usage = PIPE_USAGE_DEFAULT;
+   templ.bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_LINEAR;
+   if (usage & RG_USAGE_SHADER_WRITE)
+      templ.bind |= PIPE_BIND_SHADER_IMAGE;
+   if (usage & RG_USAGE_RENDER_TARGET)
+      templ.bind |= PIPE_BIND_RENDER_TARGET;
+   if (!dev->screen->is_format_supported(dev->screen, pf, templ.target, 0, 0, templ.bind & ~PIPE_BIND_LINEAR))
+      return NULL;
+   struct pipe_resource *res = relish_fd_texture_over_buffer(dev->screen, buf->res, &templ, (uint32_t)offset,
+                                                              bytes_per_row);
+   if (!res) {
+      if (rg_debug())
+         fprintf(stderr, "rg: texture over buffer refused: format %u %ux%u offset %llu row %u\n", mtl_pixel_format,
+                 width, height, (unsigned long long)offset, bytes_per_row);
+      return NULL;
+   }
+   rg_texture *tex = calloc(1, sizeof(*tex));
+   tex->res = res;
+   tex->type = RG_TEX_2D;
    return tex;
 }
 
@@ -1425,6 +1504,16 @@ rg_fence_wait(rg_device *dev, rg_fence *fence, uint64_t timeout_ns)
    if (!fence || !fence->fence)
       return true;
    return dev->screen->fence_finish(dev->screen, dev->ctx, fence->fence, timeout_ns);
+}
+
+/* the same without the context: from another thread (the fence was flushed by rg_flush, so only the kernel
+ * submission and the wait are left, which freedreno's drm layer does under its own locks) */
+bool
+rg_fence_wait_detached(rg_device *dev, rg_fence *fence, uint64_t timeout_ns)
+{
+   if (!fence || !fence->fence)
+      return true;
+   return dev->screen->fence_finish(dev->screen, NULL, fence->fence, timeout_ns);
 }
 
 void

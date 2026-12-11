@@ -1,0 +1,13 @@
+diff -ru a/src/gallium/targets/relish/meson.build b/src/gallium/targets/relish/meson.build
+--- a/src/gallium/targets/relish/meson.build	2026-12-11 19:42:15.401000177 +0000
++++ b/src/gallium/targets/relish/meson.build	2026-12-11 19:42:15.409000177 +0000
+@@ -39,7 +39,8 @@
+     ['relish_metalbench.c', 'relish_gallium.c', 'relish_renderonly.c'],
+     include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_gallium_drivers, inc_freedreno],
+     link_with : [libgallium],
+-    link_args : [meson.current_source_dir() / 'librelish_metal.a', '-liconv'],
++    link_args : [meson.current_source_dir() / 'librelish_metal.a', '-liconv', '-framework', 'IOSurface',
++                 '-framework', 'CoreFoundation'],
+     link_depends : files('librelish_metal.a'),
+     dependencies : [driver_freedreno, idep_nir, idep_vtn, idep_mesautil, dep_thread],
+     install : false,

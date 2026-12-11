@@ -68,6 +68,10 @@ darwin_bo_unmap(struct fd_bo *bo)
 {
    struct darwin_bo *db = to_darwin_bo(bo);
    struct darwin_device *d = to_darwin_device(bo->dev);
+   if (db->user_memory) {
+      bo->map = NULL;        /* the caller's mapping, not ours */
+      return;
+   }
    if (!bo->map)
       return;
    IOConnectUnmapMemory64(d->conn, db->map_token, mach_task_self(), (mach_vm_address_t)(uintptr_t)bo->map);
@@ -192,6 +196,65 @@ darwin_bo_new(struct fd_device *dev, uint32_t size, uint32_t flags)
    bo->iova = iova;
    bo->funcs = &funcs;
    fd_bo_init_common(bo, dev);
+   return bo;
+}
+
+/*
+ * The caller's own pages as a BO (fd_bo_new_user_memory: an IOSurface's memory, a no-copy MTLBuffer): BoImport pins
+ * them, BoMap places them at an address of ours. They keep the caller's CPU mapping and its cache mode while the GPU
+ * maps them non-cacheable, so whoever writes them on the CPU cleans its caches before GPU work, and invalidates them
+ * after GPU writes, before reading (NativeAdrenoABI.h, BoImport).
+ */
+struct fd_bo *
+darwin_bo_from_user_memory(struct fd_device *dev, void *ptr, uint32_t size)
+{
+   struct darwin_device *d = to_darwin_device(dev);
+   if (!(d->params.flags & NativeAdrenoParamsHostImport)) {
+      ERROR_MSG("BoImport: the kernel does not offer it (params flags 0x%x)", d->params.flags);
+      return NULL;
+   }
+   if (!ptr || ((uintptr_t)ptr & 4095) || !size || (size & 4095)) {
+      ERROR_MSG("BoImport: %p, %u bytes: not 4K aligned", ptr, size);
+      return NULL;
+   }
+   uint64_t iova = alloc_iova(dev, size);
+   if (!iova)
+      return NULL;
+
+   struct NativeAdrenoAbiBoImport import = {.address = (uint64_t)(uintptr_t)ptr, .bytes = size};
+   struct NativeAdrenoAbiBoAllocReply reply = {0};
+   kern_return_t kr = darwin_call(dev, NativeAdrenoMethodBoImport, &import, sizeof(import), &reply, sizeof(reply));
+   if (kr != KERN_SUCCESS) {
+      ERROR_MSG("BoImport(%p, %u) failed: 0x%x", ptr, size, kr);
+      free_iova(dev, iova, size);
+      return NULL;
+   }
+   struct NativeAdrenoAbiBoMap map = {
+      .handle = reply.handle,
+      .iova = iova,
+      .permissions = 3,
+      .writeback = 0,
+      .shareability = 2,
+   };
+   struct NativeAdrenoAbiBoMapReply mapped = {0};
+   kr = darwin_call(dev, NativeAdrenoMethodBoMap, &map, sizeof(map), &mapped, sizeof(mapped));
+   struct darwin_bo *db = kr == KERN_SUCCESS ? calloc(1, sizeof(*db)) : NULL;
+   if (!db) {
+      ERROR_MSG("BoMap of an import (%u at 0x%llx) failed: 0x%x", size, (unsigned long long)iova, kr);
+      struct NativeAdrenoAbiBoFree undo = {.handle = reply.handle};
+      darwin_call(dev, NativeAdrenoMethodBoFree, &undo, sizeof(undo), NULL, 0);
+      free_iova(dev, iova, size);
+      return NULL;
+   }
+   struct fd_bo *bo = &db->base;
+   db->kernel_handle = reply.handle;
+   db->user_memory = true;
+   bo->size = size;
+   bo->handle = (uint32_t)reply.handle;
+   bo->iova = iova;
+   bo->funcs = &funcs;
+   fd_bo_init_common(bo, dev);
+   bo->map = ptr;
    return bo;
 }
 

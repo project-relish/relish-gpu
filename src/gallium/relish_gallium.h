@@ -68,6 +68,13 @@ rg_buffer *rg_buffer_create(rg_device *dev, uint64_t size);
 void *rg_buffer_contents(rg_buffer *buf);
 uint64_t rg_buffer_size(rg_buffer *buf);
 void rg_buffer_destroy(rg_device *dev, rg_buffer *buf);
+/* A buffer over the caller's own pages (an IOSurface's memory, newBufferWithBytesNoCopy): ptr 4K aligned, size rounded
+ * up to 4K must be the caller's. The caller keeps them mapped until the buffer is destroyed. The GPU maps them
+ * non-cacheable, the CPU keeps its cacheable mapping: rg_cpu_cache_flush them after CPU writes, before GPU work reads
+ * them, and after GPU work wrote them, before the CPU reads. NULL where the kernel or the address refuses. */
+rg_buffer *rg_buffer_create_user(rg_device *dev, void *ptr, uint64_t size);
+/* clean + invalidate the CPU's data caches over [ptr, ptr + size) (dc civac; then dsb) */
+void rg_cpu_cache_flush(const void *ptr, uint64_t size);
 
 /* A compute shader from SPIR-V (metal2vulkan's), specialized, with its layout's bindings. NULL on failure. */
 rg_compute *rg_compute_create(rg_device *dev, const uint32_t *words, uint32_t nwords, const char *entry,
@@ -92,6 +99,11 @@ rg_texture *rg_texture_create(rg_device *dev, uint32_t mtl_pixel_format, uint32_
                               uint32_t depth, uint32_t array_length, uint32_t mip_levels, uint32_t usage,
                               uint32_t samples);
 void rg_texture_destroy(rg_device *dev, rg_texture *tex);
+/* A linear 2D texture over a buffer's memory at offset, rows bytes_per_row apart (one level, one slice): Metal's
+ * textures over buffers and IOSurface planes. Both share the memory. NULL where the a6xx cannot use the layout: rows
+ * must be 64-byte aligned for 1-4 byte texels (128 for 8, 256 for 16), and it must fit in the buffer. */
+rg_texture *rg_texture_over_buffer(rg_device *dev, rg_buffer *buf, uint32_t mtl_pixel_format, uint32_t width,
+                                   uint32_t height, uint64_t offset, uint32_t bytes_per_row, uint32_t usage);
 void rg_texture_replace(rg_device *dev, rg_texture *tex, uint32_t level, uint32_t slice, const uint32_t origin[3],
                         const uint32_t size[3], const void *bytes, uint32_t bytes_per_row, uint32_t bytes_per_image);
 void rg_texture_read(rg_device *dev, rg_texture *tex, uint32_t level, uint32_t slice, const uint32_t origin[3],
@@ -221,6 +233,7 @@ void rg_draw_indexed(rg_device *dev, uint32_t mode, rg_buffer *indices, uint32_t
 /* Submit what was recorded since the last flush; the fence says when the GPU finished it. */
 rg_fence *rg_flush(rg_device *dev);
 bool rg_fence_wait(rg_device *dev, rg_fence *fence, uint64_t timeout_ns);
+bool rg_fence_wait_detached(rg_device *dev, rg_fence *fence, uint64_t timeout_ns);
 void rg_fence_destroy(rg_device *dev, rg_fence *fence);
 
 #ifdef __cplusplus

@@ -195,6 +195,9 @@ extern "C" {
     pub fn rg_buffer_create(dev: *mut rg_device, size: u64) -> *mut rg_buffer;
     pub fn rg_buffer_contents(buf: *mut rg_buffer) -> *mut c_void;
     pub fn rg_buffer_destroy(dev: *mut rg_device, buf: *mut rg_buffer);
+    pub fn rg_buffer_create_user(dev: *mut rg_device, ptr: *mut c_void, size: u64) -> *mut rg_buffer;
+    pub fn rg_cpu_cache_flush(ptr: *const c_void, size: u64);
+    pub fn rg_fence_wait_detached(dev: *mut rg_device, fence: *mut rg_fence, timeout_ns: u64) -> bool;
 
     pub fn rg_compute_create(
         dev: *mut rg_device,
@@ -233,6 +236,16 @@ extern "C" {
         samples: u32,
     ) -> *mut rg_texture;
     pub fn rg_texture_destroy(dev: *mut rg_device, tex: *mut rg_texture);
+    pub fn rg_texture_over_buffer(
+        dev: *mut rg_device,
+        buf: *mut rg_buffer,
+        mtl_pixel_format: u32,
+        width: u32,
+        height: u32,
+        offset: u64,
+        bytes_per_row: u32,
+        usage: u32,
+    ) -> *mut rg_texture;
     pub fn rg_texture_replace(
         dev: *mut rg_device,
         tex: *mut rg_texture,

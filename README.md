@@ -57,7 +57,9 @@ fine in userland, and the driver as a whole is then LGPL-3.0 if we link it. Noth
 **M5 started 2026-12-11**: textures, samplers, kernels on textures, and the first render passes: a cleared pass and
 two quads (constant and varying color) are pixel-exact on the a640, all 15 self-tests pass. Later the same day: all 24
 self-tests pass, render side included (blending, depth/stencil, cull, scissor, indexed and indirect draws, vertex
-descriptors, 2 color attachments with a texture sampled in the fragment function, 4x MSAA with resolve).
+descriptors, 2 color attachments with a texture sampled in the fragment function, 4x MSAA with resolve). IOSurface-backed
+textures (no-copy buffer over the surface, linear texture over the buffer): sampled, rendered into and blitted into,
+27/27 self-tests.
 
 ## M4: the Metal frontend on gallium (compute + buffer blits)
 
@@ -84,6 +86,15 @@ descriptors, 2 color attachments with a texture sampled in the fragment function
     tgsi_to_nir, turnip). ir3 sets the stage's NTEX/NSAMP from `textures_used`; empty, a fragment shader's
     getsize/getinfo/isam/sam all return 0 (compute ignores the count, so kernels worked). compile_nir now fills them
     from the shader's texture instructions
+- `patches/mesa/0013-freedreno-user-memory-and-linear-texture-over-buffer.patch`: `fd_bo_new_user_memory()` (the
+  darwin backend's BoImport: the caller's own pages as a BO), freedreno `resource_from_user_memory` for buffers, and
+  `relish_fd_texture_over_buffer()`: a linear texture sharing a buffer's BO at an offset and row pitch (rows 64-byte
+  aligned for 1-4 byte texels on the a6xx). relish-metal: `Device::new_buffer_no_copy`, `Buffer::new_texture`,
+  `cpu_cache_flush` (imported pages are non-cacheable for the GPU and cacheable for the CPU: dc civac around GPU use;
+  64-byte lines, as this kernel does not let EL0 read CTR_EL0)
+- `patches/mesa/0014-relish-metalbench-iosurface.patch`: links IOSurface/CoreFoundation for the surface self-tests
+  (helpers in tools/m4/relish_metalbench.c). surfread / surfdraw / surfblit: a real IOSurface (64x48 BGRA, IOSurface
+  picks 256-byte rows, 64-byte row alignment) sampled by the GPU, drawn into as a render target, and blitted into
 - `FD_DARWIN_STATS=1`: per-method call counts and time of the darwin backend, printed at exit
 - `tools/symbolize-profile.sh`: the kernel profiler's report (`kern.sweet_profile`) symbolized with the Mac's binary
 - `metal/` (Rust, `relish-metal`): the Metal-shaped API (Device, Library, ComputePipelineState, Buffer, CommandQueue,

@@ -859,7 +859,198 @@ fn selftest(dev: &Device, lib: &Library) -> Result<bool> {
         good = 0;
     }
     report("rmsaa", good, (w * h) as usize, t.elapsed().as_secs_f64() * 1e3);
+
+    for (name, good, total, ms) in surftest(dev, lib)? {
+        report(name, good, total, ms);
+    }
     Ok(all)
+}
+
+extern "C" {
+    fn rmb_surface_create(width: u32, height: u32, bytes_per_row: u32) -> *mut std::ffi::c_void;
+    fn rmb_surface_info(s: *mut std::ffi::c_void, base: *mut *mut u8, bytes_per_row: *mut u64, alloc_size: *mut u64,
+                        row_alignment: *mut u64, id: *mut u32);
+    fn rmb_surface_lock(s: *mut std::ffi::c_void, read_only: bool) -> i32;
+    fn rmb_surface_unlock(s: *mut std::ffi::c_void, read_only: bool) -> i32;
+    fn rmb_surface_release(s: *mut std::ffi::c_void);
+}
+
+/// A BGRA IOSurface (tools/m4/relish_metalbench.c), released on drop.
+struct Surface {
+    raw: *mut std::ffi::c_void,
+    base: *mut u8,
+    bpr: u64,
+    alloc: u64,
+    align: u64,
+    id: u32,
+}
+
+impl Surface {
+    fn new(w: u32, h: u32, bytes_per_row: u32) -> Result<Surface> {
+        let raw = unsafe { rmb_surface_create(w, h, bytes_per_row) };
+        if raw.is_null() {
+            return Err(format!("IOSurfaceCreate({w}x{h}, rows {bytes_per_row}) failed").into());
+        }
+        let mut s = Surface { raw, base: std::ptr::null_mut(), bpr: 0, alloc: 0, align: 0, id: 0 };
+        unsafe { rmb_surface_info(raw, &mut s.base, &mut s.bpr, &mut s.alloc, &mut s.align, &mut s.id) };
+        Ok(s)
+    }
+    /// writes `w * 4`-byte rows into the surface's rows, under its lock, then flushes the CPU caches for the GPU
+    fn write(&self, data: &[u8], w: u32, h: u32) {
+        unsafe {
+            rmb_surface_lock(self.raw, false);
+            for y in 0..h as usize {
+                std::ptr::copy_nonoverlapping(data.as_ptr().add(y * w as usize * 4), self.base.add(y * self.bpr as usize), w as usize * 4);
+            }
+            rmb_surface_unlock(self.raw, false);
+        }
+        crate::cpu_cache_flush(self.base, self.alloc);
+    }
+    /// what the GPU wrote: the CPU caches invalidated first, then the rows read under a read-only lock
+    fn read(&self, w: u32, h: u32) -> Vec<u8> {
+        crate::cpu_cache_flush(self.base, self.alloc);
+        let mut out = vec![0u8; (w * h * 4) as usize];
+        unsafe {
+            rmb_surface_lock(self.raw, true);
+            for y in 0..h as usize {
+                std::ptr::copy_nonoverlapping(self.base.add(y * self.bpr as usize), out.as_mut_ptr().add(y * w as usize * 4), w as usize * 4);
+            }
+            rmb_surface_unlock(self.raw, true);
+        }
+        out
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe { rmb_surface_release(self.raw) }
+    }
+}
+
+/// IOSurface-backed textures, as drawables and CA's layers are: a no-copy buffer over the surface's memory and a
+/// linear BGRA8 texture over it. surfread: the GPU samples what the CPU wrote; surfdraw: a render pass draws into the
+/// surface (a drawable); surfblit: a blit copies a texture into it.
+fn surftest(dev: &Device, lib: &Library) -> Result<Vec<(&'static str, usize, usize, f64)>> {
+    let (w, h) = (64u32, 48u32);
+    let mut out = Vec::new();
+    let t = Instant::now();
+    let natural = Surface::new(w, h, 0)?;
+    println!(
+        "relish-metalbench:   surface {:#x}: {w}x{h} BGRA, rows {} bytes (IOSurface's row alignment {}), {} bytes at {:p}",
+        natural.id, natural.bpr, natural.align, natural.alloc, natural.base
+    );
+    let mut desc = TextureDescriptor::new_2d(pf::BGRA8_UNORM, w, h, false);
+    desc.usage = USAGE_SHADER_READ | USAGE_SHADER_WRITE | USAGE_RENDER_TARGET;
+    let try_surface = |s: &Surface| -> Result<(Buffer, crate::Texture)> {
+        let buf = unsafe { dev.new_buffer_no_copy(s.base, s.alloc)? };
+        let tex = buf.new_texture(&desc, 0, s.bpr as u32)?;
+        Ok((buf, tex))
+    };
+    let (surf, (buf, tex)) = match try_surface(&natural) {
+        Ok(bt) => (natural, bt),
+        Err(e) => {
+            let row = (w * 4 + 63) & !63;
+            println!("relish-metalbench:   surface with IOSurface's own rows refused ({e}); again with rows of {row} bytes");
+            let s = Surface::new(w, h, row)?;
+            let bt = try_surface(&s)?;
+            (s, bt)
+        }
+    };
+
+    let mut rd = RenderPipelineDescriptor { vertex_function: "quad_vs".into(), ..Default::default() };
+    rd.color_formats[0] = Some(pf::BGRA8_UNORM);
+    rd.fragment_function = Some("tex_fs".into());
+    let pso = dev.new_render_pipeline_state(lib, &rd)?;
+    let smp = dev.new_sampler_state(SamplerDescriptor::new());
+    let queue = dev.new_command_queue();
+    let quad = |x1: f32| -> Vec<u8> {
+        [[-1.0f32, -1.0], [x1, -1.0], [-1.0, 1.0], [-1.0, 1.0], [x1, -1.0], [x1, 1.0]]
+            .iter()
+            .flat_map(|[x, y]| [*x, *y, 0.0f32, 1.0f32])
+            .flat_map(|v| v.to_le_bytes())
+            .collect()
+    };
+    let colors: Vec<u8> = (0..6).flat_map(|_| [1.0f32, 1.0, 1.0, 1.0]).flat_map(|v| v.to_le_bytes()).collect();
+    let draw = |target: &crate::Texture, source: &crate::Texture, x1: f32| -> Result<()> {
+        let mut cb = queue.command_buffer();
+        let mut enc = cb.render_command_encoder(&RenderPassDescriptor {
+            colors: vec![Some(ColorAttachment::new(target, LoadAction::Clear, [0.0, 0.0, 1.0, 1.0]))],
+            depth: None,
+        })?;
+        enc.set_render_pipeline_state(&pso);
+        enc.set_vertex_bytes(&quad(x1), 0);
+        enc.set_vertex_bytes(&colors, 1);
+        enc.set_fragment_texture(source, 0);
+        enc.set_fragment_sampler_state(&smp, 0);
+        enc.draw_primitives(PrimitiveType::Triangle, 0, 6, 1, 0);
+        enc.end_encoding();
+        cb.commit();
+        cb.wait_until_completed();
+        match cb.error() {
+            Some(e) => Err(e.into()),
+            None => Ok(()),
+        }
+    };
+    let same = |a: &[u8], b: &[u8]| a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(x, y)| x == y).count();
+    let show = |name: &str, got: &[u8], want: &[u8]| {
+        for (i, (g, x)) in got.chunks_exact(4).zip(want.chunks_exact(4)).enumerate().filter(|(_, (g, x))| g != x).take(3) {
+            println!("relish-metalbench:   {name} pixel ({},{}) = {g:?}, want {x:?}", i as u32 % w, i as u32 / w);
+        }
+    };
+
+    // surfread: CPU -> surface -> sampled into an ordinary texture
+    let sdata = texels(pf::BGRA8_UNORM, w, h, 61);
+    surf.write(&sdata, w, h);
+    let mut dd = TextureDescriptor::new_2d(pf::BGRA8_UNORM, w, h, false);
+    dd.usage = USAGE_RENDER_TARGET | USAGE_SHADER_READ;
+    let dst = dev.new_texture(&dd)?;
+    draw(&dst, &tex, 1.0)?;
+    let mut back = vec![0u8; (w * h * 4) as usize];
+    dst.get_bytes(&mut back, w * 4, 0, Region::new_2d(0, 0, w, h), 0, 0)?;
+    let good = same(&back, &sdata);
+    show("surfread", &back, &sdata);
+    out.push(("surfread", good, (w * h) as usize, t.elapsed().as_secs_f64() * 1e3));
+
+    // surfdraw: the surface as a render target (a drawable): the left half sampled from a texture, the right half the
+    // clear color (blue: B, G, R, A = 255, 0, 0, 255 in memory)
+    let t = Instant::now();
+    let src = dev.new_texture(&TextureDescriptor::new_2d(pf::BGRA8_UNORM, w, h, false))?;
+    let s2 = texels(pf::BGRA8_UNORM, w, h, 62);
+    src.replace_region(Region::new_2d(0, 0, w, h), 0, 0, &s2, w * 4, 0)?;
+    draw(&tex, &src, 0.0)?;
+    let got = surf.read(w, h);
+    let want: Vec<u8> = (0..w * h)
+        .flat_map(|i| {
+            let (x, k) = (i % w, i as usize * 4);
+            if x < w / 2 { [s2[k], s2[k + 1], s2[k + 2], s2[k + 3]] } else { [255, 0, 0, 255] }
+        })
+        .collect();
+    let good = same(&got, &want);
+    show("surfdraw", &got, &want);
+    out.push(("surfdraw", good, (w * h) as usize, t.elapsed().as_secs_f64() * 1e3));
+
+    // surfblit: a blit copies a texture into the surface
+    let t = Instant::now();
+    let s3 = texels(pf::BGRA8_UNORM, w, h, 63);
+    src.replace_region(Region::new_2d(0, 0, w, h), 0, 0, &s3, w * 4, 0)?;
+    let mut cb = queue.command_buffer();
+    let mut blit = cb.blit_command_encoder();
+    blit.copy_from_texture(&src, 0, 0, [0, 0, 0], [w, h, 1], &tex, 0, 0, [0, 0, 0]);
+    blit.end_encoding();
+    cb.commit();
+    cb.wait_until_completed();
+    if let Some(e) = cb.error() {
+        return Err(format!("surfblit: {e}").into());
+    }
+    let got = surf.read(w, h);
+    let good = same(&got, &s3);
+    show("surfblit", &got, &s3);
+    out.push(("surfblit", good, (w * h) as usize, t.elapsed().as_secs_f64() * 1e3));
+    // the GPU's hold on the surface's pages goes before the surface
+    drop(tex);
+    drop(buf);
+    drop(surf);
+    Ok(out)
 }
 
 fn bench(dev: &Device, lib: &Library, total: u32, per_cb: u32) -> Result<bool> {
@@ -989,7 +1180,22 @@ fn run(args: &[String]) -> Result<bool> {
         return Ok(true);
     }
     let lib = dev.new_library_with_data(&air_bytes)?;
-    let ok = selftest(&dev, &lib)?;
+    let mut ok = selftest(&dev, &lib)?;
+    // the nmb_* interface (nmb.rs) the Objective-C frontend drives
+    let t = Instant::now();
+    match crate::nmb::selftest(&air_bytes) {
+        Ok(results) => {
+            for (name, good, total) in results {
+                println!("relish-metalbench: selftest {name:<9} {good}/{total} right ({:.1} ms with pipeline): {}",
+                         t.elapsed().as_secs_f64() * 1e3, if good == total { "PASS" } else { "FAIL" });
+                ok &= good == total;
+            }
+        }
+        Err(e) => {
+            println!("relish-metalbench: selftest nmb: {e}: FAIL");
+            ok = false;
+        }
+    }
     let ok = bench(&dev, &lib, total, per_cb)? && ok;
     println!("relish-metalbench: {}", if ok { "PASS" } else { "FAIL" });
     Ok(ok)

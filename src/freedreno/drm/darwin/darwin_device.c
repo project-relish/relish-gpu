@@ -100,6 +100,7 @@ darwin_device_destroy(struct fd_device *dev)
 static const struct fd_device_funcs funcs = {
    .bo_new = darwin_bo_new,
    .bo_from_handle = darwin_bo_from_handle,
+   .bo_from_user_memory = darwin_bo_from_user_memory,
    .bo_close_handle = darwin_bo_close_handle,
    .pipe_new = darwin_pipe_new,
    .destroy = darwin_device_destroy,

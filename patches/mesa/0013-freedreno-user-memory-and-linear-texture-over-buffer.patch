@@ -1,0 +1,155 @@
+diff -ru a/src/freedreno/drm/freedreno_bo.c b/src/freedreno/drm/freedreno_bo.c
+--- a/src/freedreno/drm/freedreno_bo.c	2026-12-11 19:39:51.703000108 +0000
++++ b/src/freedreno/drm/freedreno_bo.c	2026-12-11 19:39:51.717000108 +0000
+@@ -190,6 +190,27 @@
+ }
+ 
+ struct fd_bo *
++fd_bo_new_user_memory(struct fd_device *dev, void *ptr, uint32_t size)
++{
++   if (!dev->funcs->bo_from_user_memory)
++      return NULL;
++
++   struct fd_bo *bo = dev->funcs->bo_from_user_memory(dev, ptr, size);
++   if (!bo)
++      return NULL;
++
++   /* shared: never recycled through the BO cache (bo_reuse stays NO_CACHE), and the handle table finds it */
++   bo->alloc_flags |= FD_BO_SHARED;
++   simple_mtx_lock(&table_lock);
++   _mesa_hash_table_insert(dev->handle_table, &bo->handle, bo);
++   simple_mtx_unlock(&table_lock);
++
++   VG_BO_ALLOC(bo);
++
++   return bo;
++}
++
++struct fd_bo *
+ fd_bo_from_handle(struct fd_device *dev, uint32_t handle, uint32_t size)
+ {
+    struct fd_bo *bo = NULL;
+diff -ru a/src/freedreno/drm/freedreno_drmif.h b/src/freedreno/drm/freedreno_drmif.h
+--- a/src/freedreno/drm/freedreno_drmif.h	2026-12-11 19:39:51.695000108 +0000
++++ b/src/freedreno/drm/freedreno_drmif.h	2026-12-11 19:39:51.717000108 +0000
+@@ -283,6 +283,9 @@
+                                 uint32_t size);
+ struct fd_bo *fd_bo_from_name(struct fd_device *dev, uint32_t name);
+ struct fd_bo *fd_bo_from_dmabuf(struct fd_device *dev, int fd);
++/* relish: the caller's own pages (page aligned, size a page multiple) as a BO, mapped at them for the CPU; NULL where
++ * the backend cannot (only darwin can: an IOSurface's or a no-copy MTLBuffer's memory) */
++struct fd_bo *fd_bo_new_user_memory(struct fd_device *dev, void *ptr, uint32_t size);
+ void fd_bo_mark_for_dump(struct fd_bo *bo);
+ 
+ static inline uint64_t
+diff -ru a/src/freedreno/drm/freedreno_priv.h b/src/freedreno/drm/freedreno_priv.h
+--- a/src/freedreno/drm/freedreno_priv.h	2026-12-11 19:39:51.699000108 +0000
++++ b/src/freedreno/drm/freedreno_priv.h	2026-12-11 19:39:51.717000108 +0000
+@@ -100,6 +100,9 @@
+                                unsigned prio);
+    int (*flush)(struct fd_device *dev);
+    void (*destroy)(struct fd_device *dev);
++
++   /* relish: optional, fd_bo_new_user_memory() */
++   struct fd_bo *(*bo_from_user_memory)(struct fd_device *dev, void *ptr, uint32_t size);
+ };
+ 
+ struct fd_bo_bucket {
+diff -ru a/src/gallium/drivers/freedreno/freedreno_resource.c b/src/gallium/drivers/freedreno/freedreno_resource.c
+--- a/src/gallium/drivers/freedreno/freedreno_resource.c	2026-12-11 19:39:51.707000108 +0000
++++ b/src/gallium/drivers/freedreno/freedreno_resource.c	2026-12-11 19:39:51.717000108 +0000
+@@ -1792,6 +1792,84 @@
+    free(pmemobj);
+ }
+ 
++/*
++ * relish: a buffer over the caller's own pages (an IOSurface's, or a no-copy MTLBuffer's): the BO is those pages,
++ * pinned and placed in the GPU's address space by the kernel (darwin BoImport). The GPU maps them non-cacheable and
++ * the CPU keeps its own (cacheable) mapping: the caller cleans the CPU caches before GPU work reads the memory and
++ * invalidates them after GPU work wrote it. Buffers only; textures over such memory are made by
++ * relish_fd_texture_over_buffer.
++ */
++static struct pipe_resource *
++fd_resource_from_user_memory(struct pipe_screen *pscreen, const struct pipe_resource *tmpl, void *user_memory)
++{
++   struct fd_screen *screen = fd_screen(pscreen);
++
++   if (tmpl->target != PIPE_BUFFER || ((uintptr_t)user_memory & 4095))
++      return NULL;
++
++   struct fd_bo *bo = fd_bo_new_user_memory(screen->dev, user_memory, align(tmpl->width0, 4096));
++   if (!bo)
++      return NULL;
++
++   struct fd_resource *rsc = alloc_resource_struct(pscreen, tmpl);
++   if (!rsc) {
++      fd_bo_del(bo);
++      return NULL;
++   }
++   tc_buffer_disable_cpu_storage(&rsc->b.b);
++   rsc->b.is_shared = true;           /* its BO is the caller's memory: never swapped for a fresh one */
++   fd_resource_set_bo(rsc, bo);
++   rsc->internal_format = tmpl->format;
++   fdl_layout_buffer(&rsc->layout, tmpl->width0);
++   rsc->valid = true;
++   return &rsc->b.b;
++}
++
++/*
++ * relish: a linear texture over a buffer's BO at offset, rows pitch bytes apart (Metal's newTextureWithDescriptor:
++ * offset:bytesPerRow: and IOSurface-backed textures). Both resources then share one BO, so neither may have its BO
++ * swapped (is_shared). NULL when the a6xx cannot use that layout (pitch alignment: 64 bytes for 1-4 byte texels,
++ * 128 for 8, 256 for 16) or it does not fit in the BO.
++ */
++struct pipe_resource *
++relish_fd_texture_over_buffer(struct pipe_screen *pscreen, struct pipe_resource *pbuf, const struct pipe_resource *tmpl,
++                              uint32_t offset, uint32_t pitch);
++struct pipe_resource *
++relish_fd_texture_over_buffer(struct pipe_screen *pscreen, struct pipe_resource *pbuf, const struct pipe_resource *tmpl,
++                              uint32_t offset, uint32_t pitch)
++{
++   struct fd_screen *screen = fd_screen(pscreen);
++   struct fd_resource *buf = fd_resource(pbuf);
++
++   if (pbuf->target != PIPE_BUFFER || tmpl->target == PIPE_BUFFER || !buf->bo)
++      return NULL;
++
++   struct fd_resource *rsc = alloc_resource_struct(pscreen, tmpl);
++   if (!rsc)
++      return NULL;
++
++   rsc->b.is_shared = true;
++   buf->b.is_shared = true;
++   fd_resource_set_bo(rsc, fd_bo_ref(buf->bo));
++   rsc->internal_format = tmpl->format;
++
++   struct winsys_handle handle = {
++      .type = WINSYS_HANDLE_TYPE_KMS,
++      .offset = offset,
++      .stride = pitch,
++      .modifier = DRM_FORMAT_MOD_LINEAR,
++   };
++   if (!screen->layout_resource_for_handle(rsc, &handle) || rsc->layout.pitch0 != pitch) {
++      if (FD_DBG(LAYOUT))
++         mesa_loge("relish: no linear layout (offset %u, pitch %u) for: %" PRSC_FMT, offset, pitch, PRSC_ARGS(tmpl));
++      fd_resource_destroy(pscreen, &rsc->b.b);
++      return NULL;
++   }
++
++   rsc->valid = true;
++   return &rsc->b.b;
++}
++
+ void
+ fd_resource_screen_init(struct pipe_screen *pscreen)
+ {
+@@ -1819,6 +1897,9 @@
+    pscreen->memobj_create_from_handle = fd_memobj_create_from_handle;
+    pscreen->memobj_destroy = fd_memobj_destroy;
+    pscreen->resource_from_memobj = fd_resource_from_memobj;
++
++   /* relish: no-copy buffers over the caller's pages (darwin's BoImport) */
++   pscreen->resource_from_user_memory = fd_resource_from_user_memory;
+ }
+ 
+ static void

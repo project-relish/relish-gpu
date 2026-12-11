@@ -79,6 +79,10 @@ pub struct VertexDescriptor {
 pub struct RenderPipelineDescriptor {
     pub vertex_function: String,
     pub fragment_function: Option<String>,
+    /// the vertex function with its constant values: used instead of `vertex_function` when set
+    pub vertex: Option<FunctionDescriptor>,
+    /// the fragment function with its constant values: used instead of `fragment_function` when set
+    pub fragment: Option<FunctionDescriptor>,
     /// MTLPixelFormat of each color attachment
     pub color_formats: [Option<u32>; 8],
     /// blending of each color attachment (None: off)
@@ -148,9 +152,14 @@ pub struct RenderPipelineState(Rc<RenderInner>);
 impl Device {
     /// `newRenderPipelineStateWithDescriptor:`
     pub fn new_render_pipeline_state(&self, library: &Library, desc: &RenderPipelineDescriptor) -> Result<RenderPipelineState> {
-        let vf = FunctionDescriptor::new(library.inner.function(&desc.vertex_function)?);
+        let vf = match &desc.vertex {
+            Some(v) => v.clone(),
+            None => FunctionDescriptor::new(library.inner.function(&desc.vertex_function)?),
+        };
         let mut d = M2vRenderPipelineDescriptor::new(StageSource::Function(vf));
-        if let Some(f) = &desc.fragment_function {
+        if let Some(f) = &desc.fragment {
+            d.fragment = Some(StageSource::Function(f.clone()));
+        } else if let Some(f) = &desc.fragment_function {
             d.fragment = Some(StageSource::Function(FunctionDescriptor::new(library.inner.function(f)?)));
         }
         for (i, f) in desc.color_formats.iter().enumerate() {

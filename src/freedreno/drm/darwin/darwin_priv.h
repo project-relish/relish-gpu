@@ -44,6 +44,7 @@ struct darwin_bo {
    struct fd_bo base;
    uint64_t kernel_handle;
    uint32_t map_token;       /* clientMemoryForType token while CPU-mapped, else 0 */
+   bool user_memory;         /* the caller's own pages (BoImport): bo->map is their address, never unmapped here */
 };
 FD_DEFINE_CAST(fd_bo, darwin_bo);
 
@@ -53,6 +54,7 @@ kern_return_t darwin_call(struct fd_device *dev, uint32_t method, const void *in
 
 struct fd_bo *darwin_bo_new(struct fd_device *dev, uint32_t size, uint32_t flags);
 struct fd_bo *darwin_bo_from_handle(struct fd_device *dev, uint32_t size, uint32_t handle);
+struct fd_bo *darwin_bo_from_user_memory(struct fd_device *dev, void *ptr, uint32_t size);
 void darwin_bo_close_handle(struct fd_bo *bo);
 
 struct fd_pipe *darwin_pipe_new(struct fd_device *dev, enum fd_pipe_id id, uint32_t prio);

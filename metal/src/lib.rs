@@ -17,6 +17,7 @@ use std::rc::Rc;
 
 pub mod bench;
 pub mod ffi;
+pub mod nmb;
 pub mod render;
 pub use render::*;
 
@@ -31,7 +32,9 @@ use metal2vulkan::metal::sampler::OpaqueBlackBorder;
 use metal2vulkan::cache::SpecializationKey;
 use metal2vulkan::device::{Device as M2vDevice, DeviceDescription, DevicePolicy};
 use metal2vulkan::library::Library as M2vLibrary;
-use metal2vulkan::pipeline::{ComputePipeline as M2vPipeline, ComputePipelineDescriptor, FunctionDescriptor, SlotClass, Stage, StageSource};
+use metal2vulkan::pipeline::{ComputePipeline as M2vPipeline, ComputePipelineDescriptor, SlotClass, Stage, StageSource};
+pub use metal2vulkan::library::{FunctionConstantValue, FunctionConstantValues, FunctionStage};
+pub use metal2vulkan::pipeline::FunctionDescriptor;
 use metal2vulkan::vk;
 use metal2vulkan::Budget;
 
@@ -132,9 +135,30 @@ impl Device {
         Ok(Buffer(Rc::new(BufferInner { dev: self.0.clone(), raw, contents, length, gpu_address: id << 32 })))
     }
 
+    /// `newBufferWithBytesNoCopy:length:options:deallocator:` over the caller's own pages (an IOSurface's memory):
+    /// `pointer` 4K aligned, and the pages up to `length` rounded up to 4K the caller's, mapped until the buffer
+    /// (and every texture over it) is gone. The GPU maps them non-cacheable while the CPU keeps its cacheable view:
+    /// [`cpu_cache_flush`] after CPU writes before GPU work reads them, and after GPU writes before the CPU reads.
+    ///
+    /// # Safety
+    /// The memory must stay valid and mapped for the buffer's life.
+    pub unsafe fn new_buffer_no_copy(&self, pointer: *mut u8, length: u64) -> Result<Buffer> {
+        let raw = unsafe { rg_buffer_create_user(self.0.raw, pointer.cast(), length) };
+        if raw.is_null() {
+            return Err(format!("cannot import {length} bytes at {pointer:p} (4K aligned? the kernel's BoImport?)").into());
+        }
+        let id = self.0.next_buffer.get();
+        self.0.next_buffer.set(id + 1);
+        Ok(Buffer(Rc::new(BufferInner { dev: self.0.clone(), raw, contents: pointer, length, gpu_address: id << 32 })))
+    }
+
     /// `newComputePipelineStateWithFunction:` for `library`'s function `name`.
     pub fn new_compute_pipeline_state(&self, library: &Library, name: &str) -> Result<ComputePipelineState> {
-        let function = FunctionDescriptor::new(library.inner.function(name)?);
+        self.new_compute_pipeline_state_with(FunctionDescriptor::new(library.inner.function(name)?))
+    }
+
+    /// `newComputePipelineStateWithFunction:` for a function with its constant values.
+    pub fn new_compute_pipeline_state_with(&self, function: FunctionDescriptor) -> Result<ComputePipelineState> {
         let descriptor = ComputePipelineDescriptor::new(StageSource::Function(function));
         let pipeline = self.0.m2v.compile_compute_pipeline(&descriptor, &Budget::standard())?;
         let push_size = pipeline.layout.push_constants.iter().map(|r| r.offset + r.size).max().unwrap_or(0);
@@ -172,20 +196,7 @@ impl Device {
         if raw.is_null() {
             return Err(format!("cannot create a {}x{} texture of format {}", desc.width, desc.height, desc.pixel_format).into());
         }
-        let mut facts = TextureFacts::new(
-            match desc.texture_type {
-                TextureType::D2 => mtl::TextureType::Type2D,
-                TextureType::D2Array => mtl::TextureType::Type2DArray,
-                TextureType::D3 => mtl::TextureType::Type3D,
-                TextureType::D2Multisample => mtl::TextureType::Type2DMultisample,
-            },
-            mtl::PixelFormat::try_from(desc.pixel_format)?,
-        );
-        facts.usage = mtl::TextureUsage::try_from(desc.usage)?;
-        facts.array_length = desc.array_length.max(1);
-        facts.mipmap_level_count = desc.mipmap_level_count.max(1);
-        facts.sample_count = desc.sample_count.max(1);
-        Ok(Texture(Rc::new(TextureInner { dev: self.0.clone(), raw, desc: desc.clone(), bytes_per_pixel: bpp, facts })))
+        Texture::wrap(&self.0, raw, desc, bpp, None)
     }
 
     /// `newSamplerStateWithDescriptor:`. The gallium sampler states are made on first use, one per way a plan uses
@@ -199,8 +210,54 @@ impl Device {
     }
 }
 
+/// Waits on a fence from [`CommandBuffer::fence_words`] without the device's context: from any thread, while
+/// the command buffer stays alive on its own thread. true: signalled.
+pub fn fence_wait_detached(words: (usize, usize), timeout_ns: u64) -> bool {
+    unsafe { rg_fence_wait_detached(words.0 as *mut rg_device, words.1 as *mut rg_fence, timeout_ns) }
+}
+
+/// Clean and invalidate the CPU's data caches over `[pointer, pointer + length)`: memory the GPU and the CPU share
+/// without coherency (no-copy buffers, IOSurfaces), after CPU writes before GPU reads and after GPU writes before CPU
+/// reads.
+pub fn cpu_cache_flush(pointer: *const u8, length: u64) {
+    unsafe { rg_cpu_cache_flush(pointer.cast(), length) }
+}
+
+impl Texture {
+    fn wrap(dev: &Rc<DeviceInner>, raw: *mut rg_texture, desc: &TextureDescriptor, bpp: u32, backing: Option<Buffer>) -> Result<Texture> {
+        let mut facts = TextureFacts::new(
+            match desc.texture_type {
+                TextureType::D2 => mtl::TextureType::Type2D,
+                TextureType::D2Array => mtl::TextureType::Type2DArray,
+                TextureType::D3 => mtl::TextureType::Type3D,
+                TextureType::D2Multisample => mtl::TextureType::Type2DMultisample,
+            },
+            mtl::PixelFormat::try_from(desc.pixel_format)?,
+        );
+        facts.usage = mtl::TextureUsage::try_from(desc.usage)?;
+        facts.array_length = desc.array_length.max(1);
+        facts.mipmap_level_count = desc.mipmap_level_count.max(1);
+        facts.sample_count = desc.sample_count.max(1);
+        Ok(Texture(Rc::new(TextureInner { dev: dev.clone(), raw, desc: desc.clone(), bytes_per_pixel: bpp, facts, _backing: backing })))
+    }
+}
+
+#[derive(Clone)]
 pub struct Library {
     inner: M2vLibrary,
+}
+
+impl Library {
+    /// The functions in table order: name and stage.
+    pub fn function_list(&self) -> Vec<(String, FunctionStage)> {
+        self.inner.functions().map(|f| (f.name.to_string(), f.stage)).collect()
+    }
+    /// `newFunctionWithName:constantValues:` as a pipeline stage takes it.
+    pub fn function_descriptor(&self, name: &str, constants: FunctionConstantValues) -> Result<FunctionDescriptor> {
+        let mut d = FunctionDescriptor::new(self.inner.function(name)?);
+        d.constants = constants;
+        Ok(d)
+    }
 }
 
 struct BufferInner {
@@ -232,6 +289,35 @@ impl Buffer {
     }
     pub fn length(&self) -> u64 {
         self.0.length
+    }
+    /// How many handles (and textures over it, and recorded commands) share this buffer.
+    pub fn holders(&self) -> usize {
+        Rc::strong_count(&self.0)
+    }
+    /// `newTextureWithDescriptor:offset:bytesPerRow:` (and an IOSurface plane's texture, over a no-copy buffer of the
+    /// surface): a linear 2D texture, one level, sharing the buffer's memory. Rows must be 64-byte aligned for 1-4 byte
+    /// texels (128 for 8, 256 for 16): what the a6xx samples and renders linear images with.
+    pub fn new_texture(&self, desc: &TextureDescriptor, offset: u64, bytes_per_row: u32) -> Result<Texture> {
+        let bpp = unsafe { rg_format_bytes(desc.pixel_format) };
+        if bpp == 0 {
+            return Err(format!("pixel format {} is not supported yet", desc.pixel_format).into());
+        }
+        if desc.texture_type != TextureType::D2 || desc.mipmap_level_count > 1 || desc.sample_count > 1 {
+            return Err("a texture over a buffer is 2D, one level, one sample".into());
+        }
+        let need = offset + bytes_per_row as u64 * (desc.height as u64 - 1) + bpp as u64 * desc.width as u64;
+        if bytes_per_row < bpp * desc.width || need > self.0.length {
+            return Err(format!("{}x{} texels, rows {bytes_per_row} bytes apart from {offset}, do not fit in {} bytes",
+                desc.width, desc.height, self.0.length).into());
+        }
+        let raw = unsafe {
+            rg_texture_over_buffer(self.0.dev.raw, self.0.raw, desc.pixel_format, desc.width, desc.height, offset, bytes_per_row, desc.usage)
+        };
+        if raw.is_null() {
+            return Err(format!("no linear {}x{} texture of format {} at {offset}, rows {bytes_per_row} bytes apart (alignment?)",
+                desc.width, desc.height, desc.pixel_format).into());
+        }
+        Texture::wrap(&self.0.dev, raw, desc, bpp, Some(self.clone()))
     }
     /// The buffer's bytes, for reading results after `wait_until_completed`.
     pub fn as_slice(&self) -> &[u8] {
@@ -330,6 +416,8 @@ struct TextureInner {
     desc: TextureDescriptor,
     bytes_per_pixel: u32,
     facts: TextureFacts,
+    /// a texture over a buffer keeps it
+    _backing: Option<Buffer>,
 }
 
 impl Drop for TextureInner {
@@ -643,6 +731,7 @@ fn plan_bindings(plan: &BindingPlan) -> Result<(Vec<rg_binding>, Vec<(Stage, Sou
 /// what the last one bound re-plans nothing and sends gallium nothing (the gallium context keeps its bindings across
 /// flushes). Bindings the new encoder does not repeat are dropped at its first dispatch, as Metal starts every encoder
 /// empty.
+#[derive(Clone)]
 pub struct CommandQueue {
     dev: Device,
     state: Rc<RefCell<Option<EncState>>>,
@@ -727,6 +816,19 @@ impl CommandBuffer {
             CommandBufferStatus::Completed
         } else {
             CommandBufferStatus::Committed
+        }
+    }
+
+    /// The fence of a committed command buffer as plain words, for a thread without the device to wait on
+    /// ([`fence_wait_detached`]); None before commit or when nothing was submitted.
+    pub fn fence_words(&self) -> Option<(usize, usize)> {
+        if self.fence.is_null() { None } else { Some((self.dev.0.raw as usize, self.fence as usize)) }
+    }
+
+    /// Records an error found outside the encoders (a replay step that was refused).
+    pub fn set_error(&mut self, error: String) {
+        if self.error.is_none() {
+            self.error = Some(error);
         }
     }
 
