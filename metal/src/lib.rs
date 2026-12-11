@@ -312,6 +312,11 @@ impl CommandBuffer {
         ComputeCommandEncoder { cb: self, s, fresh, set_slots: 0, set_tg: 0, set_pso: false }
     }
 
+    /// `blitCommandEncoder`: buffer copies and fills (textures come with M5).
+    pub fn blit_command_encoder(&mut self) -> BlitCommandEncoder<'_> {
+        BlitCommandEncoder { cb: self }
+    }
+
     /// Submits everything recorded on the device's context since the last commit.
     pub fn commit(&mut self) {
         if !self.committed {
@@ -673,5 +678,47 @@ impl EncState {
             unsafe { rg_dispatch(dev, r.group_count.as_ptr(), state.block.as_ptr()) };
         }
         Ok(())
+    }
+}
+
+/// Metal's blit encoder for buffers. Each call goes straight to gallium (the a6xx 2D engine); freedreno orders it
+/// against dispatches on the same buffers. Ranges are checked as Metal's validation layer would: a bad one fails the
+/// command buffer instead of reaching the GPU.
+pub struct BlitCommandEncoder<'a> {
+    cb: &'a mut CommandBuffer,
+}
+
+impl BlitCommandEncoder<'_> {
+    /// `copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:`
+    pub fn copy_from_buffer(&mut self, src: &Buffer, src_offset: u64, dst: &Buffer, dst_offset: u64, size: u64) {
+        if src_offset.checked_add(size).is_none_or(|e| e > src.0.length)
+            || dst_offset.checked_add(size).is_none_or(|e| e > dst.0.length)
+        {
+            self.fail(format!("copy of {size} bytes from {src_offset} to {dst_offset} is out of range"));
+            return;
+        }
+        if Rc::ptr_eq(&src.0, &dst.0) && src_offset < dst_offset + size && dst_offset < src_offset + size {
+            self.fail("copy within one buffer with overlapping ranges (Metal does not allow it)".into());
+            return;
+        }
+        unsafe { rg_copy_buffer(self.cb.dev.0.raw, src.0.raw, src_offset, dst.0.raw, dst_offset, size) }
+    }
+
+    /// `fillBuffer:range:value:`
+    pub fn fill_buffer(&mut self, buffer: &Buffer, range: std::ops::Range<u64>, value: u8) {
+        if range.start > range.end || range.end > buffer.0.length {
+            self.fail(format!("fill of {range:?} is out of range"));
+            return;
+        }
+        unsafe { rg_fill_buffer(self.cb.dev.0.raw, buffer.0.raw, range.start, range.end - range.start, value) }
+    }
+
+    pub fn end_encoding(self) {}
+
+    fn fail(&mut self, e: String) {
+        if self.cb.error.is_none() {
+            eprintln!("relish-metal: blit failed: {e}");
+            self.cb.error = Some(e);
+        }
     }
 }

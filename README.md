@@ -18,7 +18,7 @@ a barrier) translated by metal2vulkan, through spirv_to_nir and gallium freedren
 **M4 compute frontend running 2026-12-11**: `relish-metal` (Rust) on gallium passes its self-test, and against today's stack
 (metalbench) on the same loop: 100 dispatches per command buffer 17.8 µs encode / 46 µs commit / 39,833 dispatches/s
 (was 60.7 / 637 / 12,449, 3.2×); 1 per command buffer 82.6 µs encode / 46 µs commit / 39 µs wait / 5,782/s (was
-158 / 288 / 268 / 1,175, 4.9×). Next: blit encoder, then freedreno's per-batch cost (most of the 1-per-buffer encode).
+158 / 288 / 268 / 1,175, 4.9×). Blit encoder (buffer copies and fills) passes copy, fill and dispatch→blit→dispatch ordering; latest 100-per-buffer run 14.4 µs encode, 45,964 dispatches/s (3.7×). Next: freedreno's per-batch cost (most of the 1-per-buffer encode).
 
 ## M1: freedreno's drm layer on Darwin
 
@@ -53,7 +53,7 @@ fine in userland, and the driver as a whole is then LGPL-3.0 if we link it. Noth
   -> constant buffer 0, ir3, launch_grid, checks every expected buffer
 - `build-m3.sh`: all of the above; `patches/mesa/0004-relish-m3run-target.patch` adds the m3run target
 
-## M4: the Metal frontend on gallium (compute running; blit next)
+## M4: the Metal frontend on gallium (compute + buffer blits)
 
 - `tools/m4/metalbench.m` (`build-metalbench.sh`): today's stack through the system Metal API, the baseline
 - `tools/m4/galliumbench.c`: the same loop straight on gallium, the floor (`GB_DEDUPE=1`: state bound once)
@@ -65,9 +65,12 @@ fine in userland, and the driver as a whole is then LGPL-3.0 if we link it. Noth
   CommandBuffer, ComputeCommandEncoder) on metal2vulkan's translator and binder. Plans memoized per binding shape,
   one gallium compute state per specialization, the last instantiation reused while nothing it reads changed, only
   changed bindings sent to gallium
+- `BlitCommandEncoder`: copyFromBuffer and fillBuffer on gallium's resource_copy_region / clear_buffer (the a6xx 2D
+  engine), range-checked like Metal's validation; texture blits come with textures (M5)
 - `src/gallium/relish_gallium.{h,c}`: the C interface it drives (buffers, SPIR-V compute states, bindings, dispatch,
-  flush/fence), M3's lowering
-- `tools/m4/relish_metalbench.c` + `metal/src/bench.rs`: self-test (fill, saxpy with setBytes, reverse64, fillb) and
+  buffer copy/fill, flush/fence), M3's lowering
+- `tools/m4/relish_metalbench.c` + `metal/src/bench.rs`: self-test (fill, saxpy with setBytes, reverse64, fillb, blit copy, blit fill,
+  dispatch -> blit -> dispatch ordering in one command buffer) and
   the metalbench loop; `patches/mesa/0007-relish-metalbench-target.patch` adds the target
 - `build-m4.sh`: kernels.air, the Rust library for arm64e (cargo +1.98.0 -Z build-std), and
   `out/relish-metalbench-release`

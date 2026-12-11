@@ -349,6 +349,27 @@ rg_dispatch(rg_device *dev, const uint32_t groups[3], const uint32_t block[3])
    dev->ctx->launch_grid(dev->ctx, &info);
 }
 
+void
+rg_copy_buffer(rg_device *dev, rg_buffer *src, uint64_t src_offset, rg_buffer *dst, uint64_t dst_offset, uint64_t size)
+{
+   if (!size)
+      return;
+   struct pipe_box box;
+   u_box_1d((int)src_offset, (int)size, &box);
+   dev->ctx->resource_copy_region(dev->ctx, dst->res, 0, (unsigned)dst_offset, 0, 0, src->res, 0, &box);
+}
+
+void
+rg_fill_buffer(rg_device *dev, rg_buffer *buf, uint64_t offset, uint64_t size, uint8_t value)
+{
+   if (!size)
+      return;
+   /* the widest element the range allows: the 2D engine clears R32 a texel per 4 bytes */
+   uint32_t v = value * 0x01010101u;
+   int width = (offset % 4 == 0 && size % 4 == 0) ? 4 : (offset % 2 == 0 && size % 2 == 0) ? 2 : 1;
+   dev->ctx->clear_buffer(dev->ctx, buf->res, (unsigned)offset, (unsigned)size, &v, width);
+}
+
 rg_fence *
 rg_flush(rg_device *dev)
 {

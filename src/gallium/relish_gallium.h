@@ -53,6 +53,12 @@ void rg_set_cbuf(rg_device *dev, uint32_t index, rg_buffer *buf, uint64_t offset
 void rg_set_cbuf_bytes(rg_device *dev, uint32_t index, const void *bytes, uint32_t size);
 void rg_dispatch(rg_device *dev, const uint32_t groups[3], const uint32_t block[3]);
 
+/* Blit encoder work on buffers (the a6xx 2D engine; freedreno falls back to the CPU only for what it cannot do).
+ * Ordered with dispatches on the same context by freedreno's resource tracking. */
+void rg_copy_buffer(rg_device *dev, rg_buffer *src, uint64_t src_offset, rg_buffer *dst, uint64_t dst_offset,
+                    uint64_t size);
+void rg_fill_buffer(rg_device *dev, rg_buffer *buf, uint64_t offset, uint64_t size, uint8_t value);
+
 /* Submit what was recorded since the last flush; the fence says when the GPU finished it. */
 rg_fence *rg_flush(rg_device *dev);
 bool rg_fence_wait(rg_device *dev, rg_fence *fence, uint64_t timeout_ns);

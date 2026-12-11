@@ -29,7 +29,7 @@
       bundle per kernel (SPIR-V, set/binding -> Metal buffer slot, push constants, specialization, group counts);
       m3run (on the phone) lowers it to gallium's model and checks the results.
       DONE 2026-12-11 (fill, saxpy, reverse64: PASS).
-- M4  Metal state tracker, compute + blit: MTLDevice/queue/command buffer/compute + blit encoders/buffers/textures
+- M4  [compute + buffer blits running 2026-12-11; textures with M5] Metal state tracker, compute + blit: MTLDevice/queue/command buffer/compute + blit encoders/buffers/textures
       on pipe_context. Test tool runs Metal compute programs on it.
 - M5  Render: render pipelines (vertex/fragment AIR -> NIR), render encoders, IOSurface textures, drawables.
       Plug into NativeAdrenoMetal's frontend behind a switch (sweetmtl=native) so WindowServer can try it.
