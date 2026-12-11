@@ -55,9 +55,64 @@ pub struct rg_render_state {
 }
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
+pub struct rg_blend_rt {
+    pub enable: u32,
+    pub src_color: i32,
+    pub dst_color: i32,
+    pub color_op: i32,
+    pub src_alpha: i32,
+    pub dst_alpha: i32,
+    pub alpha_op: i32,
+    pub write_mask: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct rg_render_desc {
     pub ncolor: u32,
-    pub write_mask: [u32; 8],
+    pub rt: [rg_blend_rt; 8],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct rg_stencil_face {
+    pub compare: u32,
+    pub fail_op: u32,
+    pub depth_fail_op: u32,
+    pub pass_op: u32,
+    pub read_mask: u32,
+    pub write_mask: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct rg_dsa_desc {
+    pub depth_compare: u32,
+    pub depth_write: u32,
+    pub stencil: u32,
+    pub front: rg_stencil_face,
+    pub back: rg_stencil_face,
+}
+
+#[repr(C)]
+pub struct rg_dsa {
+    _p: [u8; 0],
+}
+
+#[repr(C)]
+pub struct rg_pass_desc {
+    pub color: *mut rg_texture,
+    pub color_level: u32,
+    pub color_slice: u32,
+    pub color_clear: u32,
+    pub clear_color: [f64; 4],
+    pub depth: *mut rg_texture,
+    pub depth_level: u32,
+    pub depth_slice: u32,
+    pub depth_clear: u32,
+    pub stencil_clear: u32,
+    pub clear_depth: f64,
+    pub clear_stencil: u32,
 }
 
 #[repr(C)]
@@ -191,7 +246,25 @@ extern "C" {
     pub fn rg_shader_destroy(dev: *mut rg_device, sh: *mut rg_shader);
     pub fn rg_render_state_create(dev: *mut rg_device, desc: *const rg_render_desc) -> *mut rg_render_state;
     pub fn rg_render_state_destroy(dev: *mut rg_device, rs: *mut rg_render_state);
-    pub fn rg_begin_render(dev: *mut rg_device, color: *mut rg_texture, level: u32, slice: u32, clear: bool, clear_color: *const f64);
+    pub fn rg_begin_render(dev: *mut rg_device, pass: *const rg_pass_desc);
+    pub fn rg_set_scissor(dev: *mut rg_device, x: u32, y: u32, w: u32, h: u32);
+    pub fn rg_set_raster(dev: *mut rg_device, cull: u32, winding: u32, fill: u32, depth_clamp: u32);
+    pub fn rg_dsa_create(dev: *mut rg_device, desc: *const rg_dsa_desc) -> *mut rg_dsa;
+    pub fn rg_dsa_destroy(dev: *mut rg_device, dsa: *mut rg_dsa);
+    pub fn rg_bind_dsa(dev: *mut rg_device, dsa: *mut rg_dsa);
+    pub fn rg_set_stencil_ref(dev: *mut rg_device, front: u32, back: u32);
+    pub fn rg_set_blend_color(dev: *mut rg_device, rgba: *const f32);
+    pub fn rg_draw_indexed(
+        dev: *mut rg_device,
+        mode: u32,
+        indices: *mut rg_buffer,
+        index_size: u32,
+        first_index: u32,
+        index_count: u32,
+        base_vertex: i32,
+        instance_count: u32,
+        base_instance: u32,
+    );
     pub fn rg_set_viewport(dev: *mut rg_device, x: f64, y: f64, w: f64, h: f64, znear: f64, zfar: f64);
     pub fn rg_bind_render(dev: *mut rg_device, vs: *mut rg_shader, fs: *mut rg_shader, rs: *mut rg_render_state);
     pub fn rg_draw(dev: *mut rg_device, mode: u32, first_vertex: u32, vertex_count: u32, instance_count: u32, base_instance: u32);

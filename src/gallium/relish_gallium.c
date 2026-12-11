@@ -47,8 +47,11 @@ struct rg_device {
    uint8_t cbuf[3][RG_MAX_CBUF][RG_CBUF_BYTES] __attribute__((aligned(16)));
    /* which stages rg_set_* bind into (RG_STAGE_x): the compute encoder sets CS, a render encoder VS|FS */
    uint32_t stages;
-   /* render state made once: no vertex elements (vertices are fetched by the shaders) */
+   /* render state made once: no vertex elements (vertices are fetched by the shaders), depth/stencil off, the
+    * rasterizer states by their Metal settings (rg_set_raster) */
    void *velems;
+   void *dsa_off;
+   void *rast[32];
 };
 
 static const mesa_shader_stage rg_stages[3] = {MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT, MESA_SHADER_COMPUTE};
@@ -116,6 +119,11 @@ rg_device_destroy(rg_device *dev)
       return;
    if (dev->velems)
       dev->ctx->delete_vertex_elements_state(dev->ctx, dev->velems);
+   if (dev->dsa_off)
+      dev->ctx->delete_depth_stencil_alpha_state(dev->ctx, dev->dsa_off);
+   for (unsigned i = 0; i < ARRAY_SIZE(dev->rast); i++)
+      if (dev->rast[i])
+         dev->ctx->delete_rasterizer_state(dev->ctx, dev->rast[i]);
    dev->ctx->destroy(dev->ctx);
    dev->screen->destroy(dev->screen);
    driDestroyOptionInfo(&dev->driconf_info);
@@ -561,6 +569,11 @@ mtl_format(uint32_t f)
    case 115: return PIPE_FORMAT_R16G16B16A16_FLOAT; /* RGBA16Float */
    case 123: return PIPE_FORMAT_R32G32B32A32_UINT;  /* RGBA32Uint */
    case 125: return PIPE_FORMAT_R32G32B32A32_FLOAT; /* RGBA32Float */
+   case 250: return PIPE_FORMAT_Z16_UNORM;           /* Depth16Unorm */
+   case 252: return PIPE_FORMAT_Z32_FLOAT;           /* Depth32Float */
+   case 253: return PIPE_FORMAT_S8_UINT;             /* Stencil8 */
+   case 255: return PIPE_FORMAT_Z24_UNORM_S8_UINT;   /* Depth24Unorm_Stencil8 */
+   case 260: return PIPE_FORMAT_Z32_FLOAT_S8X24_UINT; /* Depth32Float_Stencil8 */
    default: return PIPE_FORMAT_NONE;
    }
 }
@@ -592,7 +605,7 @@ rg_texture_create(rg_device *dev, uint32_t mtl_pixel_format, uint32_t type, uint
    if (usage & RG_USAGE_SHADER_WRITE)
       templ.bind |= PIPE_BIND_SHADER_IMAGE;
    if (usage & RG_USAGE_RENDER_TARGET)
-      templ.bind |= PIPE_BIND_RENDER_TARGET;
+      templ.bind |= util_format_is_depth_or_stencil(pf) ? PIPE_BIND_DEPTH_STENCIL : PIPE_BIND_RENDER_TARGET;
    if (!dev->screen->is_format_supported(dev->screen, pf, templ.target, 0, 0, templ.bind))
       return NULL;
    rg_texture *tex = calloc(1, sizeof(*tex));
@@ -829,43 +842,50 @@ rg_shader_destroy(rg_device *dev, rg_shader *sh)
 }
 
 struct rg_render_state {
-   void *rast, *blend, *dsa;
+   void *blend;
 };
+
+static unsigned
+pipe_blendfactor(int32_t f)
+{
+   static const unsigned map[] = {
+      PIPE_BLENDFACTOR_ZERO,          PIPE_BLENDFACTOR_ONE,           PIPE_BLENDFACTOR_SRC_COLOR,
+      PIPE_BLENDFACTOR_INV_SRC_COLOR, PIPE_BLENDFACTOR_DST_COLOR,     PIPE_BLENDFACTOR_INV_DST_COLOR,
+      PIPE_BLENDFACTOR_SRC_ALPHA,     PIPE_BLENDFACTOR_INV_SRC_ALPHA, PIPE_BLENDFACTOR_DST_ALPHA,
+      PIPE_BLENDFACTOR_INV_DST_ALPHA, PIPE_BLENDFACTOR_CONST_COLOR,   PIPE_BLENDFACTOR_INV_CONST_COLOR,
+      PIPE_BLENDFACTOR_CONST_ALPHA,   PIPE_BLENDFACTOR_INV_CONST_ALPHA, PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE,
+      PIPE_BLENDFACTOR_SRC1_COLOR,    PIPE_BLENDFACTOR_INV_SRC1_COLOR, PIPE_BLENDFACTOR_SRC1_ALPHA,
+      PIPE_BLENDFACTOR_INV_SRC1_ALPHA,
+   };
+   return f >= 0 && f < (int32_t)ARRAY_SIZE(map) ? map[f] : PIPE_BLENDFACTOR_ONE;
+}
+
+static unsigned
+pipe_blendop(int32_t op)
+{
+   static const unsigned map[] = {PIPE_BLEND_ADD, PIPE_BLEND_SUBTRACT, PIPE_BLEND_REVERSE_SUBTRACT, PIPE_BLEND_MIN,
+                                  PIPE_BLEND_MAX};
+   return op >= 0 && op < (int32_t)ARRAY_SIZE(map) ? map[op] : PIPE_BLEND_ADD;
+}
 
 rg_render_state *
 rg_render_state_create(rg_device *dev, const rg_render_desc *desc)
 {
-   struct pipe_rasterizer_state rs = {0};
-   /* Vulkan's conventions, which metal2vulkan's shaders follow: depth 0..1, upper-left origin, pixel centers at
-    * .5, the first vertex provoking */
-   rs.clip_halfz = 1;
-   rs.half_pixel_center = 1;
-   rs.bottom_edge_rule = 0;
-   rs.flatshade_first = 1;
-   rs.depth_clip_near = 1;
-   rs.depth_clip_far = 1;
-   rs.cull_face = PIPE_FACE_NONE; /* Metal's default (setCullMode: comes later) */
-   rs.fill_front = PIPE_POLYGON_MODE_FILL;
-   rs.fill_back = PIPE_POLYGON_MODE_FILL;
-   rs.point_size = 1.0f;
-   rs.point_size_per_vertex = 1;
-   rs.line_width = 1.0f;
-   rs.point_quad_rasterization = 1;
-   rs.front_ccw = 0;
-
    struct pipe_blend_state bs = {0};
    bs.independent_blend_enable = 1;
    for (unsigned i = 0; i < MIN2(desc->ncolor, 8); i++) {
-      uint32_t m = desc->write_mask[i]; /* VK_COLOR_COMPONENT_R/G/B/A = 1/2/4/8, as PIPE_MASK_RGBA */
-      bs.rt[i].colormask = m & 0xf;
+      const rg_blend_rt *rt = &desc->rt[i];
+      bs.rt[i].colormask = rt->write_mask & 0xf; /* VK_COLOR_COMPONENT_R/G/B/A = 1/2/4/8, as PIPE_MASK_RGBA */
+      bs.rt[i].blend_enable = rt->enable != 0;
+      bs.rt[i].rgb_func = pipe_blendop(rt->color_op);
+      bs.rt[i].rgb_src_factor = pipe_blendfactor(rt->src_color);
+      bs.rt[i].rgb_dst_factor = pipe_blendfactor(rt->dst_color);
+      bs.rt[i].alpha_func = pipe_blendop(rt->alpha_op);
+      bs.rt[i].alpha_src_factor = pipe_blendfactor(rt->src_alpha);
+      bs.rt[i].alpha_dst_factor = pipe_blendfactor(rt->dst_alpha);
    }
-
-   struct pipe_depth_stencil_alpha_state dsa = {0};
-
    rg_render_state *r = calloc(1, sizeof(*r));
-   r->rast = dev->ctx->create_rasterizer_state(dev->ctx, &rs);
    r->blend = dev->ctx->create_blend_state(dev->ctx, &bs);
-   r->dsa = dev->ctx->create_depth_stencil_alpha_state(dev->ctx, &dsa);
    if (!dev->velems)
       dev->velems = dev->ctx->create_vertex_elements_state(dev->ctx, 0, NULL);
    return r;
@@ -876,10 +896,122 @@ rg_render_state_destroy(rg_device *dev, rg_render_state *r)
 {
    if (!r)
       return;
-   dev->ctx->delete_rasterizer_state(dev->ctx, r->rast);
    dev->ctx->delete_blend_state(dev->ctx, r->blend);
-   dev->ctx->delete_depth_stencil_alpha_state(dev->ctx, r->dsa);
    free(r);
+}
+
+/* MTLStencilOperation -> PIPE_STENCIL_OP */
+static unsigned
+pipe_stencil_op(uint32_t op)
+{
+   static const unsigned map[] = {PIPE_STENCIL_OP_KEEP,      PIPE_STENCIL_OP_ZERO,      PIPE_STENCIL_OP_REPLACE,
+                                  PIPE_STENCIL_OP_INCR,      PIPE_STENCIL_OP_DECR,      PIPE_STENCIL_OP_INVERT,
+                                  PIPE_STENCIL_OP_INCR_WRAP, PIPE_STENCIL_OP_DECR_WRAP};
+   return op < ARRAY_SIZE(map) ? map[op] : PIPE_STENCIL_OP_KEEP;
+}
+
+struct rg_dsa {
+   void *cso;
+};
+
+rg_dsa *
+rg_dsa_create(rg_device *dev, const rg_dsa_desc *d)
+{
+   struct pipe_depth_stencil_alpha_state st = {0};
+   /* MTLCompareFunction and PIPE_FUNC_x share their order (never, less, equal, lequal, greater, notequal,
+    * gequal, always); Metal tests depth always (an Always test without writes is the same as off) */
+   st.depth_enabled = !(d->depth_compare == 7 && !d->depth_write);
+   st.depth_func = d->depth_compare & 7;
+   st.depth_writemask = d->depth_write != 0;
+   if (d->stencil) {
+      const rg_stencil_face *f[2] = {&d->front, &d->back};
+      for (unsigned i = 0; i < 2; i++) {
+         st.stencil[i].enabled = 1;
+         st.stencil[i].func = f[i]->compare & 7;
+         st.stencil[i].fail_op = pipe_stencil_op(f[i]->fail_op);
+         st.stencil[i].zfail_op = pipe_stencil_op(f[i]->depth_fail_op);
+         st.stencil[i].zpass_op = pipe_stencil_op(f[i]->pass_op);
+         st.stencil[i].valuemask = f[i]->read_mask & 0xff;
+         st.stencil[i].writemask = f[i]->write_mask & 0xff;
+      }
+   }
+   rg_dsa *dsa = calloc(1, sizeof(*dsa));
+   dsa->cso = dev->ctx->create_depth_stencil_alpha_state(dev->ctx, &st);
+   return dsa;
+}
+
+void
+rg_dsa_destroy(rg_device *dev, rg_dsa *dsa)
+{
+   if (!dsa)
+      return;
+   dev->ctx->delete_depth_stencil_alpha_state(dev->ctx, dsa->cso);
+   free(dsa);
+}
+
+void
+rg_bind_dsa(rg_device *dev, rg_dsa *dsa)
+{
+   if (!dsa) {
+      if (!dev->dsa_off) {
+         struct pipe_depth_stencil_alpha_state off = {0};
+         dev->dsa_off = dev->ctx->create_depth_stencil_alpha_state(dev->ctx, &off);
+      }
+      dev->ctx->bind_depth_stencil_alpha_state(dev->ctx, dev->dsa_off);
+   } else {
+      dev->ctx->bind_depth_stencil_alpha_state(dev->ctx, dsa->cso);
+   }
+}
+
+void
+rg_set_stencil_ref(rg_device *dev, uint32_t front, uint32_t back)
+{
+   struct pipe_stencil_ref ref = {{front & 0xff, back & 0xff}};
+   dev->ctx->set_stencil_ref(dev->ctx, ref);
+}
+
+void
+rg_set_blend_color(rg_device *dev, const float rgba[4])
+{
+   struct pipe_blend_color bc;
+   memcpy(bc.color, rgba, sizeof(bc.color));
+   dev->ctx->set_blend_color(dev->ctx, &bc);
+}
+
+/* Front faces. Metal's winding maps to gallium's front_ccw as it is: gallium decides the winding with the viewport's
+ * y flip taken into account (relish-metalbench's rcull: clockwise in Metal's y-up clip space is front by default,
+ * as on Apple GPUs). RG_WINDING_FLIP 1 inverts it. */
+#ifndef RG_WINDING_FLIP
+#define RG_WINDING_FLIP 0
+#endif
+
+void
+rg_set_raster(rg_device *dev, uint32_t cull, uint32_t winding, uint32_t fill, uint32_t depth_clamp)
+{
+   unsigned key = (cull & 3) | (winding & 1) << 2 | (fill & 1) << 3 | (depth_clamp & 1) << 4;
+   if (!dev->rast[key]) {
+      struct pipe_rasterizer_state rs = {0};
+      /* Vulkan's conventions, which metal2vulkan's shaders follow: depth 0..1, upper-left origin, pixel centers at
+       * .5, the first vertex provoking */
+      rs.clip_halfz = 1;
+      rs.half_pixel_center = 1;
+      rs.bottom_edge_rule = 0;
+      rs.flatshade_first = 1;
+      rs.depth_clip_near = !(depth_clamp & 1);
+      rs.depth_clip_far = !(depth_clamp & 1);
+      rs.depth_clamp = depth_clamp & 1;
+      rs.cull_face = (cull & 3) == 1 ? PIPE_FACE_FRONT : (cull & 3) == 2 ? PIPE_FACE_BACK : PIPE_FACE_NONE;
+      rs.front_ccw = ((winding & 1) != 0) ^ RG_WINDING_FLIP;
+      rs.fill_front = (fill & 1) ? PIPE_POLYGON_MODE_LINE : PIPE_POLYGON_MODE_FILL;
+      rs.fill_back = rs.fill_front;
+      rs.point_size = 1.0f;
+      rs.point_size_per_vertex = 1;
+      rs.line_width = 1.0f;
+      rs.point_quad_rasterization = 1;
+      rs.scissor = 1; /* Metal always scissors (to the whole pass by default) */
+      dev->rast[key] = dev->ctx->create_rasterizer_state(dev->ctx, &rs);
+   }
+   dev->ctx->bind_rasterizer_state(dev->ctx, dev->rast[key]);
 }
 
 void
@@ -902,34 +1034,63 @@ rg_set_viewport(rg_device *dev, double x, double y, double w, double h, double z
 }
 
 void
-rg_begin_render(rg_device *dev, rg_texture *color, uint32_t level, uint32_t slice, bool clear,
-                const double clear_color[4])
+rg_set_scissor(rg_device *dev, uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+{
+   struct pipe_scissor_state sc = {.minx = x, .miny = y, .maxx = x + w, .maxy = y + h};
+   dev->ctx->set_scissor_states(dev->ctx, 0, 1, &sc);
+}
+
+static void
+fill_surface(struct pipe_surface *s, rg_texture *t, uint32_t level, uint32_t slice)
+{
+   s->format = t->res->format;
+   s->texture = t->res;
+   s->level = level;
+   s->first_layer = slice;
+   s->last_layer = slice;
+}
+
+void
+rg_begin_render(rg_device *dev, const rg_pass_desc *p)
 {
    struct pipe_framebuffer_state fb = {0};
-   fb.width = u_minify(color->res->width0, level);
-   fb.height = u_minify(color->res->height0, level);
+   rg_texture *any = p->color ? p->color : p->depth;
+   uint32_t level = p->color ? p->color_level : p->depth_level;
+   if (!any)
+      return;
+   fb.width = u_minify(any->res->width0, level);
+   fb.height = u_minify(any->res->height0, level);
    fb.layers = 1;
    fb.samples = 1;
-   fb.nr_cbufs = 1;
-   fb.cbufs[0].format = color->res->format;
-   fb.cbufs[0].texture = color->res;
-   fb.cbufs[0].level = level;
-   fb.cbufs[0].first_layer = slice;
-   fb.cbufs[0].last_layer = slice;
+   if (p->color) {
+      fb.nr_cbufs = 1;
+      fill_surface(&fb.cbufs[0], p->color, p->color_level, p->color_slice);
+   }
+   if (p->depth)
+      fill_surface(&fb.zsbuf, p->depth, p->depth_level, p->depth_slice);
    dev->ctx->set_framebuffer_state(dev->ctx, &fb);
    dev->ctx->set_sample_mask(dev->ctx, ~0u);
    dev->ctx->set_min_samples(dev->ctx, 1);
-   struct pipe_stencil_ref ref = {{0, 0}};
-   dev->ctx->set_stencil_ref(dev->ctx, ref);
-   struct pipe_blend_color bc = {{0, 0, 0, 0}};
-   dev->ctx->set_blend_color(dev->ctx, &bc);
+   rg_set_stencil_ref(dev, 0, 0);
+   const float zero[4] = {0, 0, 0, 0};
+   rg_set_blend_color(dev, zero);
    rg_set_viewport(dev, 0, 0, fb.width, fb.height, 0, 1);
-   if (clear) {
-      union pipe_color_union c;
+   rg_set_scissor(dev, 0, 0, fb.width, fb.height);
+   rg_set_raster(dev, 0, 0, 0, 0);
+   rg_bind_dsa(dev, NULL);
+   unsigned buffers = 0;
+   union pipe_color_union c = {0};
+   if (p->color && p->color_clear) {
+      buffers |= PIPE_CLEAR_COLOR0;
       for (unsigned i = 0; i < 4; i++)
-         c.f[i] = (float)clear_color[i];
-      dev->ctx->clear(dev->ctx, PIPE_CLEAR_COLOR0, 0, 0, NULL, &c, 0.0, 0);
+         c.f[i] = (float)p->clear_color[i];
    }
+   if (p->depth && p->depth_clear && util_format_has_depth(util_format_description(p->depth->res->format)))
+      buffers |= PIPE_CLEAR_DEPTH;
+   if (p->depth && p->stencil_clear && util_format_has_stencil(util_format_description(p->depth->res->format)))
+      buffers |= PIPE_CLEAR_STENCIL;
+   if (buffers)
+      dev->ctx->clear(dev->ctx, buffers, 0xf, 0xff, NULL, &c, p->clear_depth, p->clear_stencil & 0xff);
 }
 
 void
@@ -937,25 +1098,42 @@ rg_bind_render(rg_device *dev, rg_shader *vs, rg_shader *fs, rg_render_state *rs
 {
    dev->ctx->bind_vs_state(dev->ctx, vs ? vs->cso : NULL);
    dev->ctx->bind_fs_state(dev->ctx, fs ? fs->cso : NULL);
-   dev->ctx->bind_rasterizer_state(dev->ctx, rs->rast);
    dev->ctx->bind_blend_state(dev->ctx, rs->blend);
-   dev->ctx->bind_depth_stencil_alpha_state(dev->ctx, rs->dsa);
    dev->ctx->bind_vertex_elements_state(dev->ctx, dev->velems);
 }
+
+static const enum mesa_prim rg_prims[] = {MESA_PRIM_POINTS, MESA_PRIM_LINES, MESA_PRIM_LINE_STRIP,
+                                          MESA_PRIM_TRIANGLES, MESA_PRIM_TRIANGLE_STRIP, MESA_PRIM_TRIANGLE_FAN};
 
 void
 rg_draw(rg_device *dev, uint32_t mode, uint32_t first_vertex, uint32_t vertex_count, uint32_t instance_count,
         uint32_t base_instance)
 {
-   static const enum mesa_prim prims[] = {MESA_PRIM_POINTS, MESA_PRIM_LINES, MESA_PRIM_LINE_STRIP,
-                                          MESA_PRIM_TRIANGLES, MESA_PRIM_TRIANGLE_STRIP, MESA_PRIM_TRIANGLE_FAN};
-   if (mode >= ARRAY_SIZE(prims) || !vertex_count || !instance_count)
+   if (mode >= ARRAY_SIZE(rg_prims) || !vertex_count || !instance_count)
       return;
    struct pipe_draw_info info = {0};
-   info.mode = prims[mode];
+   info.mode = rg_prims[mode];
    info.instance_count = instance_count;
    info.start_instance = base_instance;
    struct pipe_draw_start_count_bias draw = {.start = first_vertex, .count = vertex_count, .index_bias = 0};
+   dev->ctx->draw_vbo(dev->ctx, &info, 0, NULL, &draw, 1);
+}
+
+void
+rg_draw_indexed(rg_device *dev, uint32_t mode, rg_buffer *indices, uint32_t index_size, uint32_t first_index,
+                uint32_t index_count, int32_t base_vertex, uint32_t instance_count, uint32_t base_instance)
+{
+   if (mode >= ARRAY_SIZE(rg_prims) || !index_count || !instance_count || (index_size != 2 && index_size != 4))
+      return;
+   struct pipe_draw_info info = {0};
+   info.mode = rg_prims[mode];
+   info.index_size = index_size;
+   info.index.resource = indices->res;
+   info.instance_count = instance_count;
+   info.start_instance = base_instance;
+   info.index_bounds_valid = false;
+   info.max_index = ~0u;
+   struct pipe_draw_start_count_bias draw = {.start = first_index, .count = index_count, .index_bias = base_vertex};
    dev->ctx->draw_vbo(dev->ctx, &info, 0, NULL, &draw, 1);
 }
 

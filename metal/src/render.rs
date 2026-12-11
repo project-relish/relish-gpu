@@ -7,7 +7,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::CString;
 use std::rc::Rc;
 
-use metal2vulkan::bind::{BindShape, BindState, BindingPlan, BoundBuffer, BoundSampler, BoundTexture, DrawCall, StageTable};
+use metal2vulkan::bind::{
+    BindShape, BindState, BindingPlan, BoundBuffer, BoundSampler, BoundTexture, DrawCall, IndexBufferRef, StageTable,
+};
 use metal2vulkan::cache::SpecializationKey;
 use metal2vulkan::pipeline::{
     ColorAttachmentDescriptor, FunctionDescriptor, RenderPipeline as M2vRenderPipeline,
@@ -22,6 +24,29 @@ use crate::{
     Texture,
 };
 
+/// MTLRenderPipelineColorAttachmentDescriptor's blending (MTLBlendFactor and MTLBlendOperation values)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Blend {
+    pub source_rgb: u32,
+    pub destination_rgb: u32,
+    pub rgb_operation: u32,
+    pub source_alpha: u32,
+    pub destination_alpha: u32,
+    pub alpha_operation: u32,
+}
+
+impl Blend {
+    /// source-over: rgb and alpha source * sourceAlpha + destination * (1 - sourceAlpha)
+    pub const ALPHA: Blend = Blend {
+        source_rgb: 4,      // MTLBlendFactorSourceAlpha
+        destination_rgb: 5, // MTLBlendFactorOneMinusSourceAlpha
+        rgb_operation: 0,   // MTLBlendOperationAdd
+        source_alpha: 4,
+        destination_alpha: 5,
+        alpha_operation: 0,
+    };
+}
+
 /// MTLRenderPipelineDescriptor (the parts handled so far)
 #[derive(Clone, Debug, Default)]
 pub struct RenderPipelineDescriptor {
@@ -29,6 +54,12 @@ pub struct RenderPipelineDescriptor {
     pub fragment_function: Option<String>,
     /// MTLPixelFormat of each color attachment
     pub color_formats: [Option<u32>; 8],
+    /// blending of each color attachment (None: off)
+    pub blend: [Option<Blend>; 8],
+    /// MTLColorWriteMask of each color attachment (None: all)
+    pub write_mask: [Option<u32>; 8],
+    pub depth_format: Option<u32>,
+    pub stencil_format: Option<u32>,
 }
 
 struct Shaders {
@@ -89,8 +120,27 @@ impl Device {
         }
         for (i, f) in desc.color_formats.iter().enumerate() {
             if let Some(f) = f {
-                d.color_attachments[i] = Some(ColorAttachmentDescriptor::new(mtl::PixelFormat::try_from(*f)?));
+                let mut c = ColorAttachmentDescriptor::new(mtl::PixelFormat::try_from(*f)?);
+                if let Some(b) = desc.blend[i] {
+                    c.blending_enabled = true;
+                    c.source_rgb_blend_factor = mtl::BlendFactor::try_from(b.source_rgb)?;
+                    c.destination_rgb_blend_factor = mtl::BlendFactor::try_from(b.destination_rgb)?;
+                    c.rgb_blend_operation = mtl::BlendOperation::try_from(b.rgb_operation)?;
+                    c.source_alpha_blend_factor = mtl::BlendFactor::try_from(b.source_alpha)?;
+                    c.destination_alpha_blend_factor = mtl::BlendFactor::try_from(b.destination_alpha)?;
+                    c.alpha_blend_operation = mtl::BlendOperation::try_from(b.alpha_operation)?;
+                }
+                if let Some(m) = desc.write_mask[i] {
+                    c.write_mask = mtl::ColorWriteMask::try_from(m)?;
+                }
+                d.color_attachments[i] = Some(c);
             }
+        }
+        if let Some(f) = desc.depth_format {
+            d.depth_format = Some(mtl::PixelFormat::try_from(f)?);
+        }
+        if let Some(f) = desc.stencil_format {
+            d.stencil_format = Some(mtl::PixelFormat::try_from(f)?);
         }
         let pipeline = self.0.m2v.compile_render_pipeline(&d, &Budget::standard())?;
         let code = |stage: vk::ShaderStage| -> Result<Option<StageCode>> {
@@ -105,7 +155,21 @@ impl Device {
         let mut rd = rg_render_desc::default();
         for (i, c) in pipeline.graphics.color_attachments.iter().enumerate().take(8) {
             rd.ncolor = i as u32 + 1;
-            rd.write_mask[i] = c.as_ref().map(|c| c.write_mask.as_raw()).unwrap_or(0);
+            if let Some(c) = c {
+                rd.rt[i].write_mask = c.write_mask.as_raw();
+                if let Some(b) = &c.blend {
+                    rd.rt[i] = rg_blend_rt {
+                        enable: 1,
+                        src_color: b.src_color.as_raw(),
+                        dst_color: b.dst_color.as_raw(),
+                        color_op: b.color_op.as_raw(),
+                        src_alpha: b.src_alpha.as_raw(),
+                        dst_alpha: b.dst_alpha.as_raw(),
+                        alpha_op: b.alpha_op.as_raw(),
+                        write_mask: c.write_mask.as_raw(),
+                    };
+                }
+            }
         }
         let state = unsafe { rg_render_state_create(self.0.raw, &rd) };
         Ok(RenderPipelineState(Rc::new(RenderInner {
@@ -175,6 +239,73 @@ impl RenderPipelineState {
     }
 }
 
+/// MTLStencilDescriptor (MTLCompareFunction, MTLStencilOperation values)
+#[derive(Clone, Copy, Debug)]
+pub struct StencilDescriptor {
+    pub compare: u32,
+    pub stencil_failure: u32,
+    pub depth_failure: u32,
+    pub depth_stencil_pass: u32,
+    pub read_mask: u32,
+    pub write_mask: u32,
+}
+
+/// MTLDepthStencilDescriptor
+#[derive(Clone, Copy, Debug)]
+pub struct DepthStencilDescriptor {
+    /// MTLCompareFunction (7 = always: Metal's default)
+    pub depth_compare: u32,
+    pub depth_write: bool,
+    pub front: Option<StencilDescriptor>,
+    pub back: Option<StencilDescriptor>,
+}
+
+impl Default for DepthStencilDescriptor {
+    fn default() -> Self {
+        DepthStencilDescriptor { depth_compare: 7, depth_write: false, front: None, back: None }
+    }
+}
+
+struct DsaInner {
+    dev: Rc<DeviceInner>,
+    raw: *mut rg_dsa,
+}
+
+impl Drop for DsaInner {
+    fn drop(&mut self) {
+        unsafe { rg_dsa_destroy(self.dev.raw, self.raw) }
+    }
+}
+
+/// MTLDepthStencilState
+#[derive(Clone)]
+pub struct DepthStencilState(Rc<DsaInner>);
+
+impl Device {
+    /// `newDepthStencilStateWithDescriptor:`
+    pub fn new_depth_stencil_state(&self, desc: &DepthStencilDescriptor) -> DepthStencilState {
+        let face = |s: &StencilDescriptor| rg_stencil_face {
+            compare: s.compare,
+            fail_op: s.stencil_failure,
+            depth_fail_op: s.depth_failure,
+            pass_op: s.depth_stencil_pass,
+            read_mask: s.read_mask,
+            write_mask: s.write_mask,
+        };
+        // Metal: a face without a stencil descriptor passes always and keeps
+        let off = StencilDescriptor { compare: 7, stencil_failure: 0, depth_failure: 0, depth_stencil_pass: 0, read_mask: 0xff, write_mask: 0xff };
+        let d = rg_dsa_desc {
+            depth_compare: desc.depth_compare,
+            depth_write: desc.depth_write as u32,
+            stencil: (desc.front.is_some() || desc.back.is_some()) as u32,
+            front: face(desc.front.as_ref().unwrap_or(&off)),
+            back: face(desc.back.as_ref().unwrap_or(&off)),
+        };
+        let raw = unsafe { rg_dsa_create(self.0.raw, &d) };
+        DepthStencilState(Rc::new(DsaInner { dev: self.0.clone(), raw }))
+    }
+}
+
 /// MTLLoadAction
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoadAction {
@@ -193,10 +324,45 @@ pub struct ColorAttachment {
     pub clear_color: [f64; 4],
 }
 
+/// MTLRenderPassDepthAttachmentDescriptor + MTLRenderPassStencilAttachmentDescriptor, on one texture
+#[derive(Clone)]
+pub struct DepthAttachment {
+    pub texture: Texture,
+    pub level: u32,
+    pub slice: u32,
+    pub load_action: LoadAction,
+    pub clear_depth: f64,
+    pub stencil_load_action: LoadAction,
+    pub clear_stencil: u32,
+}
+
 /// MTLRenderPassDescriptor (one color attachment so far)
 #[derive(Clone)]
 pub struct RenderPassDescriptor {
-    pub color: ColorAttachment,
+    pub color: Option<ColorAttachment>,
+    pub depth: Option<DepthAttachment>,
+}
+
+/// MTLCullMode
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CullMode {
+    None = 0,
+    Front = 1,
+    Back = 2,
+}
+
+/// MTLWinding
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Winding {
+    Clockwise = 0,
+    CounterClockwise = 1,
+}
+
+/// MTLIndexType
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexType {
+    UInt16 = 0,
+    UInt32 = 1,
 }
 
 /// MTLPrimitiveType
@@ -223,20 +389,56 @@ pub struct RenderCommandEncoder<'a> {
     textures: BTreeMap<(Stage, u32), Texture>,
     samplers: BTreeMap<(Stage, u32), SamplerState>,
     shape: Option<BindShape>,
+    /// MTLCullMode, MTLWinding, MTLTriangleFillMode, MTLDepthClipMode
+    raster: [u32; 4],
+    dss: Option<DepthStencilState>,
 }
 
 impl CommandBuffer {
     /// `renderCommandEncoderWithDescriptor:`
     pub fn render_command_encoder(&mut self, pass: &RenderPassDescriptor) -> Result<RenderCommandEncoder<'_>> {
-        let c = &pass.color;
-        let d = c.texture.descriptor();
-        if d.usage & crate::USAGE_RENDER_TARGET == 0 {
-            return Err("the color attachment's texture was not made with renderTarget usage".into());
+        for t in pass.color.iter().map(|c| &c.texture).chain(pass.depth.iter().map(|d| &d.texture)) {
+            if t.descriptor().usage & crate::USAGE_RENDER_TARGET == 0 {
+                return Err("an attachment's texture was not made with renderTarget usage".into());
+            }
+        }
+        if pass.color.is_none() && pass.depth.is_none() {
+            return Err("a render pass without attachments (not handled yet)".into());
+        }
+        let mut p = rg_pass_desc {
+            color: std::ptr::null_mut(),
+            color_level: 0,
+            color_slice: 0,
+            color_clear: 0,
+            clear_color: [0.0; 4],
+            depth: std::ptr::null_mut(),
+            depth_level: 0,
+            depth_slice: 0,
+            depth_clear: 0,
+            stencil_clear: 0,
+            clear_depth: 1.0,
+            clear_stencil: 0,
+        };
+        if let Some(c) = &pass.color {
+            p.color = c.texture.0.raw;
+            p.color_level = c.level;
+            p.color_slice = c.slice;
+            p.color_clear = (c.load_action == LoadAction::Clear) as u32;
+            p.clear_color = c.clear_color;
+        }
+        if let Some(d) = &pass.depth {
+            p.depth = d.texture.0.raw;
+            p.depth_level = d.level;
+            p.depth_slice = d.slice;
+            p.depth_clear = (d.load_action == LoadAction::Clear) as u32;
+            p.stencil_clear = (d.stencil_load_action == LoadAction::Clear) as u32;
+            p.clear_depth = d.clear_depth;
+            p.clear_stencil = d.clear_stencil;
         }
         let raw = self.dev.0.raw;
         unsafe {
             rg_bind_stages(raw, RG_STAGE_VS | RG_STAGE_FS);
-            rg_begin_render(raw, c.texture.0.raw, c.level, c.slice, c.load_action == LoadAction::Clear, c.clear_color.as_ptr());
+            rg_begin_render(raw, &p);
         }
         Ok(RenderCommandEncoder {
             cb: self,
@@ -247,6 +449,8 @@ impl CommandBuffer {
             textures: BTreeMap::new(),
             samplers: BTreeMap::new(),
             shape: None,
+            raster: [0; 4],
+            dss: None,
         })
     }
 }
@@ -326,6 +530,47 @@ impl RenderCommandEncoder<'_> {
         self.set_sampler_state(Stage::Fragment, sampler, index)
     }
 
+    fn raster(&mut self, i: usize, v: u32) {
+        if self.raster[i] != v {
+            self.raster[i] = v;
+            let r = self.raster;
+            unsafe { rg_set_raster(self.cb.dev.0.raw, r[0], r[1], r[2], r[3]) };
+        }
+    }
+    /// `setCullMode:`
+    pub fn set_cull_mode(&mut self, mode: CullMode) {
+        self.raster(0, mode as u32)
+    }
+    /// `setFrontFacingWinding:`
+    pub fn set_front_facing_winding(&mut self, winding: Winding) {
+        self.raster(1, winding as u32)
+    }
+    /// `setTriangleFillMode:` (false: fill, true: lines)
+    pub fn set_triangle_fill_lines(&mut self, lines: bool) {
+        self.raster(2, lines as u32)
+    }
+    /// `setDepthClipMode:` (false: clip, true: clamp)
+    pub fn set_depth_clamp(&mut self, clamp: bool) {
+        self.raster(3, clamp as u32)
+    }
+    /// `setDepthStencilState:` (None: depth and stencil off)
+    pub fn set_depth_stencil_state(&mut self, dss: Option<&DepthStencilState>) {
+        self.dss = dss.cloned();
+        unsafe { rg_bind_dsa(self.cb.dev.0.raw, dss.map(|d| d.0.raw).unwrap_or(std::ptr::null_mut())) }
+    }
+    /// `setStencilFrontReferenceValue:backReferenceValue:`
+    pub fn set_stencil_reference_values(&mut self, front: u32, back: u32) {
+        unsafe { rg_set_stencil_ref(self.cb.dev.0.raw, front, back) }
+    }
+    /// `setBlendColorRed:green:blue:alpha:`
+    pub fn set_blend_color(&mut self, rgba: [f32; 4]) {
+        unsafe { rg_set_blend_color(self.cb.dev.0.raw, rgba.as_ptr()) }
+    }
+    /// `setScissorRect:`
+    pub fn set_scissor_rect(&mut self, x: u32, y: u32, width: u32, height: u32) {
+        unsafe { rg_set_scissor(self.cb.dev.0.raw, x, y, width, height) }
+    }
+
     /// `setViewport:` (origin top-left, y down, as Metal's)
     pub fn set_viewport(&mut self, x: f64, y: f64, width: f64, height: f64, znear: f64, zfar: f64) {
         unsafe { rg_set_viewport(self.cb.dev.0.raw, x, y, width, height, znear, zfar) }
@@ -333,7 +578,44 @@ impl RenderCommandEncoder<'_> {
 
     /// `drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:`
     pub fn draw_primitives(&mut self, ty: PrimitiveType, vertex_start: u32, vertex_count: u32, instance_count: u32, base_instance: u32) {
-        if let Err(e) = self.draw(ty, vertex_start, vertex_count, instance_count, base_instance) {
+        let call = DrawCall::Primitives { vertex_start, vertex_count, instance_count, base_instance };
+        let r = self.draw(ty, call, None);
+        self.report(r);
+    }
+
+    /// `drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:`
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_indexed_primitives(
+        &mut self,
+        ty: PrimitiveType,
+        index_count: u32,
+        index_type: IndexType,
+        index_buffer: &Buffer,
+        index_buffer_offset: u64,
+        instance_count: u32,
+        base_vertex: i32,
+        base_instance: u32,
+    ) {
+        let size = if index_type == IndexType::UInt16 { 2 } else { 4 };
+        let call = DrawCall::Indexed {
+            index_type: if size == 2 { vk::IndexType::UINT16 } else { vk::IndexType::UINT32 },
+            index_buffer: IndexBufferRef::new(0, index_buffer.0.length),
+            index_count,
+            index_offset: index_buffer_offset,
+            instance_count,
+            base_vertex,
+            base_instance,
+        };
+        let r = if index_buffer_offset % size as u64 != 0 {
+            Err("the index buffer offset is not a multiple of the index size".into())
+        } else {
+            self.draw(ty, call, Some((index_buffer, size)))
+        };
+        self.report(r);
+    }
+
+    fn report(&mut self, r: Result<()>) {
+        if let Err(e) = r {
             if self.cb.error.is_none() {
                 eprintln!("relish-metal: draw failed: {e}");
                 self.cb.error = Some(e.to_string());
@@ -343,7 +625,7 @@ impl RenderCommandEncoder<'_> {
 
     pub fn end_encoding(self) {}
 
-    fn draw(&mut self, ty: PrimitiveType, vertex_start: u32, vertex_count: u32, instance_count: u32, base_instance: u32) -> Result<()> {
+    fn draw(&mut self, ty: PrimitiveType, call: DrawCall, indexed: Option<(&Buffer, u32)>) -> Result<()> {
         let pso = self.pso.clone().ok_or("draw without a render pipeline state")?;
         let dev = self.cb.dev.0.raw;
         let mut state = BindState::default();
@@ -353,19 +635,37 @@ impl RenderCommandEncoder<'_> {
             self.shape = Some(state.shape());
         }
         let plan = pso.plan_for(self.shape.as_ref().unwrap())?;
-        let call = DrawCall::Primitives { vertex_start, vertex_count, instance_count, base_instance };
         let cmds = plan.plan.instantiate_draw(&state, &call)?;
+        if cmds.index_overrun.is_some() {
+            return Err("the draw reads indices past its index buffer (not handled yet)".into());
+        }
         if !cmds.push_holes.is_empty() || !cmds.root_tables.is_empty() || !cmds.descriptor_bytes.is_empty() {
             return Err("the draw needs device addresses, root tables or argument tables (not handled yet)".into());
         }
         if !cmds.buffer_offsets.is_empty() {
             return Err("the pipeline fetches vertex buffers fixed-function (vertex descriptors: not handled yet)".into());
         }
-        let (first, count, instances, base) = match cmds.draw {
-            vk::DrawCommand::Draw { vertex_count, instance_count, first_vertex, first_instance, .. } => {
-                (first_vertex, vertex_count, instance_count, first_instance)
+        enum Go {
+            Draw(u32, u32, u32, u32),
+            Indexed(u32, u32, i32, u32, u32),
+        }
+        let go = match (cmds.draw, indexed) {
+            (vk::DrawCommand::Draw { vertex_count, instance_count, first_vertex, first_instance, .. }, None) => {
+                Go::Draw(first_vertex, vertex_count, instance_count, first_instance)
             }
-            _ => return Err("only direct non-indexed draws so far".into()),
+            (
+                vk::DrawCommand::DrawIndexed {
+                    index_buffer_offset, index_count, instance_count, first_index, vertex_offset, first_instance, ..
+                },
+                Some((_, size)),
+            ) => Go::Indexed(
+                first_index + (index_buffer_offset / size as u64) as u32,
+                index_count,
+                vertex_offset,
+                instance_count,
+                first_instance,
+            ),
+            _ => return Err("only direct draws so far (no indirect)".into()),
         };
         let shaders = pso.shaders_for(&plan)?;
 
@@ -390,7 +690,13 @@ impl RenderCommandEncoder<'_> {
         }
         unsafe {
             rg_bind_render(dev, shaders.vs, shaders.fs, pso.0.state);
-            rg_draw(dev, ty as u32, first, count, instances, base);
+            match go {
+                Go::Draw(first, count, instances, base) => rg_draw(dev, ty as u32, first, count, instances, base),
+                Go::Indexed(first, count, base_vertex, instances, base) => {
+                    let (ib, size) = indexed.unwrap();
+                    rg_draw_indexed(dev, ty as u32, ib.0.raw, size, first, count, base_vertex, instances, base)
+                }
+            }
         }
         Ok(())
     }

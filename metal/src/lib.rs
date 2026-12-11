@@ -43,6 +43,30 @@ pub type Result<T> = std::result::Result<T, Error>;
 const DEFAULT_PROFILE: &str =
     include_str!("../../../../metal-work/metal2vulkan/crates/metal2vulkan-validation/profiles/vk12-floor.json");
 
+/// What the a6xx has beyond the profile (the Vulkan 1.2 floor lists no depth/stencil attachment formats). Until the
+/// Adreno 640 has a profile of its own, the formats this layer maps for depth and stencil are added as freedreno
+/// supports them: attachments, sampling, comparison, copies.
+fn add_a6xx_formats(d: &mut DeviceDescription) {
+    use metal2vulkan::device::FormatProperties;
+    let f = vk::FormatFeatureFlags2::DEPTH_STENCIL_ATTACHMENT
+        | vk::FormatFeatureFlags2::SAMPLED_IMAGE
+        | vk::FormatFeatureFlags2::SAMPLED_IMAGE_DEPTH_COMPARISON
+        | vk::FormatFeatureFlags2::BLIT_SRC
+        | vk::FormatFeatureFlags2::BLIT_DST
+        | vk::FormatFeatureFlags2::TRANSFER_SRC
+        | vk::FormatFeatureFlags2::TRANSFER_DST;
+    for fmt in [
+        vk::Format::D16_UNORM,
+        vk::Format::D32_SFLOAT,
+        vk::Format::S8_UINT,
+        vk::Format::D24_UNORM_S8_UINT,
+        vk::Format::D32_SFLOAT_S8_UINT,
+    ] {
+        let p = d.formats.formats.entry(fmt).or_insert_with(FormatProperties::default);
+        p.optimal_tiling |= f;
+    }
+}
+
 struct DeviceInner {
     raw: *mut rg_device,
     m2v: M2vDevice,
@@ -68,7 +92,8 @@ impl Device {
             Ok(path) => std::fs::read_to_string(path)?,
             Err(_) => DEFAULT_PROFILE.to_string(),
         };
-        let description = DeviceDescription::from_khronos_json(&json, None)?;
+        let mut description = DeviceDescription::from_khronos_json(&json, None)?;
+        add_a6xx_formats(&mut description);
         let m2v = M2vDevice::new(description, DevicePolicy::default())?;
         let raw = unsafe { rg_device_create() };
         if raw.is_null() {
@@ -235,6 +260,11 @@ pub mod pixel_format {
     pub const RGBA16_FLOAT: u32 = 115;
     pub const RGBA32_UINT: u32 = 123;
     pub const RGBA32_FLOAT: u32 = 125;
+    pub const DEPTH16_UNORM: u32 = 250;
+    pub const DEPTH32_FLOAT: u32 = 252;
+    pub const STENCIL8: u32 = 253;
+    pub const DEPTH24_UNORM_STENCIL8: u32 = 255;
+    pub const DEPTH32_FLOAT_STENCIL8: u32 = 260;
 }
 
 /// MTLTextureDescriptor

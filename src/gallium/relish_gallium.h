@@ -126,25 +126,63 @@ rg_shader *rg_shader_create(rg_device *dev, uint32_t stage, const uint32_t *word
                             const rg_spec *spec, uint32_t nspec, const rg_binding *bindings, uint32_t nbindings);
 void rg_shader_destroy(rg_device *dev, rg_shader *sh);
 
-/* a render pipeline's fixed-function state */
+/* a render pipeline's fixed-function state: Vulkan values (VkBlendFactor, VkBlendOp, VkColorComponentFlags) */
+typedef struct rg_blend_rt {
+   uint32_t enable;
+   int32_t src_color, dst_color, color_op, src_alpha, dst_alpha, alpha_op;
+   uint32_t write_mask;
+} rg_blend_rt;
 typedef struct rg_render_desc {
    uint32_t ncolor;
-   uint32_t write_mask[8]; /* VkColorComponentFlags per color attachment */
+   rg_blend_rt rt[8];
 } rg_render_desc;
 typedef struct rg_render_state rg_render_state;
 rg_render_state *rg_render_state_create(rg_device *dev, const rg_render_desc *desc);
 void rg_render_state_destroy(rg_device *dev, rg_render_state *rs);
 
-/* A render pass on one color attachment (a level/slice of a texture made with RENDER_TARGET usage): binds it, clears
- * it when `clear`, sets the viewport to the whole attachment. */
-void rg_begin_render(rg_device *dev, rg_texture *color, uint32_t level, uint32_t slice, bool clear,
-                     const double clear_color[4]);
+/* MTLDepthStencilState: MTLCompareFunction and MTLStencilOperation values */
+typedef struct rg_stencil_face {
+   uint32_t compare, fail_op, depth_fail_op, pass_op, read_mask, write_mask;
+} rg_stencil_face;
+typedef struct rg_dsa_desc {
+   uint32_t depth_compare, depth_write;
+   uint32_t stencil; /* front/back given */
+   rg_stencil_face front, back;
+} rg_dsa_desc;
+typedef struct rg_dsa rg_dsa;
+rg_dsa *rg_dsa_create(rg_device *dev, const rg_dsa_desc *desc);
+void rg_dsa_destroy(rg_device *dev, rg_dsa *dsa);
+void rg_bind_dsa(rg_device *dev, rg_dsa *dsa); /* NULL: depth and stencil off (Metal's default) */
+void rg_set_stencil_ref(rg_device *dev, uint32_t front, uint32_t back);
+void rg_set_blend_color(rg_device *dev, const float rgba[4]);
+
+/* the encoder's rasterizer state: MTLCullMode (0 none, 1 front, 2 back), MTLWinding (0 clockwise, 1 ccw),
+ * MTLTriangleFillMode (0 fill, 1 lines), MTLDepthClipMode (0 clip, 1 clamp) */
+void rg_set_raster(rg_device *dev, uint32_t cull, uint32_t winding, uint32_t fill, uint32_t depth_clamp);
+
+/* A render pass: one color attachment (may be NULL), an optional depth/stencil attachment; each cleared or not.
+ * Sets the viewport and scissor to the whole pass and the default rasterizer and depth/stencil state. */
+typedef struct rg_pass_desc {
+   rg_texture *color;
+   uint32_t color_level, color_slice, color_clear;
+   double clear_color[4];
+   rg_texture *depth;
+   uint32_t depth_level, depth_slice, depth_clear, stencil_clear;
+   double clear_depth;
+   uint32_t clear_stencil;
+} rg_pass_desc;
+void rg_begin_render(rg_device *dev, const rg_pass_desc *pass);
 /* MTLViewport (origin top-left, y down; Metal's clip space is y up, which this flips) */
 void rg_set_viewport(rg_device *dev, double x, double y, double w, double h, double znear, double zfar);
+/* MTLScissorRect */
+void rg_set_scissor(rg_device *dev, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 void rg_bind_render(rg_device *dev, rg_shader *vs, rg_shader *fs, rg_render_state *rs);
 /* mode: VkPrimitiveTopology */
 void rg_draw(rg_device *dev, uint32_t mode, uint32_t first_vertex, uint32_t vertex_count, uint32_t instance_count,
              uint32_t base_instance);
+/* index_size 2 or 4; first_index counts indices from the buffer's start */
+void rg_draw_indexed(rg_device *dev, uint32_t mode, rg_buffer *indices, uint32_t index_size, uint32_t first_index,
+                     uint32_t index_count, int32_t base_vertex, uint32_t instance_count, uint32_t base_instance);
 
 /* Submit what was recorded since the last flush; the fence says when the GPU finished it. */
 rg_fence *rg_flush(rg_device *dev);

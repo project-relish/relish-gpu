@@ -61,3 +61,10 @@ Done: 1 = patch 0010, 2 = patch 0009. 3: already so upstream (fd6_emit_sysmem_pr
 for nondraw batches; what remains is the state restore, which stays). 4: no spin. The "wait" samples are freedreno's
 deferred submit: submits are held for merging and the kernel Submit runs when the fence is first waited on, so the
 fence wait carries the flush_submit_list + Submit cost, and darwin_wait_kfence sleeps in the kernel.
+
+## Device profile
+
+relish-metal compiles for metal2vulkan's Vulkan 1.2 floor profile (vk12-floor.json, embedded), which lists no
+depth/stencil attachment formats; `add_a6xx_formats` adds the depth/stencil formats freedreno supports. To do: an
+Adreno 640 profile of its own (the real format table and limits, from gallium's is_format_supported / caps, or a
+Turnip vulkaninfo profile captured once), so metal2vulkan plans for what the a640 actually has.

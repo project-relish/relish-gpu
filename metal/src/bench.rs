@@ -6,7 +6,7 @@
 use std::ffi::{c_char, c_int, CStr};
 use std::time::Instant;
 
-use crate::{pixel_format as pf, ColorAttachment, LoadAction, PrimitiveType, RenderPassDescriptor, RenderPipelineDescriptor, SamplerDescriptor, USAGE_RENDER_TARGET, USAGE_SHADER_READ, USAGE_SHADER_WRITE, Buffer, CommandBufferStatus, Device, Library, Region, Result, TextureDescriptor, TextureType};
+use crate::{pixel_format as pf, Blend, CullMode, DepthAttachment, DepthStencilDescriptor, IndexType, ColorAttachment, LoadAction, PrimitiveType, RenderPassDescriptor, RenderPipelineDescriptor, SamplerDescriptor, USAGE_RENDER_TARGET, USAGE_SHADER_READ, USAGE_SHADER_WRITE, Buffer, CommandBufferStatus, Device, Library, Region, Result, TextureDescriptor, TextureType};
 
 fn u32s(b: &Buffer) -> Vec<u32> {
     b.as_slice().chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
@@ -376,7 +376,8 @@ fn selftest(dev: &Device, lib: &Library) -> Result<bool> {
     d.usage = USAGE_RENDER_TARGET | USAGE_SHADER_READ;
     let target = dev.new_texture(&d)?;
     let pass = |load_action, clear_color| RenderPassDescriptor {
-        color: ColorAttachment { texture: target.clone(), level: 0, slice: 0, load_action, clear_color },
+        color: Some(ColorAttachment { texture: target.clone(), level: 0, slice: 0, load_action, clear_color }),
+        depth: None,
     };
     let read = |t: &crate::Texture| -> Result<Vec<u8>> {
         let mut back = vec![0u8; (w * h * 4) as usize];
@@ -449,6 +450,171 @@ fn selftest(dev: &Device, lib: &Library) -> Result<bool> {
             println!("relish-metalbench:   rquads pixel ({x},{y}) = {p:?}");
         }
     }
+
+    // the whole target against an expectation per pixel, with a tolerance per channel; prints a few misses
+    let check = |name: &str, back: &[u8], tol: i32, want: &dyn Fn(u32, u32) -> [u8; 4]| -> usize {
+        let mut good = 0;
+        let mut shown = 0;
+        for y in 0..h {
+            for x in 0..w {
+                let p = &back[((y * w + x) * 4) as usize..][..4];
+                let e = want(x, y);
+                if p.iter().zip(e.iter()).all(|(a, b)| (*a as i32 - *b as i32).abs() <= tol) {
+                    good += 1;
+                } else if shown < 4 {
+                    shown += 1;
+                    println!("relish-metalbench:   {name} pixel ({x},{y}) = {p:?}, want {e:?}");
+                }
+            }
+        }
+        good
+    };
+    let f4 = |c: [f32; 4]| -> Vec<u8> { c.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let quadz = |x0: f32, y0: f32, x1: f32, y1: f32, z: f32, cw: bool| -> Vec<u8> {
+        let v = if cw {
+            [[x0, y0], [x0, y1], [x1, y0], [x0, y1], [x1, y1], [x1, y0]]
+        } else {
+            [[x0, y0], [x1, y0], [x0, y1], [x0, y1], [x1, y0], [x1, y1]]
+        };
+        v.iter().flat_map(|[x, y]| [*x, *y, z, 1.0f32]).flat_map(|v| v.to_le_bytes()).collect()
+    };
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    const GREEN: [u8; 4] = [0, 255, 0, 255];
+    const BLUE: [u8; 4] = [0, 0, 255, 255];
+    const BLACK: [u8; 4] = [0, 0, 0, 255];
+
+    // blending: source-over of (1, 0, 0, 0.5) on (0, 0, 1, 1)
+    let t = Instant::now();
+    let mut bd = rd.clone();
+    bd.fragment_function = Some("solid_fs".into());
+    bd.blend[0] = Some(Blend::ALPHA);
+    let blend = dev.new_render_pipeline_state(lib, &bd)?;
+    let mut cb = queue.command_buffer();
+    let mut enc = cb.render_command_encoder(&pass(LoadAction::Clear, [0.0, 0.0, 1.0, 1.0]))?;
+    enc.set_render_pipeline_state(&blend);
+    enc.set_vertex_bytes(&quadz(-1.0, -1.0, 1.0, 1.0, 0.0, false), 0);
+    enc.set_vertex_bytes(&colors([0.0; 4]), 1);
+    enc.set_fragment_bytes(&f4([1.0, 0.0, 0.0, 0.5]), 0);
+    enc.draw_primitives(PrimitiveType::Triangle, 0, 6, 1, 0);
+    enc.end_encoding();
+    cb.commit();
+    cb.wait_until_completed();
+    let back = read(&target)?;
+    let good = check("rblend", &back, 1, &|_, _| [128, 0, 128, 191]);
+    report("rblend", good, (w * h) as usize, t.elapsed().as_secs_f64() * 1e3);
+
+    // depth: a full quad at z 0.5 (red), the left half at 0.7 (green, behind: fails LESS), the right half at 0.3
+    // (blue, in front)
+    let t = Instant::now();
+    let mut dd = TextureDescriptor::new_2d(pf::DEPTH32_FLOAT, w, h, false);
+    dd.usage = USAGE_RENDER_TARGET;
+    let depth = dev.new_texture(&dd)?;
+    let mut zd = rd.clone();
+    zd.fragment_function = Some("solid_fs".into());
+    zd.depth_format = Some(pf::DEPTH32_FLOAT);
+    let zpso = dev.new_render_pipeline_state(lib, &zd)?;
+    let less = dev.new_depth_stencil_state(&DepthStencilDescriptor { depth_compare: 1, depth_write: true, ..Default::default() });
+    let mut cb = queue.command_buffer();
+    let zpass = RenderPassDescriptor {
+        color: Some(ColorAttachment { texture: target.clone(), level: 0, slice: 0, load_action: LoadAction::Clear, clear_color: [0.0, 0.0, 0.0, 1.0] }),
+        depth: Some(DepthAttachment {
+            texture: depth.clone(),
+            level: 0,
+            slice: 0,
+            load_action: LoadAction::Clear,
+            clear_depth: 1.0,
+            stencil_load_action: LoadAction::DontCare,
+            clear_stencil: 0,
+        }),
+    };
+    let mut enc = cb.render_command_encoder(&zpass)?;
+    enc.set_render_pipeline_state(&zpso);
+    enc.set_depth_stencil_state(Some(&less));
+    enc.set_vertex_bytes(&colors([0.0; 4]), 1);
+    for (q, c) in [
+        (quadz(-1.0, -1.0, 1.0, 1.0, 0.5, false), [1.0, 0.0, 0.0, 1.0]),
+        (quadz(-1.0, -1.0, 0.0, 1.0, 0.7, false), [0.0, 1.0, 0.0, 1.0]),
+        (quadz(0.0, -1.0, 1.0, 1.0, 0.3, false), [0.0, 0.0, 1.0, 1.0]),
+    ] {
+        enc.set_vertex_bytes(&q, 0);
+        enc.set_fragment_bytes(&f4(c), 0);
+        enc.draw_primitives(PrimitiveType::Triangle, 0, 6, 1, 0);
+    }
+    enc.end_encoding();
+    cb.commit();
+    cb.wait_until_completed();
+    if let Some(e) = cb.error() {
+        return Err(format!("rdepth: {e}").into());
+    }
+    let back = read(&target)?;
+    let good = check("rdepth", &back, 0, &|x, _| if x < w / 2 { RED } else { BLUE });
+    report("rdepth", good, (w * h) as usize, t.elapsed().as_secs_f64() * 1e3);
+
+    // culling: back faces culled, Metal's default front winding (clockwise in its y-up clip space): the left
+    // quad winds clockwise (kept), the right one counter-clockwise (culled)
+    let t = Instant::now();
+    let mut cb = queue.command_buffer();
+    let mut enc = cb.render_command_encoder(&pass(LoadAction::Clear, [0.0, 0.0, 0.0, 1.0]))?;
+    enc.set_render_pipeline_state(&solid);
+    enc.set_cull_mode(CullMode::Back);
+    enc.set_vertex_bytes(&colors([0.0; 4]), 1);
+    enc.set_fragment_bytes(&f4([1.0, 0.0, 0.0, 1.0]), 0);
+    enc.set_vertex_bytes(&quadz(-1.0, -1.0, 0.0, 1.0, 0.0, true), 0);
+    enc.draw_primitives(PrimitiveType::Triangle, 0, 6, 1, 0);
+    enc.set_vertex_bytes(&quadz(0.0, -1.0, 1.0, 1.0, 0.0, false), 0);
+    enc.draw_primitives(PrimitiveType::Triangle, 0, 6, 1, 0);
+    enc.end_encoding();
+    cb.commit();
+    cb.wait_until_completed();
+    let back = read(&target)?;
+    let good = check("rcull", &back, 0, &|x, _| if x < w / 2 { RED } else { BLACK });
+    report("rcull", good, (w * h) as usize, t.elapsed().as_secs_f64() * 1e3);
+    if good != (w * h) as usize {
+        let p = |x: u32| back[((h / 2 * w + x) * 4) as usize];
+        println!("relish-metalbench:   rcull: left red {} right red {} (left only = right; right only = the winding is inverted: RG_WINDING_FLIP)", p(w / 4) == 255, p(3 * w / 4) == 255);
+    }
+
+    // indexed draw: 4 vertices, 6 u16 indices after 2 unused ones (index buffer offset 4), the top half in green
+    let t = Instant::now();
+    let ib = dev.new_buffer(16)?;
+    write(&ib, &[9u16, 9, 0, 1, 2, 2, 1, 3][..]);
+    let verts: Vec<u8> = [[-1.0f32, 0.0], [1.0, 0.0], [-1.0, 1.0], [1.0, 1.0]]
+        .iter()
+        .flat_map(|[x, y]| [*x, *y, 0.0, 1.0])
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let mut cb = queue.command_buffer();
+    let mut enc = cb.render_command_encoder(&pass(LoadAction::Clear, [0.0, 0.0, 0.0, 1.0]))?;
+    enc.set_render_pipeline_state(&varying);
+    enc.set_vertex_bytes(&verts, 0);
+    enc.set_vertex_bytes(&colors([0.0, 1.0, 0.0, 1.0]), 1);
+    enc.draw_indexed_primitives(PrimitiveType::Triangle, 6, IndexType::UInt16, &ib, 4, 1, 0, 0);
+    enc.end_encoding();
+    cb.commit();
+    cb.wait_until_completed();
+    if let Some(e) = cb.error() {
+        return Err(format!("rindexed: {e}").into());
+    }
+    let back = read(&target)?;
+    let good = check("rindexed", &back, 0, &|_, y| if y < h / 2 { GREEN } else { BLACK });
+    report("rindexed", good, (w * h) as usize, t.elapsed().as_secs_f64() * 1e3);
+
+    // scissor: a full-target quad through a 16x12 scissor at (8, 4)
+    let t = Instant::now();
+    let mut cb = queue.command_buffer();
+    let mut enc = cb.render_command_encoder(&pass(LoadAction::Clear, [0.0, 0.0, 0.0, 1.0]))?;
+    enc.set_render_pipeline_state(&solid);
+    enc.set_scissor_rect(8, 4, 16, 12);
+    enc.set_vertex_bytes(&quadz(-1.0, -1.0, 1.0, 1.0, 0.0, false), 0);
+    enc.set_vertex_bytes(&colors([0.0; 4]), 1);
+    enc.set_fragment_bytes(&f4([0.0, 0.0, 1.0, 1.0]), 0);
+    enc.draw_primitives(PrimitiveType::Triangle, 0, 6, 1, 0);
+    enc.end_encoding();
+    cb.commit();
+    cb.wait_until_completed();
+    let back = read(&target)?;
+    let good = check("rscissor", &back, 0, &|x, y| if (8..24).contains(&x) && (4..16).contains(&y) { BLUE } else { BLACK });
+    report("rscissor", good, (w * h) as usize, t.elapsed().as_secs_f64() * 1e3);
     Ok(all)
 }
 
