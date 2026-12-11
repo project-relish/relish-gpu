@@ -1,0 +1,16 @@
+diff -ruN a/src/gallium/drivers/freedreno/freedreno_gmem.c b/src/gallium/drivers/freedreno/freedreno_gmem.c
+--- a/src/gallium/drivers/freedreno/freedreno_gmem.c	2026-12-11 09:39:37.597003891 +0000
++++ b/src/gallium/drivers/freedreno/freedreno_gmem.c	2026-12-11 09:39:37.606003891 +0000
+@@ -799,7 +799,11 @@
+ 
+    flush_ring(batch);
+ 
+-   u_trace_flush(&batch->trace, NULL, U_TRACE_FRAME_UNKNOWN, false);
++   /* Only with tracing on: u_trace_flush() allocates a flush record and queues it to the trace thread for every
++    * batch even when no tracepoint recorded anything, a calloc and a cross-thread wakeup per submit for nothing.
++    * The batch's (empty) trace is released with the batch (u_trace_fini). */
++   if (u_trace_enabled(&ctx->trace_context))
++      u_trace_flush(&batch->trace, NULL, U_TRACE_FRAME_UNKNOWN, false);
+ }
+ 
+ /* Determine a worst-case estimate (ie. assuming we don't eliminate an

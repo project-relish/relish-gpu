@@ -43,3 +43,16 @@
   render needs care (Zink and d3d12 drivers show the other direction works).
 - freedreno assumes Linux in places (dma-buf, sync_file, os_* helpers); the Turnip darwin port already solved
   most of these (mesa-darwin-os-misc-sysctl.patch etc.).
+
+## Per-command-buffer cost (profile 2026-12-11, relish-metalbench, 1 dispatch per command buffer, after 0008)
+
+CPU of one command buffer, by share of samples: freedreno batch creation 25% (submit object, two ring BOs from the
+ring heap, resource set and BO hash tables, subpass); first launch_grid in the batch 12% (full a6xx compute state
+emitted again) + resource tracking 5%; flush 15% (render_sysmem: sysmem prep and state restore, ring finalize, BO
+list building through the submit's hash tables); kernel Submit 11% (~12 µs); fence wait 19%; the Rust frontend ~1%.
+Next, as freedreno patches, each measured on its own:
+1. reuse ring BOs per context (a small free list checked against the last fence) instead of heap alloc/free per batch
+2. size the submit's BO and suballoc hash tables once and clear them (no create/destroy per submit)
+3. compute-only batches: skip the sysmem render prep that only draws need (keep the state restore: the GPU is shared
+   with WindowServer's Turnip contexts, so state is not preserved between our submits)
+4. see whether the fence wait spins (fd_pipe_fence_finish samples while the GPU runs): wait in the kernel instead

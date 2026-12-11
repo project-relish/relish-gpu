@@ -59,6 +59,9 @@ fine in userland, and the driver as a whole is then LGPL-3.0 if we link it. Noth
 - `tools/m4/galliumbench.c`: the same loop straight on gallium, the floor (`GB_DEDUPE=1`: state bound once)
 - `patches/mesa/0006-util-futex-darwin-os_sync.patch`: futexes on Darwin (os_sync_wait_on_address), so Mesa's
   mutexes and fences stop going through pthread
+- `patches/mesa/0008-freedreno-u_trace-flush-only-when-tracing.patch`: freedreno queued an (empty) u_trace flush record
+  to the trace thread for every batch with tracing off: a calloc and a thread wakeup per submit (1 dispatch per flush:
+  flush 44 -> 34.5 µs, 6,653 -> 7,011/s). Worth sending upstream
 - `FD_DARWIN_STATS=1`: per-method call counts and time of the darwin backend, printed at exit
 - `tools/symbolize-profile.sh`: the kernel profiler's report (`kern.sweet_profile`) symbolized with the Mac's binary
 - `metal/` (Rust, `relish-metal`): the Metal-shaped API (Device, Library, ComputePipelineState, Buffer, CommandQueue,
