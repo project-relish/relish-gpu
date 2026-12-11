@@ -1,5 +1,0 @@
-  CC darwin_device.c
-  CC darwin_bo.c
-  CC darwin_pipe.c
-  CC m1test.c
--rwxr-xr-x  1 coreycusick  staff  195088 Dec 11 03:31 /Users/coreycusick/Documents/Codex/2026-11-06/ok/work/relish/relish-gpu/out/m1test

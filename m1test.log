@@ -1,8 +1,0 @@
-m1test: opening the GPU
-m1test: device open, making the pipe
-m1test: gpu 640, chip 0x6040001, gmem 1024 KiB, va 0x40000000
-m1test: bo iova 0x43fffb000, map 0x1059bb000
-m1test: building the submit
-m1test: submitted, fence wait 0, cpu_prep 0 (kernel fence 932)
-m1test: 16/16 words written by the GPU (first 0xcafe0001), timestamp 4733595359 -> 4733633771
-m1test: PASS
