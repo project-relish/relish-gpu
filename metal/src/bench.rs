@@ -6,7 +6,7 @@
 use std::ffi::{c_char, c_int, CStr};
 use std::time::Instant;
 
-use crate::{Buffer, CommandBufferStatus, Device, Library, Result};
+use crate::{pixel_format as pf, Buffer, CommandBufferStatus, Device, Library, Region, Result, TextureDescriptor, TextureType};
 
 fn u32s(b: &Buffer) -> Vec<u32> {
     b.as_slice().chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
@@ -17,6 +17,33 @@ fn f32s(b: &Buffer) -> Vec<f32> {
 fn write<T: Copy>(b: &Buffer, v: &[T]) {
     let n = std::mem::size_of_val(v).min(b.length() as usize);
     unsafe { std::ptr::copy_nonoverlapping(v.as_ptr() as *const u8, b.contents(), n) }
+}
+
+/// Distinct texel contents for a w x h image of `fmt`: integers for the normalized formats, finite values for the
+/// float ones (so no copy path can canonicalize a NaN and fail the comparison for the wrong reason).
+fn texels(fmt: u32, w: u32, h: u32, salt: u32) -> Vec<u8> {
+    let n = (w * h) as usize;
+    let mut out = Vec::new();
+    for i in 0..n {
+        let k = (i as u32).wrapping_mul(2654435761).wrapping_add(salt.wrapping_mul(97));
+        match fmt {
+            pf::R32_FLOAT => out.extend_from_slice(&((k % 100000) as f32 * 0.25).to_le_bytes()),
+            pf::RGBA32_FLOAT => {
+                for c in 0..4 {
+                    out.extend_from_slice(&(((k >> c) % 4096) as f32 - 2048.0).to_le_bytes());
+                }
+            }
+            pf::RGBA16_FLOAT => {
+                for c in 0..4u32 {
+                    // halves in [1, 2): exponent 15, a 10-bit mantissa
+                    out.extend_from_slice(&(0x3c00u16 | ((k >> (c * 3)) & 0x3ff) as u16).to_le_bytes());
+                }
+            }
+            pf::R8_UNORM => out.push(k as u8),
+            _ => out.extend_from_slice(&k.to_le_bytes()),
+        }
+    }
+    out
 }
 
 fn selftest(dev: &Device, lib: &Library) -> Result<bool> {
@@ -167,6 +194,123 @@ fn selftest(dev: &Device, lib: &Library) -> Result<bool> {
     let good = u32s(&b).iter().enumerate().filter(|(i, &v)| v == 0x3000_0000 + *i as u32).count()
         + u32s(&a).iter().enumerate().filter(|(i, &v)| v == 0x4000_0000 + *i as u32).count();
     report("ordering", good, 2 * N as usize, t.elapsed().as_secs_f64() * 1e3);
+
+    // textures (M5 groundwork): replaceRegion / getBytes round trips, per format, odd sizes (row pitch) and mips
+    let t = Instant::now();
+    let (mut good, mut total) = (0usize, 0usize);
+    for &fmt in &[pf::RGBA8_UNORM, pf::BGRA8_UNORM, pf::R32_FLOAT, pf::RGBA16_FLOAT, pf::R8_UNORM, pf::RGBA32_FLOAT] {
+        let tex = dev.new_texture(&TextureDescriptor::new_2d(fmt, 67, 45, true))?;
+        let bpp = tex.bytes_per_pixel() as usize;
+        for level in 0..3u32 {
+            let [w, h, _] = tex.level_size(level);
+            let data = texels(fmt, w, h, level);
+            let row = w as usize * bpp;
+            tex.replace_region(Region::new_2d(0, 0, w, h), level, 0, &data, row as u32, 0)?;
+            let mut back = vec![0u8; data.len()];
+            tex.get_bytes(&mut back, row as u32, 0, Region::new_2d(0, 0, w, h), level, 0)?;
+            good += back.iter().zip(&data).filter(|(a, b)| a == b).count();
+            total += data.len();
+        }
+        // a sub-region of level 0, from a source with a wider row pitch than the region
+        let (sx, sy, sw, sh) = (5u32, 7u32, 20u32, 11u32);
+        let pitch = (sw as usize + 3) * bpp;
+        let mut sub = vec![0u8; pitch * sh as usize];
+        for y in 0..sh as usize {
+            for x in 0..sw as usize {
+                let v = texels(fmt, 1, 1, 100 + (y * 31 + x) as u32);
+                sub[y * pitch + x * bpp..][..bpp].copy_from_slice(&v);
+            }
+        }
+        tex.replace_region(Region::new_2d(sx, sy, sw, sh), 0, 0, &sub, pitch as u32, 0)?;
+        let mut back = vec![0u8; pitch * sh as usize];
+        tex.get_bytes(&mut back, pitch as u32, 0, Region::new_2d(sx, sy, sw, sh), 0, 0)?;
+        for y in 0..sh as usize {
+            let a = &back[y * pitch..][..sw as usize * bpp];
+            let b = &sub[y * pitch..][..sw as usize * bpp];
+            good += a.iter().zip(b).filter(|(p, q)| p == q).count();
+            total += a.len();
+        }
+    }
+    report("texrw", good, total, t.elapsed().as_secs_f64() * 1e3);
+
+    // a 2D array (each slice its own contents) and a 3D texture (bytesPerImage)
+    let t = Instant::now();
+    let (mut good, mut total) = (0usize, 0usize);
+    let mut d = TextureDescriptor::new_2d(pf::RGBA8_UNORM, 33, 17, false);
+    d.texture_type = TextureType::D2Array;
+    d.array_length = 3;
+    let arr = dev.new_texture(&d)?;
+    let slices: Vec<Vec<u8>> = (0..3).map(|s| texels(pf::RGBA8_UNORM, 33, 17, 50 + s)).collect();
+    for (i, data) in slices.iter().enumerate() {
+        arr.replace_region(Region::new_2d(0, 0, 33, 17), 0, i as u32, data, 33 * 4, 0)?;
+    }
+    for (i, data) in slices.iter().enumerate() {
+        let mut back = vec![0u8; data.len()];
+        arr.get_bytes(&mut back, 33 * 4, 0, Region::new_2d(0, 0, 33, 17), 0, i as u32)?;
+        good += back.iter().zip(data).filter(|(a, b)| a == b).count();
+        total += data.len();
+    }
+    let mut d = TextureDescriptor::new_2d(pf::R32_FLOAT, 19, 13, false);
+    d.texture_type = TextureType::D3;
+    d.depth = 5;
+    let vol = dev.new_texture(&d)?;
+    let data = texels(pf::R32_FLOAT, 19, 13 * 5, 77);
+    let region = Region { origin: [0, 0, 0], size: [19, 13, 5] };
+    vol.replace_region(region, 0, 0, &data, 19 * 4, 19 * 13 * 4)?;
+    let mut back = vec![0u8; data.len()];
+    vol.get_bytes(&mut back, 19 * 4, 19 * 13 * 4, region, 0, 0)?;
+    good += back.iter().zip(&data).filter(|(a, b)| a == b).count();
+    total += data.len();
+    report("texlayers", good, total, t.elapsed().as_secs_f64() * 1e3);
+
+    // blit copyFromTexture: a region of A's level 0 into B at another origin, and A's level 1 into B's level 1; the
+    // rest of B keeps what it had
+    let t = Instant::now();
+    let (mut good, mut total) = (0usize, 0usize);
+    for &fmt in &[pf::RGBA8_UNORM, pf::R32_FLOAT] {
+        let a = dev.new_texture(&TextureDescriptor::new_2d(fmt, 64, 64, true))?;
+        let b = dev.new_texture(&TextureDescriptor::new_2d(fmt, 64, 64, true))?;
+        let bpp = a.bytes_per_pixel() as usize;
+        let mut want = Vec::new();
+        for level in 0..2u32 {
+            let [w, h, _] = a.level_size(level);
+            let da = texels(fmt, w, h, 10 + level);
+            let db = texels(fmt, w, h, 20 + level);
+            a.replace_region(Region::new_2d(0, 0, w, h), level, 0, &da, w * bpp as u32, 0)?;
+            b.replace_region(Region::new_2d(0, 0, w, h), level, 0, &db, w * bpp as u32, 0)?;
+            want.push((da, db, w, h));
+        }
+        let mut cb = queue.command_buffer();
+        let mut blit = cb.blit_command_encoder();
+        blit.copy_from_texture(&a, 0, 0, [9, 4, 0], [30, 21, 1], &b, 0, 0, [17, 30, 0]);
+        blit.copy_from_texture(&a, 0, 1, [0, 0, 0], [32, 32, 1], &b, 0, 1, [0, 0, 0]);
+        blit.end_encoding();
+        cb.commit();
+        cb.wait_until_completed();
+        if let Some(e) = cb.error() {
+            return Err(e.to_string().into());
+        }
+        for (level, (da, db, w, h)) in want.iter().enumerate() {
+            let mut back = vec![0u8; da.len()];
+            b.get_bytes(&mut back, w * bpp as u32, 0, Region::new_2d(0, 0, *w, *h), level as u32, 0)?;
+            for y in 0..*h as usize {
+                for x in 0..*w as usize {
+                    let at = (y * *w as usize + x) * bpp;
+                    let expect = if level == 1 {
+                        &da[at..at + bpp]
+                    } else if (17..47).contains(&x) && (30..51).contains(&y) {
+                        let s = ((y - 30 + 4) * *w as usize + (x - 17 + 9)) * bpp;
+                        &da[s..s + bpp]
+                    } else {
+                        &db[at..at + bpp]
+                    };
+                    good += (back[at..at + bpp] == *expect) as usize;
+                    total += 1;
+                }
+            }
+        }
+    }
+    report("texcopy", good, total, t.elapsed().as_secs_f64() * 1e3);
     Ok(all)
 }
 

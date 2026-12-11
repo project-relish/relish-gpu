@@ -16,6 +16,12 @@ typedef struct rg_device rg_device;
 typedef struct rg_buffer rg_buffer;
 typedef struct rg_compute rg_compute;
 typedef struct rg_fence rg_fence;
+typedef struct rg_texture rg_texture;
+
+/* Texture types (MTLTextureType subset) */
+enum rg_texture_type { RG_TEX_2D = 0, RG_TEX_2D_ARRAY = 1, RG_TEX_3D = 2 };
+/* Usage bits (MTLTextureUsage) */
+enum { RG_USAGE_SHADER_READ = 1, RG_USAGE_SHADER_WRITE = 2, RG_USAGE_RENDER_TARGET = 4 };
 
 /* One binding of a pipeline's Vulkan layout: set/binding -> a gallium SSBO (uniform = false) or constant buffer (true)
  * index. Constant buffer 0 is reserved for push constants. */
@@ -52,6 +58,20 @@ void rg_set_ssbo(rg_device *dev, uint32_t index, rg_buffer *buf, uint64_t offset
 void rg_set_cbuf(rg_device *dev, uint32_t index, rg_buffer *buf, uint64_t offset, uint64_t size);
 void rg_set_cbuf_bytes(rg_device *dev, uint32_t index, const void *bytes, uint32_t size);
 void rg_dispatch(rg_device *dev, const uint32_t groups[3], const uint32_t block[3]);
+
+/* Textures. Formats are MTLPixelFormat values; rg_format_supported says which this layer maps (and its bytes per
+ * pixel). Contents go in and out through gallium transfers, which wait for the GPU work that uses the texture. */
+uint32_t rg_format_bytes(uint32_t mtl_pixel_format); /* 0: not supported */
+rg_texture *rg_texture_create(rg_device *dev, uint32_t mtl_pixel_format, uint32_t type, uint32_t width, uint32_t height,
+                              uint32_t depth, uint32_t array_length, uint32_t mip_levels, uint32_t usage);
+void rg_texture_destroy(rg_device *dev, rg_texture *tex);
+void rg_texture_replace(rg_device *dev, rg_texture *tex, uint32_t level, uint32_t slice, const uint32_t origin[3],
+                        const uint32_t size[3], const void *bytes, uint32_t bytes_per_row, uint32_t bytes_per_image);
+void rg_texture_read(rg_device *dev, rg_texture *tex, uint32_t level, uint32_t slice, const uint32_t origin[3],
+                     const uint32_t size[3], void *bytes, uint32_t bytes_per_row, uint32_t bytes_per_image);
+void rg_copy_texture(rg_device *dev, rg_texture *src, uint32_t src_slice, uint32_t src_level, const uint32_t src_origin[3],
+                     const uint32_t size[3], rg_texture *dst, uint32_t dst_slice, uint32_t dst_level,
+                     const uint32_t dst_origin[3]);
 
 /* Blit encoder work on buffers (the a6xx 2D engine; freedreno falls back to the CPU only for what it cannot do).
  * Ordered with dispatches on the same context by freedreno's resource tracking. */

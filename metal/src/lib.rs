@@ -109,6 +109,31 @@ impl Device {
         })))
     }
 
+    /// `newTextureWithDescriptor:` (private storage: contents through `replace_region` / `get_bytes`).
+    pub fn new_texture(&self, desc: &TextureDescriptor) -> Result<Texture> {
+        let bpp = unsafe { rg_format_bytes(desc.pixel_format) };
+        if bpp == 0 {
+            return Err(format!("pixel format {} is not supported yet", desc.pixel_format).into());
+        }
+        let raw = unsafe {
+            rg_texture_create(
+                self.0.raw,
+                desc.pixel_format,
+                desc.texture_type as u32,
+                desc.width,
+                desc.height,
+                desc.depth,
+                desc.array_length,
+                desc.mipmap_level_count,
+                desc.usage,
+            )
+        };
+        if raw.is_null() {
+            return Err(format!("cannot create a {}x{} texture of format {}", desc.width, desc.height, desc.pixel_format).into());
+        }
+        Ok(Texture(Rc::new(TextureInner { dev: self.0.clone(), raw, desc: desc.clone(), bytes_per_pixel: bpp })))
+    }
+
     pub fn new_command_queue(&self) -> CommandQueue {
         CommandQueue { dev: self.clone(), state: Rc::new(RefCell::new(None)) }
     }
@@ -151,6 +176,179 @@ impl Buffer {
     /// The buffer's bytes, for reading results after `wait_until_completed`.
     pub fn as_slice(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.0.contents, self.0.length as usize) }
+    }
+}
+
+/// MTLTextureType (the ones supported so far)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextureType {
+    D2 = 0,
+    D2Array = 1,
+    D3 = 2,
+}
+
+/// MTLTextureUsage bits
+pub const USAGE_SHADER_READ: u32 = 1;
+pub const USAGE_SHADER_WRITE: u32 = 2;
+pub const USAGE_RENDER_TARGET: u32 = 4;
+
+/// MTLPixelFormat values this layer maps (relish_gallium.c `mtl_format`)
+pub mod pixel_format {
+    pub const R8_UNORM: u32 = 10;
+    pub const R16_FLOAT: u32 = 25;
+    pub const RG8_UNORM: u32 = 30;
+    pub const R32_UINT: u32 = 53;
+    pub const R32_SINT: u32 = 54;
+    pub const R32_FLOAT: u32 = 55;
+    pub const RG16_FLOAT: u32 = 65;
+    pub const RGBA8_UNORM: u32 = 70;
+    pub const RGBA8_UNORM_SRGB: u32 = 71;
+    pub const BGRA8_UNORM: u32 = 80;
+    pub const BGRA8_UNORM_SRGB: u32 = 81;
+    pub const RGB10A2_UNORM: u32 = 90;
+    pub const RG32_FLOAT: u32 = 105;
+    pub const RGBA16_FLOAT: u32 = 115;
+    pub const RGBA32_UINT: u32 = 123;
+    pub const RGBA32_FLOAT: u32 = 125;
+}
+
+/// MTLTextureDescriptor
+#[derive(Clone, Debug)]
+pub struct TextureDescriptor {
+    pub texture_type: TextureType,
+    pub pixel_format: u32,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub array_length: u32,
+    pub mipmap_level_count: u32,
+    pub usage: u32,
+}
+
+impl TextureDescriptor {
+    /// `texture2DDescriptorWithPixelFormat:width:height:mipmapped:` (mipmapped: the full chain)
+    pub fn new_2d(pixel_format: u32, width: u32, height: u32, mipmapped: bool) -> TextureDescriptor {
+        let levels = if mipmapped { 32 - width.max(height).max(1).leading_zeros() } else { 1 };
+        TextureDescriptor {
+            texture_type: TextureType::D2,
+            pixel_format,
+            width,
+            height,
+            depth: 1,
+            array_length: 1,
+            mipmap_level_count: levels,
+            usage: USAGE_SHADER_READ,
+        }
+    }
+}
+
+/// MTLRegion
+#[derive(Clone, Copy, Debug)]
+pub struct Region {
+    pub origin: [u32; 3],
+    pub size: [u32; 3],
+}
+
+impl Region {
+    pub fn new_2d(x: u32, y: u32, width: u32, height: u32) -> Region {
+        Region { origin: [x, y, 0], size: [width, height, 1] }
+    }
+}
+
+struct TextureInner {
+    dev: Rc<DeviceInner>,
+    raw: *mut rg_texture,
+    desc: TextureDescriptor,
+    bytes_per_pixel: u32,
+}
+
+impl Drop for TextureInner {
+    fn drop(&mut self) {
+        unsafe { rg_texture_destroy(self.dev.raw, self.raw) }
+    }
+}
+
+#[derive(Clone)]
+pub struct Texture(Rc<TextureInner>);
+
+impl Texture {
+    pub fn descriptor(&self) -> &TextureDescriptor {
+        &self.0.desc
+    }
+    pub fn bytes_per_pixel(&self) -> u32 {
+        self.0.bytes_per_pixel
+    }
+
+    /// The size of mip `level` (width, height, depth).
+    pub fn level_size(&self, level: u32) -> [u32; 3] {
+        let d = &self.0.desc;
+        let depth = if d.texture_type == TextureType::D3 { (d.depth >> level).max(1) } else { 1 };
+        [(d.width >> level).max(1), (d.height >> level).max(1), depth]
+    }
+
+    fn check(&self, level: u32, slice: u32, region: &Region) -> Result<()> {
+        let d = &self.0.desc;
+        let s = self.level_size(level);
+        let slices = if d.texture_type == TextureType::D2Array { d.array_length } else { 1 };
+        if level >= d.mipmap_level_count.max(1) || slice >= slices {
+            return Err(format!("level {level} / slice {slice} out of range").into());
+        }
+        for a in 0..3 {
+            if region.size[a] == 0 || region.origin[a] + region.size[a] > s[a] {
+                return Err(format!("region {region:?} outside level {level} ({}x{}x{})", s[0], s[1], s[2]).into());
+            }
+        }
+        Ok(())
+    }
+
+    /// `replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:`
+    pub fn replace_region(&self, region: Region, level: u32, slice: u32, bytes: &[u8], bytes_per_row: u32, bytes_per_image: u32) -> Result<()> {
+        self.check(level, slice, &region)?;
+        let need = (region.size[2] as u64 - 1) * bytes_per_image as u64
+            + (region.size[1] as u64 - 1) * bytes_per_row as u64
+            + region.size[0] as u64 * self.0.bytes_per_pixel as u64;
+        if (bytes.len() as u64) < need {
+            return Err(format!("{} bytes given, the region needs {need}", bytes.len()).into());
+        }
+        unsafe {
+            rg_texture_replace(
+                self.0.dev.raw,
+                self.0.raw,
+                level,
+                slice,
+                region.origin.as_ptr(),
+                region.size.as_ptr(),
+                bytes.as_ptr().cast(),
+                bytes_per_row,
+                bytes_per_image,
+            )
+        };
+        Ok(())
+    }
+
+    /// `getBytes:bytesPerRow:bytesPerImage:fromRegion:mipmapLevel:slice:`
+    pub fn get_bytes(&self, bytes: &mut [u8], bytes_per_row: u32, bytes_per_image: u32, region: Region, level: u32, slice: u32) -> Result<()> {
+        self.check(level, slice, &region)?;
+        let need = (region.size[2] as u64 - 1) * bytes_per_image as u64
+            + (region.size[1] as u64 - 1) * bytes_per_row as u64
+            + region.size[0] as u64 * self.0.bytes_per_pixel as u64;
+        if (bytes.len() as u64) < need {
+            return Err(format!("{} bytes of room, the region needs {need}", bytes.len()).into());
+        }
+        unsafe {
+            rg_texture_read(
+                self.0.dev.raw,
+                self.0.raw,
+                level,
+                slice,
+                region.origin.as_ptr(),
+                region.size.as_ptr(),
+                bytes.as_mut_ptr().cast(),
+                bytes_per_row,
+                bytes_per_image,
+            )
+        };
+        Ok(())
     }
 }
 
@@ -702,6 +900,50 @@ impl BlitCommandEncoder<'_> {
             return;
         }
         unsafe { rg_copy_buffer(self.cb.dev.0.raw, src.0.raw, src_offset, dst.0.raw, dst_offset, size) }
+    }
+
+    /// `copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:`
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_from_texture(
+        &mut self,
+        src: &Texture,
+        src_slice: u32,
+        src_level: u32,
+        src_origin: [u32; 3],
+        size: [u32; 3],
+        dst: &Texture,
+        dst_slice: u32,
+        dst_level: u32,
+        dst_origin: [u32; 3],
+    ) {
+        let r = src
+            .check(src_level, src_slice, &Region { origin: src_origin, size })
+            .and_then(|_| dst.check(dst_level, dst_slice, &Region { origin: dst_origin, size }))
+            .and_then(|_| {
+                if src.0.bytes_per_pixel != dst.0.bytes_per_pixel {
+                    Err("texture copy between formats of different sizes".into())
+                } else {
+                    Ok(())
+                }
+            });
+        if let Err(e) = r {
+            self.fail(e.to_string());
+            return;
+        }
+        unsafe {
+            rg_copy_texture(
+                self.cb.dev.0.raw,
+                src.0.raw,
+                src_slice,
+                src_level,
+                src_origin.as_ptr(),
+                size.as_ptr(),
+                dst.0.raw,
+                dst_slice,
+                dst_level,
+                dst_origin.as_ptr(),
+            )
+        }
     }
 
     /// `fillBuffer:range:value:`

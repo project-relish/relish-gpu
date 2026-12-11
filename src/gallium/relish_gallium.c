@@ -18,6 +18,7 @@
 #include "pipe/p_state.h"
 #include "util/driconf.h"
 #include "util/macros.h"
+#include "util/format/u_format.h"
 #include "util/u_inlines.h"
 #include "util/u_math.h"
 #include "util/xmlconfig.h"
@@ -59,6 +60,11 @@ struct rg_compute {
 
 struct rg_fence {
    struct pipe_fence_handle *fence;
+};
+
+struct rg_texture {
+   struct pipe_resource *res;
+   uint32_t type;
 };
 
 rg_device *
@@ -368,6 +374,130 @@ rg_fill_buffer(rg_device *dev, rg_buffer *buf, uint64_t offset, uint64_t size, u
    uint32_t v = value * 0x01010101u;
    int width = (offset % 4 == 0 && size % 4 == 0) ? 4 : (offset % 2 == 0 && size % 2 == 0) ? 2 : 1;
    dev->ctx->clear_buffer(dev->ctx, buf->res, (unsigned)offset, (unsigned)size, &v, width);
+}
+
+/* MTLPixelFormat -> pipe_format (the formats this layer maps so far) */
+static enum pipe_format
+mtl_format(uint32_t f)
+{
+   switch (f) {
+   case 10: return PIPE_FORMAT_R8_UNORM;            /* R8Unorm */
+   case 25: return PIPE_FORMAT_R16_FLOAT;           /* R16Float */
+   case 30: return PIPE_FORMAT_R8G8_UNORM;          /* RG8Unorm */
+   case 53: return PIPE_FORMAT_R32_UINT;            /* R32Uint */
+   case 54: return PIPE_FORMAT_R32_SINT;            /* R32Sint */
+   case 55: return PIPE_FORMAT_R32_FLOAT;           /* R32Float */
+   case 65: return PIPE_FORMAT_R16G16_FLOAT;        /* RG16Float */
+   case 70: return PIPE_FORMAT_R8G8B8A8_UNORM;      /* RGBA8Unorm */
+   case 71: return PIPE_FORMAT_R8G8B8A8_SRGB;       /* RGBA8Unorm_sRGB */
+   case 80: return PIPE_FORMAT_B8G8R8A8_UNORM;      /* BGRA8Unorm */
+   case 81: return PIPE_FORMAT_B8G8R8A8_SRGB;       /* BGRA8Unorm_sRGB */
+   case 90: return PIPE_FORMAT_R10G10B10A2_UNORM;   /* RGB10A2Unorm */
+   case 105: return PIPE_FORMAT_R32G32_FLOAT;       /* RG32Float */
+   case 115: return PIPE_FORMAT_R16G16B16A16_FLOAT; /* RGBA16Float */
+   case 123: return PIPE_FORMAT_R32G32B32A32_UINT;  /* RGBA32Uint */
+   case 125: return PIPE_FORMAT_R32G32B32A32_FLOAT; /* RGBA32Float */
+   default: return PIPE_FORMAT_NONE;
+   }
+}
+
+uint32_t
+rg_format_bytes(uint32_t f)
+{
+   enum pipe_format pf = mtl_format(f);
+   return pf == PIPE_FORMAT_NONE ? 0 : util_format_get_blocksize(pf);
+}
+
+rg_texture *
+rg_texture_create(rg_device *dev, uint32_t mtl_pixel_format, uint32_t type, uint32_t width, uint32_t height,
+                  uint32_t depth, uint32_t array_length, uint32_t mip_levels, uint32_t usage)
+{
+   enum pipe_format pf = mtl_format(mtl_pixel_format);
+   if (pf == PIPE_FORMAT_NONE || !width || !height)
+      return NULL;
+   struct pipe_resource templ = {0};
+   templ.format = pf;
+   templ.width0 = width;
+   templ.height0 = height;
+   templ.depth0 = type == RG_TEX_3D ? MAX2(depth, 1) : 1;
+   templ.array_size = type == RG_TEX_2D_ARRAY ? MAX2(array_length, 1) : 1;
+   templ.last_level = mip_levels ? mip_levels - 1 : 0;
+   templ.target = type == RG_TEX_3D ? PIPE_TEXTURE_3D : type == RG_TEX_2D_ARRAY ? PIPE_TEXTURE_2D_ARRAY : PIPE_TEXTURE_2D;
+   templ.usage = PIPE_USAGE_DEFAULT;
+   templ.bind = PIPE_BIND_SAMPLER_VIEW;
+   if (usage & RG_USAGE_SHADER_WRITE)
+      templ.bind |= PIPE_BIND_SHADER_IMAGE;
+   if (usage & RG_USAGE_RENDER_TARGET)
+      templ.bind |= PIPE_BIND_RENDER_TARGET;
+   if (!dev->screen->is_format_supported(dev->screen, pf, templ.target, 0, 0, templ.bind))
+      return NULL;
+   rg_texture *tex = calloc(1, sizeof(*tex));
+   tex->res = dev->screen->resource_create(dev->screen, &templ);
+   if (!tex->res) {
+      free(tex);
+      return NULL;
+   }
+   tex->type = type;
+   return tex;
+}
+
+void
+rg_texture_destroy(rg_device *dev, rg_texture *tex)
+{
+   if (!tex)
+      return;
+   pipe_resource_reference(&tex->res, NULL);
+   free(tex);
+}
+
+/* a Metal (slice, origin, size) as a gallium box: an array slice is a z layer, a 3D texture's z is z */
+static void
+tex_box(const rg_texture *tex, uint32_t slice, const uint32_t origin[3], const uint32_t size[3], struct pipe_box *box)
+{
+   if (tex->type == RG_TEX_3D)
+      u_box_3d(origin[0], origin[1], origin[2], size[0], size[1], size[2], box);
+   else
+      u_box_3d(origin[0], origin[1], slice, size[0], size[1], 1, box);
+}
+
+void
+rg_texture_replace(rg_device *dev, rg_texture *tex, uint32_t level, uint32_t slice, const uint32_t origin[3],
+                   const uint32_t size[3], const void *bytes, uint32_t bytes_per_row, uint32_t bytes_per_image)
+{
+   struct pipe_box box;
+   tex_box(tex, slice, origin, size, &box);
+   dev->ctx->texture_subdata(dev->ctx, tex->res, level, PIPE_MAP_WRITE, &box, bytes, bytes_per_row, bytes_per_image);
+}
+
+void
+rg_texture_read(rg_device *dev, rg_texture *tex, uint32_t level, uint32_t slice, const uint32_t origin[3],
+                const uint32_t size[3], void *bytes, uint32_t bytes_per_row, uint32_t bytes_per_image)
+{
+   struct pipe_box box;
+   tex_box(tex, slice, origin, size, &box);
+   struct pipe_transfer *t = NULL;
+   const uint8_t *map = dev->ctx->texture_map(dev->ctx, tex->res, level, PIPE_MAP_READ, &box, &t);
+   if (!map)
+      return;
+   const uint32_t row = util_format_get_stride(tex->res->format, box.width);
+   const uint32_t rows = util_format_get_nblocksy(tex->res->format, box.height);
+   for (int z = 0; z < box.depth; z++)
+      for (uint32_t y = 0; y < rows; y++)
+         memcpy((uint8_t *)bytes + z * bytes_per_image + y * bytes_per_row,
+                map + z * t->layer_stride + y * t->stride, row);
+   dev->ctx->texture_unmap(dev->ctx, t);
+}
+
+void
+rg_copy_texture(rg_device *dev, rg_texture *src, uint32_t src_slice, uint32_t src_level, const uint32_t src_origin[3],
+                const uint32_t size[3], rg_texture *dst, uint32_t dst_slice, uint32_t dst_level,
+                const uint32_t dst_origin[3])
+{
+   struct pipe_box box;
+   tex_box(src, src_slice, src_origin, size, &box);
+   unsigned dz = dst->type == RG_TEX_3D ? dst_origin[2] : dst_slice;
+   dev->ctx->resource_copy_region(dev->ctx, dst->res, dst_level, dst_origin[0], dst_origin[1], dz, src->res, src_level,
+                                  &box);
 }
 
 rg_fence *

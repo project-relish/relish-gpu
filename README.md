@@ -75,10 +75,14 @@ fine in userland, and the driver as a whole is then LGPL-3.0 if we link it. Noth
   changed bindings sent to gallium
 - `BlitCommandEncoder`: copyFromBuffer and fillBuffer on gallium's resource_copy_region / clear_buffer (the a6xx 2D
   engine), range-checked like Metal's validation; texture blits come with textures (M5)
+- M5 groundwork, textures: `Texture` (2D, 2D array, 3D; mipmaps; 16 MTLPixelFormats mapped to gallium formats in
+  relish_gallium.c), `replace_region` / `get_bytes` through gallium transfers (they wait for GPU work on the texture),
+  and the blit encoder's `copy_from_texture`. Shader access to textures and render passes come next
 - `src/gallium/relish_gallium.{h,c}`: the C interface it drives (buffers, SPIR-V compute states, bindings, dispatch,
   buffer copy/fill, flush/fence), M3's lowering
 - `tools/m4/relish_metalbench.c` + `metal/src/bench.rs`: self-test (fill, saxpy with setBytes, reverse64, fillb, blit copy, blit fill,
-  dispatch -> blit -> dispatch ordering in one command buffer) and
+  dispatch -> blit -> dispatch ordering in one command buffer, texture round trips per format and mip, array and 3D
+  textures, texture copies) and
   the metalbench loop; `patches/mesa/0007-relish-metalbench-target.patch` adds the target
 - `build-m4.sh`: kernels.air, the Rust library for arm64e (cargo +1.98.0 -Z build-std), and
   `out/relish-metalbench-release`

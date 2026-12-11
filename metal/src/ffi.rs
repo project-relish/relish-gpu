@@ -21,6 +21,11 @@ pub struct rg_fence {
 }
 
 #[repr(C)]
+pub struct rg_texture {
+    _p: [u8; 0],
+}
+
+#[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct rg_binding {
     pub set: u32,
@@ -67,6 +72,54 @@ extern "C" {
 
     pub fn rg_copy_buffer(dev: *mut rg_device, src: *mut rg_buffer, src_offset: u64, dst: *mut rg_buffer, dst_offset: u64, size: u64);
     pub fn rg_fill_buffer(dev: *mut rg_device, buf: *mut rg_buffer, offset: u64, size: u64, value: u8);
+
+    pub fn rg_format_bytes(mtl_pixel_format: u32) -> u32;
+    pub fn rg_texture_create(
+        dev: *mut rg_device,
+        mtl_pixel_format: u32,
+        ty: u32,
+        width: u32,
+        height: u32,
+        depth: u32,
+        array_length: u32,
+        mip_levels: u32,
+        usage: u32,
+    ) -> *mut rg_texture;
+    pub fn rg_texture_destroy(dev: *mut rg_device, tex: *mut rg_texture);
+    pub fn rg_texture_replace(
+        dev: *mut rg_device,
+        tex: *mut rg_texture,
+        level: u32,
+        slice: u32,
+        origin: *const u32,
+        size: *const u32,
+        bytes: *const c_void,
+        bytes_per_row: u32,
+        bytes_per_image: u32,
+    );
+    pub fn rg_texture_read(
+        dev: *mut rg_device,
+        tex: *mut rg_texture,
+        level: u32,
+        slice: u32,
+        origin: *const u32,
+        size: *const u32,
+        bytes: *mut c_void,
+        bytes_per_row: u32,
+        bytes_per_image: u32,
+    );
+    pub fn rg_copy_texture(
+        dev: *mut rg_device,
+        src: *mut rg_texture,
+        src_slice: u32,
+        src_level: u32,
+        src_origin: *const u32,
+        size: *const u32,
+        dst: *mut rg_texture,
+        dst_slice: u32,
+        dst_level: u32,
+        dst_origin: *const u32,
+    );
 
     pub fn rg_flush(dev: *mut rg_device) -> *mut rg_fence;
     pub fn rg_fence_wait(dev: *mut rg_device, fence: *mut rg_fence, timeout_ns: u64) -> bool;
