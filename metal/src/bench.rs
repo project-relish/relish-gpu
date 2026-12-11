@@ -6,7 +6,7 @@
 use std::ffi::{c_char, c_int, CStr};
 use std::time::Instant;
 
-use crate::{pixel_format as pf, Blend, CullMode, DepthAttachment, DepthStencilDescriptor, IndexType, ColorAttachment, LoadAction, PrimitiveType, RenderPassDescriptor, RenderPipelineDescriptor, SamplerDescriptor, USAGE_RENDER_TARGET, USAGE_SHADER_READ, USAGE_SHADER_WRITE, Buffer, CommandBufferStatus, Device, Library, Region, Result, TextureDescriptor, TextureType};
+use crate::{pixel_format as pf, VertexAttribute, VertexDescriptor, VertexLayout, Blend, CullMode, DepthAttachment, DepthStencilDescriptor, IndexType, ColorAttachment, LoadAction, PrimitiveType, RenderPassDescriptor, RenderPipelineDescriptor, SamplerDescriptor, USAGE_RENDER_TARGET, USAGE_SHADER_READ, USAGE_SHADER_WRITE, Buffer, CommandBufferStatus, Device, Library, Region, Result, TextureDescriptor, TextureType};
 
 fn u32s(b: &Buffer) -> Vec<u32> {
     b.as_slice().chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
@@ -615,6 +615,48 @@ fn selftest(dev: &Device, lib: &Library) -> Result<bool> {
     let back = read(&target)?;
     let good = check("rscissor", &back, 0, &|x, y| if (8..24).contains(&x) && (4..16).contains(&y) { BLUE } else { BLACK });
     report("rscissor", good, (w * h) as usize, t.elapsed().as_secs_f64() * 1e3);
+
+    // vertex descriptor: interleaved float2 + uchar4-normalized from a buffer, a per-instance offset from
+    // setVertexBytes; one quad, two instances: the top-left and bottom-right quadrants
+    let t = Instant::now();
+    let mut vd = RenderPipelineDescriptor { vertex_function: "attr_vs".into(), fragment_function: Some("color_fs".into()), ..Default::default() };
+    vd.color_formats[0] = Some(pf::RGBA8_UNORM);
+    vd.vertex_descriptor = Some(VertexDescriptor {
+        attributes: vec![
+            VertexAttribute { index: 0, format: 29, offset: 0, buffer_index: 0 }, // Float2
+            VertexAttribute { index: 1, format: 9, offset: 8, buffer_index: 0 },  // UChar4Normalized
+            VertexAttribute { index: 2, format: 29, offset: 0, buffer_index: 1 }, // Float2
+        ],
+        layouts: vec![
+            VertexLayout { buffer_index: 0, stride: 12, step_function: 1, step_rate: 1 },
+            VertexLayout { buffer_index: 1, stride: 8, step_function: 2, step_rate: 1 },
+        ],
+    });
+    let vpso = dev.new_render_pipeline_state(lib, &vd)?;
+    let mut vdata = Vec::new();
+    for [x, y] in [[-1.0f32, 0.0], [0.0, 0.0], [-1.0, 1.0], [-1.0, 1.0], [0.0, 0.0], [0.0, 1.0]] {
+        vdata.extend_from_slice(&x.to_le_bytes());
+        vdata.extend_from_slice(&y.to_le_bytes());
+        vdata.extend_from_slice(&[0, 255, 0, 255]);
+    }
+    let vbuf = dev.new_buffer(vdata.len() as u64)?;
+    write(&vbuf, &vdata[..]);
+    let offsets: Vec<u8> = [0.0f32, 0.0, 1.0, -1.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let mut cb = queue.command_buffer();
+    let mut enc = cb.render_command_encoder(&pass(LoadAction::Clear, [0.0, 0.0, 0.0, 1.0]))?;
+    enc.set_render_pipeline_state(&vpso);
+    enc.set_vertex_buffer(&vbuf, 0, 0);
+    enc.set_vertex_bytes(&offsets, 1);
+    enc.draw_primitives(PrimitiveType::Triangle, 0, 6, 2, 0);
+    enc.end_encoding();
+    cb.commit();
+    cb.wait_until_completed();
+    if let Some(e) = cb.error() {
+        return Err(format!("rvertex: {e}").into());
+    }
+    let back = read(&target)?;
+    let good = check("rvertex", &back, 0, &|x, y| if (x < w / 2) == (y < h / 2) { GREEN } else { BLACK });
+    report("rvertex", good, (w * h) as usize, t.elapsed().as_secs_f64() * 1e3);
     Ok(all)
 }
 

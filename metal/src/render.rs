@@ -13,7 +13,8 @@ use metal2vulkan::bind::{
 use metal2vulkan::cache::SpecializationKey;
 use metal2vulkan::pipeline::{
     ColorAttachmentDescriptor, FunctionDescriptor, RenderPipeline as M2vRenderPipeline,
-    RenderPipelineDescriptor as M2vRenderPipelineDescriptor, Stage, StageSource,
+    RenderPipelineDescriptor as M2vRenderPipelineDescriptor, Stage, StageSource, VertexAttributeDescriptor,
+    VertexBufferLayoutDescriptor, VertexDescriptor as M2vVertexDescriptor, VertexStride,
 };
 use metal2vulkan::vk;
 use metal2vulkan::Budget;
@@ -47,6 +48,31 @@ impl Blend {
     };
 }
 
+/// MTLVertexAttributeDescriptor (`format`: MTLVertexFormat)
+#[derive(Clone, Copy, Debug)]
+pub struct VertexAttribute {
+    pub index: u32,
+    pub format: u32,
+    pub offset: u32,
+    pub buffer_index: u32,
+}
+
+/// MTLVertexBufferLayoutDescriptor (`step_function`: MTLVertexStepFunction, 1 per vertex, 2 per instance)
+#[derive(Clone, Copy, Debug)]
+pub struct VertexLayout {
+    pub buffer_index: u32,
+    pub stride: u32,
+    pub step_function: u32,
+    pub step_rate: u32,
+}
+
+/// MTLVertexDescriptor
+#[derive(Clone, Debug, Default)]
+pub struct VertexDescriptor {
+    pub attributes: Vec<VertexAttribute>,
+    pub layouts: Vec<VertexLayout>,
+}
+
 /// MTLRenderPipelineDescriptor (the parts handled so far)
 #[derive(Clone, Debug, Default)]
 pub struct RenderPipelineDescriptor {
@@ -60,6 +86,7 @@ pub struct RenderPipelineDescriptor {
     pub write_mask: [Option<u32>; 8],
     pub depth_format: Option<u32>,
     pub stencil_format: Option<u32>,
+    pub vertex_descriptor: Option<VertexDescriptor>,
 }
 
 struct Shaders {
@@ -97,11 +124,16 @@ struct RenderInner {
     push_size: u32,
     state: *mut rg_render_state,
     plans: RefCell<HashMap<BindShape, Rc<RenderPlan>>>,
+    /// vertex element states by the bindings' strides (a per-bind stride makes one per stride set)
+    velems: RefCell<HashMap<Vec<u32>, *mut rg_velems>>,
 }
 
 impl Drop for RenderInner {
     fn drop(&mut self) {
         self.plans.borrow_mut().clear();
+        for (_, v) in self.velems.borrow_mut().drain() {
+            unsafe { rg_velems_destroy(self.dev.raw, v) };
+        }
         unsafe { rg_render_state_destroy(self.dev.raw, self.state) }
     }
 }
@@ -135,6 +167,19 @@ impl Device {
                 }
                 d.color_attachments[i] = Some(c);
             }
+        }
+        if let Some(vd) = &desc.vertex_descriptor {
+            let mut v = M2vVertexDescriptor::new();
+            for l in &vd.layouts {
+                let mut layout = VertexBufferLayoutDescriptor::new(Some(l.stride));
+                layout.step_function = mtl::VertexStepFunction::try_from(l.step_function)?;
+                layout.step_rate = l.step_rate;
+                v.layouts.insert(l.buffer_index, layout);
+            }
+            for a in &vd.attributes {
+                v.attributes.insert(a.index, VertexAttributeDescriptor::new(mtl::VertexFormat::try_from(a.format)?, a.offset, a.buffer_index));
+            }
+            d.vertex_descriptor = Some(v);
         }
         if let Some(f) = desc.depth_format {
             d.depth_format = Some(mtl::PixelFormat::try_from(f)?);
@@ -171,6 +216,9 @@ impl Device {
                 }
             }
         }
+        if !pipeline.vertex_input.pulled.is_empty() {
+            return Err("the vertex descriptor has attributes the shader would fetch itself (not handled yet)".into());
+        }
         let state = unsafe { rg_render_state_create(self.0.raw, &rd) };
         Ok(RenderPipelineState(Rc::new(RenderInner {
             dev: self.0.clone(),
@@ -180,11 +228,47 @@ impl Device {
             push_size,
             state,
             plans: RefCell::new(HashMap::new()),
+            velems: RefCell::new(HashMap::new()),
         })))
     }
 }
 
 impl RenderPipelineState {
+    /// The vertex element state for these per-binding strides (binding order); null without vertex input.
+    fn velems_for(&self, strides: Vec<u32>) -> Result<*mut rg_velems> {
+        let vi = &self.0.pipeline.vertex_input;
+        if vi.attributes.is_empty() {
+            return Ok(std::ptr::null_mut());
+        }
+        if let Some(v) = self.0.velems.borrow().get(&strides) {
+            return Ok(*v);
+        }
+        let attrs: Vec<rg_vertex_attr> = vi
+            .attributes
+            .iter()
+            .map(|a| rg_vertex_attr { location: a.location, binding: a.binding, vk_format: a.format.as_raw() as u32, offset: a.offset })
+            .collect();
+        let bindings: Vec<rg_vertex_binding> = vi
+            .bindings
+            .iter()
+            .zip(&strides)
+            .map(|(b, &stride)| rg_vertex_binding {
+                binding: b.binding,
+                stride,
+                per_instance: (b.input_rate == vk::VertexInputRate::INSTANCE) as u32,
+                divisor: b.divisor,
+            })
+            .collect();
+        let v = unsafe {
+            rg_velems_create(self.0.dev.raw, attrs.as_ptr(), attrs.len() as u32, bindings.as_ptr(), bindings.len() as u32)
+        };
+        if v.is_null() {
+            return Err("gallium could not make the vertex element state".into());
+        }
+        self.0.velems.borrow_mut().insert(strides, v);
+        Ok(v)
+    }
+
     fn plan_for(&self, shape: &BindShape) -> Result<Rc<RenderPlan>> {
         if let Some(p) = self.0.plans.borrow().get(shape) {
             return Ok(p.clone());
@@ -642,8 +726,36 @@ impl RenderCommandEncoder<'_> {
         if !cmds.push_holes.is_empty() || !cmds.root_tables.is_empty() || !cmds.descriptor_bytes.is_empty() {
             return Err("the draw needs device addresses, root tables or argument tables (not handled yet)".into());
         }
-        if !cmds.buffer_offsets.is_empty() {
-            return Err("the pipeline fetches vertex buffers fixed-function (vertex descriptors: not handled yet)".into());
+        // fixed-function vertex fetch: the bindings' strides (static, or this draw's per-bind ones), the buffers
+        let vi = &pso.0.pipeline.vertex_input;
+        let strides: Vec<u32> = vi
+            .bindings
+            .iter()
+            .map(|b| match b.stride {
+                VertexStride::Static(s) => s,
+                VertexStride::PerBind => cmds.vertex_strides.iter().find(|(n, _)| *n == b.binding).map(|(_, s)| *s).unwrap_or(0),
+            })
+            .collect();
+        let velems = pso.velems_for(strides)?;
+        if !plan.plan.vertex_buffers.is_empty() {
+            let count = plan.plan.vertex_buffers.iter().map(|v| v.binding + 1).max().unwrap_or(0) as usize;
+            let mut vbs = vec![rg_vb { buffer: std::ptr::null_mut(), offset: 0, bytes: std::ptr::null(), size: 0 }; count];
+            for v in &plan.plan.vertex_buffers {
+                let at = cmds.buffer_offsets.iter().find(|(n, _)| *n == v.binding).map(|(_, o)| *o);
+                let vb = &mut vbs[v.binding as usize];
+                match self.buffers.get(&(Stage::Vertex, v.buffer_index)) {
+                    Some(RBound::Buffer(buf, offset)) => {
+                        vb.buffer = buf.0.raw;
+                        vb.offset = at.unwrap_or(*offset);
+                    }
+                    Some(RBound::Bytes(bytes)) => {
+                        vb.bytes = bytes.as_ptr().cast();
+                        vb.size = bytes.len() as u32;
+                    }
+                    None => return Err(format!("the vertex descriptor reads buffer {}, which is unbound", v.buffer_index).into()),
+                }
+            }
+            unsafe { rg_set_vertex_buffers(dev, count as u32, vbs.as_ptr()) };
         }
         enum Go {
             Draw(u32, u32, u32, u32),
@@ -689,7 +801,7 @@ impl RenderCommandEncoder<'_> {
             unsafe { rg_set_cbuf_bytes(dev, 0, push.as_ptr().cast(), push.len() as u32) };
         }
         unsafe {
-            rg_bind_render(dev, shaders.vs, shaders.fs, pso.0.state);
+            rg_bind_render(dev, shaders.vs, shaders.fs, pso.0.state, velems);
             match go {
                 Go::Draw(first, count, instances, base) => rg_draw(dev, ty as u32, first, count, instances, base),
                 Go::Indexed(first, count, base_vertex, instances, base) => {

@@ -143,7 +143,10 @@ rg_buffer_create(rg_device *dev, uint64_t size)
    rg_buffer *buf = calloc(1, sizeof(*buf));
    /* padded: metal2vulkan's descriptor ranges are at least 16 bytes and may reach the allocation padded to 16 */
    uint64_t alloc = align64(MAX2(size, 1), 256);
-   buf->res = pipe_buffer_create(dev->screen, PIPE_BIND_SHADER_BUFFER | PIPE_BIND_CONSTANT_BUFFER, PIPE_USAGE_STAGING,
+   buf->res = pipe_buffer_create(dev->screen,
+                                 PIPE_BIND_SHADER_BUFFER | PIPE_BIND_CONSTANT_BUFFER | PIPE_BIND_VERTEX_BUFFER |
+                                    PIPE_BIND_INDEX_BUFFER,
+                                 PIPE_USAGE_STAGING,
                                  alloc);
    if (!buf->res) {
       free(buf);
@@ -1093,13 +1096,142 @@ rg_begin_render(rg_device *dev, const rg_pass_desc *p)
       dev->ctx->clear(dev->ctx, buffers, 0xf, 0xff, NULL, &c, p->clear_depth, p->clear_stencil & 0xff);
 }
 
+/* VkFormat -> pipe_format, for vertex attributes */
+static enum pipe_format
+vk_vertex_format(uint32_t f)
+{
+   switch (f) {
+   case 9: return PIPE_FORMAT_R8_UNORM;
+   case 10: return PIPE_FORMAT_R8_SNORM;
+   case 13: return PIPE_FORMAT_R8_UINT;
+   case 14: return PIPE_FORMAT_R8_SINT;
+   case 16: return PIPE_FORMAT_R8G8_UNORM;
+   case 17: return PIPE_FORMAT_R8G8_SNORM;
+   case 20: return PIPE_FORMAT_R8G8_UINT;
+   case 21: return PIPE_FORMAT_R8G8_SINT;
+   case 37: return PIPE_FORMAT_R8G8B8A8_UNORM;
+   case 38: return PIPE_FORMAT_R8G8B8A8_SNORM;
+   case 41: return PIPE_FORMAT_R8G8B8A8_UINT;
+   case 42: return PIPE_FORMAT_R8G8B8A8_SINT;
+   case 44: return PIPE_FORMAT_B8G8R8A8_UNORM;
+   case 64: return PIPE_FORMAT_R10G10B10A2_UNORM;
+   case 65: return PIPE_FORMAT_R10G10B10A2_SNORM;
+   case 70: return PIPE_FORMAT_R16_UNORM;
+   case 71: return PIPE_FORMAT_R16_SNORM;
+   case 74: return PIPE_FORMAT_R16_UINT;
+   case 75: return PIPE_FORMAT_R16_SINT;
+   case 76: return PIPE_FORMAT_R16_FLOAT;
+   case 77: return PIPE_FORMAT_R16G16_UNORM;
+   case 78: return PIPE_FORMAT_R16G16_SNORM;
+   case 81: return PIPE_FORMAT_R16G16_UINT;
+   case 82: return PIPE_FORMAT_R16G16_SINT;
+   case 83: return PIPE_FORMAT_R16G16_FLOAT;
+   case 91: return PIPE_FORMAT_R16G16B16A16_UNORM;
+   case 92: return PIPE_FORMAT_R16G16B16A16_SNORM;
+   case 95: return PIPE_FORMAT_R16G16B16A16_UINT;
+   case 96: return PIPE_FORMAT_R16G16B16A16_SINT;
+   case 97: return PIPE_FORMAT_R16G16B16A16_FLOAT;
+   case 98: return PIPE_FORMAT_R32_UINT;
+   case 99: return PIPE_FORMAT_R32_SINT;
+   case 100: return PIPE_FORMAT_R32_FLOAT;
+   case 101: return PIPE_FORMAT_R32G32_UINT;
+   case 102: return PIPE_FORMAT_R32G32_SINT;
+   case 103: return PIPE_FORMAT_R32G32_FLOAT;
+   case 104: return PIPE_FORMAT_R32G32B32_UINT;
+   case 105: return PIPE_FORMAT_R32G32B32_SINT;
+   case 106: return PIPE_FORMAT_R32G32B32_FLOAT;
+   case 107: return PIPE_FORMAT_R32G32B32A32_UINT;
+   case 108: return PIPE_FORMAT_R32G32B32A32_SINT;
+   case 109: return PIPE_FORMAT_R32G32B32A32_FLOAT;
+   default: return PIPE_FORMAT_NONE;
+   }
+}
+
+struct rg_velems {
+   void *cso;
+};
+
+static int
+attr_by_location(const void *a, const void *b)
+{
+   const rg_vertex_attr *x = a, *y = b;
+   return (int)x->location - (int)y->location;
+}
+
+rg_velems *
+rg_velems_create(rg_device *dev, const rg_vertex_attr *attrs, uint32_t nattrs, const rg_vertex_binding *bindings,
+                 uint32_t nbindings)
+{
+   if (nattrs > PIPE_MAX_ATTRIBS)
+      return NULL;
+   rg_vertex_attr sorted[PIPE_MAX_ATTRIBS];
+   memcpy(sorted, attrs, nattrs * sizeof(*attrs));
+   qsort(sorted, nattrs, sizeof(*sorted), attr_by_location);
+   struct pipe_vertex_element ve[PIPE_MAX_ATTRIBS] = {0};
+   for (uint32_t i = 0; i < nattrs; i++) {
+      enum pipe_format pf = vk_vertex_format(sorted[i].vk_format);
+      if (pf == PIPE_FORMAT_NONE) {
+         fprintf(stderr, "relish_gallium: vertex format %u (VkFormat) not mapped\n", sorted[i].vk_format);
+         return NULL;
+      }
+      ve[i].src_offset = sorted[i].offset;
+      ve[i].vertex_buffer_index = sorted[i].binding;
+      ve[i].src_format = pf;
+      for (uint32_t b = 0; b < nbindings; b++) {
+         if (bindings[b].binding != sorted[i].binding)
+            continue;
+         ve[i].src_stride = bindings[b].stride;
+         ve[i].instance_divisor = bindings[b].per_instance ? MAX2(bindings[b].divisor, 1) : 0;
+      }
+   }
+   rg_velems *v = calloc(1, sizeof(*v));
+   v->cso = dev->ctx->create_vertex_elements_state(dev->ctx, nattrs, ve);
+   if (!v->cso) {
+      free(v);
+      return NULL;
+   }
+   return v;
+}
+
 void
-rg_bind_render(rg_device *dev, rg_shader *vs, rg_shader *fs, rg_render_state *rs)
+rg_velems_destroy(rg_device *dev, rg_velems *v)
+{
+   if (!v)
+      return;
+   dev->ctx->delete_vertex_elements_state(dev->ctx, v->cso);
+   free(v);
+}
+
+void
+rg_set_vertex_buffers(rg_device *dev, uint32_t count, const rg_vb *vbs)
+{
+   struct pipe_vertex_buffer vb[PIPE_MAX_ATTRIBS] = {0};
+   struct pipe_resource *temps[PIPE_MAX_ATTRIBS] = {0};
+   count = MIN2(count, PIPE_MAX_ATTRIBS);
+   for (uint32_t i = 0; i < count; i++) {
+      if (vbs[i].buffer) {
+         vb[i].buffer.resource = vbs[i].buffer->res;
+         vb[i].buffer_offset = (unsigned)vbs[i].offset;
+      } else if (vbs[i].bytes && vbs[i].size) {
+         temps[i] = pipe_buffer_create(dev->screen, PIPE_BIND_VERTEX_BUFFER, PIPE_USAGE_STREAM, vbs[i].size);
+         if (temps[i])
+            dev->ctx->buffer_subdata(dev->ctx, temps[i], PIPE_MAP_WRITE | PIPE_MAP_DISCARD_WHOLE_RESOURCE, 0,
+                                     vbs[i].size, vbs[i].bytes);
+         vb[i].buffer.resource = temps[i];
+      }
+   }
+   dev->ctx->set_vertex_buffers(dev->ctx, count, vb); /* gallium takes its own references */
+   for (uint32_t i = 0; i < count; i++)
+      pipe_resource_reference(&temps[i], NULL);
+}
+
+void
+rg_bind_render(rg_device *dev, rg_shader *vs, rg_shader *fs, rg_render_state *rs, rg_velems *velems)
 {
    dev->ctx->bind_vs_state(dev->ctx, vs ? vs->cso : NULL);
    dev->ctx->bind_fs_state(dev->ctx, fs ? fs->cso : NULL);
    dev->ctx->bind_blend_state(dev->ctx, rs->blend);
-   dev->ctx->bind_vertex_elements_state(dev->ctx, dev->velems);
+   dev->ctx->bind_vertex_elements_state(dev->ctx, velems ? velems->cso : dev->velems);
 }
 
 static const enum mesa_prim rg_prims[] = {MESA_PRIM_POINTS, MESA_PRIM_LINES, MESA_PRIM_LINE_STRIP,

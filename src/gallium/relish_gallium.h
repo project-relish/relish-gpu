@@ -176,7 +176,28 @@ void rg_begin_render(rg_device *dev, const rg_pass_desc *pass);
 void rg_set_viewport(rg_device *dev, double x, double y, double w, double h, double znear, double zfar);
 /* MTLScissorRect */
 void rg_set_scissor(rg_device *dev, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
-void rg_bind_render(rg_device *dev, rg_shader *vs, rg_shader *fs, rg_render_state *rs);
+/* Vertex fetch (a pipeline's vertex descriptor, as metal2vulkan's vertex input state). vk_format: VkFormat; the
+ * attributes feed the vertex shader's inputs in location order. */
+typedef struct rg_vertex_attr {
+   uint32_t location, binding, vk_format, offset;
+} rg_vertex_attr;
+typedef struct rg_vertex_binding {
+   uint32_t binding, stride, per_instance, divisor;
+} rg_vertex_binding;
+typedef struct rg_velems rg_velems;
+rg_velems *rg_velems_create(rg_device *dev, const rg_vertex_attr *attrs, uint32_t nattrs,
+                            const rg_vertex_binding *bindings, uint32_t nbindings);
+void rg_velems_destroy(rg_device *dev, rg_velems *ve);
+/* vertex buffer slots 0..count-1: a buffer at an offset, or bytes (setVertexBytes) copied into a new buffer */
+typedef struct rg_vb {
+   rg_buffer *buffer;
+   uint64_t offset;
+   const void *bytes;
+   uint32_t size;
+} rg_vb;
+void rg_set_vertex_buffers(rg_device *dev, uint32_t count, const rg_vb *vbs);
+/* velems NULL: no fixed-function vertex fetch */
+void rg_bind_render(rg_device *dev, rg_shader *vs, rg_shader *fs, rg_render_state *rs, rg_velems *velems);
 /* mode: VkPrimitiveTopology */
 void rg_draw(rg_device *dev, uint32_t mode, uint32_t first_vertex, uint32_t vertex_count, uint32_t instance_count,
              uint32_t base_instance);

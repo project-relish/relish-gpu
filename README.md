@@ -93,13 +93,15 @@ two quads (constant and varying color) are pixel-exact on the a640, all 15 self-
   and samplers, `set_viewport` (Metal's y-up clip space flipped as a Vulkan consumer does), `draw_primitives`.
   Then: blending (pipeline color attachments), depth/stencil attachments and `DepthStencilState`, cull mode and
   front-face winding, triangle fill mode, depth clamp, scissor, blend color, stencil reference, indexed draws.
-  Next: vertex descriptors, indirect draws, more than one color attachment, then IOSurfaces and drawables
+  Vertex descriptors: fixed-function vertex fetch (gallium vertex elements from metal2vulkan's vertex input state,
+  per-vertex and per-instance, strides static or per bind; buffers or setVertexBytes).
+  Next: indirect draws, more than one color attachment, then IOSurfaces and drawables
 - `src/gallium/relish_gallium.{h,c}`: the C interface it drives (buffers, SPIR-V compute states, bindings, dispatch,
   buffer copy/fill, flush/fence), M3's lowering
 - `tools/m4/relish_metalbench.c` + `metal/src/bench.rs`: self-test (fill, saxpy with setBytes, reverse64, fillb, blit copy, blit fill,
   dispatch -> blit -> dispatch ordering in one command buffer, texture round trips per format and mip, array and 3D
   textures, texture copies, kernels that read(), write() and sample() textures, a cleared render pass, two quads drawn with a constant
-  and a varying color, blending, depth testing, culling, an indexed draw, a scissor) and
+  and a varying color, blending, depth testing, culling, an indexed draw, a scissor, a vertex descriptor with instancing) and
   the metalbench loop; `patches/mesa/0007-relish-metalbench-target.patch` adds the target
 - `build-m4.sh`: kernels.air, the Rust library for arm64e (cargo +1.98.0 -Z build-std), and
   `out/relish-metalbench-release`

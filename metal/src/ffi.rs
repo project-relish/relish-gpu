@@ -95,6 +95,38 @@ pub struct rg_dsa_desc {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct rg_vertex_attr {
+    pub location: u32,
+    pub binding: u32,
+    pub vk_format: u32,
+    pub offset: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct rg_vertex_binding {
+    pub binding: u32,
+    pub stride: u32,
+    pub per_instance: u32,
+    pub divisor: u32,
+}
+
+#[repr(C)]
+pub struct rg_velems {
+    _p: [u8; 0],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct rg_vb {
+    pub buffer: *mut rg_buffer,
+    pub offset: u64,
+    pub bytes: *const c_void,
+    pub size: u32,
+}
+
+#[repr(C)]
 pub struct rg_dsa {
     _p: [u8; 0],
 }
@@ -266,7 +298,16 @@ extern "C" {
         base_instance: u32,
     );
     pub fn rg_set_viewport(dev: *mut rg_device, x: f64, y: f64, w: f64, h: f64, znear: f64, zfar: f64);
-    pub fn rg_bind_render(dev: *mut rg_device, vs: *mut rg_shader, fs: *mut rg_shader, rs: *mut rg_render_state);
+    pub fn rg_bind_render(dev: *mut rg_device, vs: *mut rg_shader, fs: *mut rg_shader, rs: *mut rg_render_state, velems: *mut rg_velems);
+    pub fn rg_velems_create(
+        dev: *mut rg_device,
+        attrs: *const rg_vertex_attr,
+        nattrs: u32,
+        bindings: *const rg_vertex_binding,
+        nbindings: u32,
+    ) -> *mut rg_velems;
+    pub fn rg_velems_destroy(dev: *mut rg_device, ve: *mut rg_velems);
+    pub fn rg_set_vertex_buffers(dev: *mut rg_device, count: u32, vbs: *const rg_vb);
     pub fn rg_draw(dev: *mut rg_device, mode: u32, first_vertex: u32, vertex_count: u32, instance_count: u32, base_instance: u32);
 
     pub fn rg_flush(dev: *mut rg_device) -> *mut rg_fence;

@@ -70,3 +70,19 @@ fragment float4 solid_fs(RVOut in [[stage_in]], constant float4 &c [[buffer(0)]]
 {
     return c;
 }
+
+// M5: a vertex descriptor: per-vertex float2 position and uchar4-normalized color (buffer 0, stride 12), a
+// per-instance float2 offset (buffer 1)
+struct AttrIn {
+    float2 pos [[attribute(0)]];
+    float4 color [[attribute(1)]];
+    float2 off [[attribute(2)]];
+};
+
+vertex RVOut attr_vs(AttrIn in [[stage_in]])
+{
+    RVOut o;
+    o.pos = float4(in.pos + in.off, 0.0, 1.0);
+    o.color = in.color;
+    return o;
+}
