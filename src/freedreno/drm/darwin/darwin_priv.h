@@ -1,0 +1,62 @@
+/*
+ * freedreno drm backend for Darwin: the NativeAdreno IOKit user client (NativeAdrenoABI.h, version 1).
+ * Modelled on drm/virtio (the client chooses GPU addresses) and Turnip's tu_knl_darwin.cc (same kernel interface).
+ * Copyright 2026 Project Relish. SPDX-License-Identifier: MIT
+ */
+#ifndef DARWIN_PRIV_H_
+#define DARWIN_PRIV_H_
+
+#include <IOKit/IOKitLib.h>
+
+/* the ABI header is written for C++ (it names SubmitBuffer without "struct"): the C typedef first */
+typedef struct NativeAdrenoAbiSubmitBuffer NativeAdrenoAbiSubmitBuffer;
+#include "NativeAdrenoABI.h"
+
+#include "util/vma.h"
+
+#include "freedreno_priv.h"
+
+struct darwin_device {
+   struct fd_device base;
+   io_connect_t conn;
+   bool tunnel;              /* every call goes through one admitted selector as {magic, method, payload} */
+   uint32_t selector;
+   struct NativeAdrenoAbiParams params;
+   struct NativeAdrenoAbiDeviceInfo info;
+   struct util_vma_heap address_space;
+   simple_mtx_t address_space_lock;
+   simple_mtx_t submit_lock;   /* the kernel has one ring per client and at most eight jobs in flight */
+   uint32_t inflight[8];
+   unsigned inflight_count;
+};
+FD_DEFINE_CAST(fd_device, darwin_device);
+
+struct darwin_pipe {
+   struct fd_pipe base;
+   uint32_t gpu_id;
+   uint64_t chip_id;
+   uint32_t gmem;
+   uint64_t gmem_base;
+};
+FD_DEFINE_CAST(fd_pipe, darwin_pipe);
+
+struct darwin_bo {
+   struct fd_bo base;
+   uint64_t kernel_handle;
+   uint32_t map_token;       /* clientMemoryForType token while CPU-mapped, else 0 */
+};
+FD_DEFINE_CAST(fd_bo, darwin_bo);
+
+struct fd_device *darwin_device_new(void);
+kern_return_t darwin_call(struct fd_device *dev, uint32_t method, const void *in, size_t in_size, void *out,
+                          size_t out_size);
+
+struct fd_bo *darwin_bo_new(struct fd_device *dev, uint32_t size, uint32_t flags);
+struct fd_bo *darwin_bo_from_handle(struct fd_device *dev, uint32_t size, uint32_t handle);
+void darwin_bo_close_handle(struct fd_bo *bo);
+
+struct fd_pipe *darwin_pipe_new(struct fd_device *dev, enum fd_pipe_id id, uint32_t prio);
+
+int darwin_wait_kfence(struct fd_device *dev, uint32_t fence, uint64_t timeout_ns);
+
+#endif

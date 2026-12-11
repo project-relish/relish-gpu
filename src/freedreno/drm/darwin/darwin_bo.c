@@ -1,0 +1,202 @@
+/*
+ * freedreno drm backend for Darwin: buffer objects. The kernel allocates (BoAlloc), we place the BO in our own GPU
+ * address space (BoMap at an address from util_vma) and map it write-combined for the CPU (BoCpuMap + IOConnectMapMemory64).
+ * Copyright 2026 Project Relish. SPDX-License-Identifier: MIT
+ */
+#include <errno.h>
+#include <stdlib.h>
+
+#include <mach/mach.h>
+
+#include "darwin_priv.h"
+
+static uint64_t
+alloc_iova(struct fd_device *dev, uint32_t size)
+{
+   struct darwin_device *d = to_darwin_device(dev);
+   simple_mtx_lock(&d->address_space_lock);
+   uint64_t iova = util_vma_heap_alloc(&d->address_space, size, 4096);
+   simple_mtx_unlock(&d->address_space_lock);
+   return iova;
+}
+
+static void
+free_iova(struct fd_device *dev, uint64_t iova, uint32_t size)
+{
+   struct darwin_device *d = to_darwin_device(dev);
+   simple_mtx_lock(&d->address_space_lock);
+   util_vma_heap_free(&d->address_space, iova, size);
+   simple_mtx_unlock(&d->address_space_lock);
+}
+
+static int
+darwin_bo_offset(struct fd_bo *bo, uint64_t *offset)
+{
+   return -ENOSYS;           /* no mmap offsets: darwin_bo_map maps through IOKit */
+}
+
+static void *
+darwin_bo_map(struct fd_bo *bo)
+{
+   struct darwin_bo *db = to_darwin_bo(bo);
+   struct darwin_device *d = to_darwin_device(bo->dev);
+   struct NativeAdrenoAbiBoCpuMap req = {.handle = db->kernel_handle};
+   struct NativeAdrenoAbiBoCpuMapReply reply = {0};
+   kern_return_t kr = darwin_call(bo->dev, NativeAdrenoMethodBoCpuMap, &req, sizeof(req), &reply, sizeof(reply));
+   if (kr != KERN_SUCCESS) {
+      ERROR_MSG("BoCpuMap failed: 0x%x", kr);
+      return MAP_FAILED;
+   }
+   mach_vm_address_t address = 0;
+   mach_vm_size_t length = 0;
+   /* the cache mode comes from these options: write-combine (Normal non-cacheable), as the GPU maps BOs non-cacheable */
+   kr = IOConnectMapMemory64(d->conn, reply.token, mach_task_self(), &address, &length,
+                             kIOMapAnywhere | kIOMapWriteCombineCache);
+   if (kr != KERN_SUCCESS || !address || length < bo->size) {
+      struct NativeAdrenoAbiBoCpuUnmap undo = {.handle = db->kernel_handle, .token = reply.token};
+      darwin_call(bo->dev, NativeAdrenoMethodBoCpuUnmap, &undo, sizeof(undo), NULL, 0);
+      ERROR_MSG("IOConnectMapMemory64 failed: 0x%x", kr);
+      return MAP_FAILED;
+   }
+   db->map_token = reply.token;
+   return (void *)(uintptr_t)address;
+}
+
+/* The CPU view goes through IOKit, not mmap: undo it here so fd_bo_fini_common finds no map to munmap. */
+static void
+darwin_bo_unmap(struct fd_bo *bo)
+{
+   struct darwin_bo *db = to_darwin_bo(bo);
+   struct darwin_device *d = to_darwin_device(bo->dev);
+   if (!bo->map)
+      return;
+   IOConnectUnmapMemory64(d->conn, db->map_token, mach_task_self(), (mach_vm_address_t)(uintptr_t)bo->map);
+   struct NativeAdrenoAbiBoCpuUnmap req = {.handle = db->kernel_handle, .token = db->map_token};
+   darwin_call(bo->dev, NativeAdrenoMethodBoCpuUnmap, &req, sizeof(req), NULL, 0);
+   bo->map = NULL;
+   db->map_token = 0;
+}
+
+static int
+darwin_bo_cpu_prep(struct fd_bo *bo, struct fd_pipe *pipe, uint32_t op)
+{
+   /* The common code has already waited on the BO's own fences; what is left is GPU work this process does not track
+    * per BO (only shared BOs reach here busy): wait for everything this client submitted. */
+   struct darwin_device *d = to_darwin_device(bo->dev);
+   simple_mtx_lock(&d->submit_lock);
+   uint32_t last = d->inflight_count ? d->inflight[d->inflight_count - 1] : 0;
+   simple_mtx_unlock(&d->submit_lock);
+   if (!last)
+      return 0;
+   return darwin_wait_kfence(bo->dev, last, (op & FD_BO_PREP_NOSYNC) ? 0 : UINT64_MAX) ? -EBUSY : 0;
+}
+
+static int
+darwin_bo_madvise(struct fd_bo *bo, int willneed)
+{
+   return 1;                 /* the kernel never purges: always retained */
+}
+
+static uint64_t
+darwin_bo_iova(struct fd_bo *bo)
+{
+   return bo->iova;          /* placed at creation (darwin_bo_new) */
+}
+
+static void
+darwin_bo_set_name(struct fd_bo *bo, const char *fmt, va_list ap)
+{
+   struct darwin_bo *db = to_darwin_bo(bo);
+   struct NativeAdrenoAbiMetadata req = {.handle = db->kernel_handle};
+   int n = vsnprintf(req.text, sizeof(req.text), fmt, ap);
+   if (n <= 0)
+      return;
+   req.bytes = MIN2((uint32_t)n, (uint32_t)sizeof(req.text));
+   darwin_call(bo->dev, NativeAdrenoMethodSetMetadata, &req, sizeof(req), NULL, 0);
+}
+
+static void
+darwin_bo_destroy(struct fd_bo *bo)
+{
+   darwin_bo_unmap(bo);
+   fd_bo_fini_common(bo);    /* calls darwin_bo_close_handle, then frees bo */
+}
+
+static const struct fd_bo_funcs funcs = {
+   .offset = darwin_bo_offset,
+   .map = darwin_bo_map,
+   .cpu_prep = darwin_bo_cpu_prep,
+   .madvise = darwin_bo_madvise,
+   .iova = darwin_bo_iova,
+   .set_name = darwin_bo_set_name,
+   .destroy = darwin_bo_destroy,
+};
+
+/* called by fd_bo_fini_common under table_lock: the kernel object and our GPU address go */
+void
+darwin_bo_close_handle(struct fd_bo *bo)
+{
+   struct darwin_bo *db = to_darwin_bo(bo);
+   struct NativeAdrenoAbiBoFree req = {.handle = db->kernel_handle};
+   kern_return_t kr = darwin_call(bo->dev, NativeAdrenoMethodBoFree, &req, sizeof(req), NULL, 0);
+   if (kr != KERN_SUCCESS)
+      ERROR_MSG("BoFree(%llu) failed: 0x%x", (unsigned long long)db->kernel_handle, kr);
+   if (bo->iova)
+      free_iova(bo->dev, bo->iova, bo->size);
+}
+
+struct fd_bo *
+darwin_bo_new(struct fd_device *dev, uint32_t size, uint32_t flags)
+{
+   size = align(size, 4096);
+   uint64_t iova = alloc_iova(dev, size);
+   if (!iova)
+      return NULL;
+
+   struct NativeAdrenoAbiBoAlloc alloc = {.bytes = size, .align_log2 = 12, .contiguous = 0};
+   struct NativeAdrenoAbiBoAllocReply reply = {0};
+   kern_return_t kr = darwin_call(dev, NativeAdrenoMethodBoAlloc, &alloc, sizeof(alloc), &reply, sizeof(reply));
+   if (kr != KERN_SUCCESS) {
+      ERROR_MSG("BoAlloc(%u) failed: 0x%x", size, kr);
+      free_iova(dev, iova, size);
+      return NULL;
+   }
+   struct NativeAdrenoAbiBoMap map = {
+      .handle = reply.handle,
+      .iova = iova,
+      .permissions = (flags & FD_BO_GPUREADONLY) ? 1u : 3u,
+      .writeback = 0,
+      .shareability = 2,
+   };
+   struct NativeAdrenoAbiBoMapReply mapped = {0};
+   kr = darwin_call(dev, NativeAdrenoMethodBoMap, &map, sizeof(map), &mapped, sizeof(mapped));
+   if (kr != KERN_SUCCESS) {
+      ERROR_MSG("BoMap(%u at 0x%llx) failed: 0x%x", size, (unsigned long long)iova, kr);
+      struct NativeAdrenoAbiBoFree undo = {.handle = reply.handle};
+      darwin_call(dev, NativeAdrenoMethodBoFree, &undo, sizeof(undo), NULL, 0);
+      free_iova(dev, iova, size);
+      return NULL;
+   }
+
+   struct darwin_bo *db = calloc(1, sizeof(*db));
+   if (!db) {
+      struct NativeAdrenoAbiBoFree undo = {.handle = reply.handle};
+      darwin_call(dev, NativeAdrenoMethodBoFree, &undo, sizeof(undo), NULL, 0);
+      free_iova(dev, iova, size);
+      return NULL;
+   }
+   struct fd_bo *bo = &db->base;
+   db->kernel_handle = reply.handle;
+   bo->size = size;
+   bo->handle = (uint32_t)reply.handle;   /* the kernel's handles are small slot numbers */
+   bo->iova = iova;
+   bo->funcs = &funcs;
+   fd_bo_init_common(bo, dev);
+   return bo;
+}
+
+struct fd_bo *
+darwin_bo_from_handle(struct fd_device *dev, uint32_t size, uint32_t handle)
+{
+   return NULL;              /* no flink names or dma-bufs on Darwin; IOSurfaces come through BoImport later (M5) */
+}

@@ -1,0 +1,64 @@
+--- a/src/freedreno/drm/freedreno_device.c	2026-12-11 08:23:06.360001701 +0000
++++ b/src/freedreno/drm/freedreno_device.c	2026-12-11 08:23:06.369001701 +0000
+@@ -19,7 +19,11 @@
+ #include "freedreno_drm_perfetto.h"
+ #include "freedreno_priv.h"
+ 
++#ifdef HAVE_FREEDRENO_DARWIN
++struct fd_device *darwin_device_new(void);
++#else
+ struct fd_device *msm_device_new(int fd, drmVersionPtr version);
++#endif
+ #ifdef HAVE_FREEDRENO_VIRTIO
+ struct fd_device *virtio_device_new(int fd, drmVersionPtr version);
+ #endif
+@@ -30,11 +34,20 @@
+ fd_device_new(int fd)
+ {
+    struct fd_device *dev = NULL;
+-   drmVersionPtr version;
+    bool use_heap = false;
+ 
+    os_get_page_size(&os_page_size);
+ 
++#ifdef HAVE_FREEDRENO_DARWIN
++   /* Darwin: no drm fd, the backend opens the NativeAdreno IOKit user client itself */
++   (void)fd;
++   dev = darwin_device_new();
++   if (!dev)
++      return NULL;
++   fd = -1;
++#else
++   drmVersionPtr version;
++
+    /* figure out if we are kgsl or msm drm driver: */
+    version = drmGetVersion(fd);
+    if (!version) {
+@@ -83,6 +96,7 @@
+ 
+    if (!dev)
+       return NULL;
++#endif
+ 
+    fd_drm_perfetto_init();
+ 
+@@ -151,6 +165,9 @@
+ {
+    int fd;
+ 
++#ifdef HAVE_FREEDRENO_DARWIN
++   return fd_device_new(-1);
++#endif
+    fd = drmOpenWithType("msm", NULL, DRM_NODE_RENDER);
+ #ifdef HAVE_FREEDRENO_VIRTIO
+    if (fd < 0)
+@@ -246,6 +263,9 @@
+ fd_has_syncobj(struct fd_device *dev)
+ {
+    uint64_t value;
++#ifdef HAVE_FREEDRENO_DARWIN
++   return false;
++#endif
+    if (drmGetCap(dev->fd, DRM_CAP_SYNCOBJ, &value))
+       return false;
+    return value && dev->version >= FD_VERSION_FENCE_FD;
