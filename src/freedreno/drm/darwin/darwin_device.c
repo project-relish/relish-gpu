@@ -2,6 +2,7 @@
  * freedreno drm backend for Darwin: device (connection to the NativeAdreno user client).
  * Copyright 2026 Project Relish. SPDX-License-Identifier: MIT
  */
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -9,14 +10,52 @@
 
 #include "util/os_time.h"
 #include "util/u_debug.h"
+#include "util/u_atomic.h"
+#include "util/log.h"
 
 #include "darwin_priv.h"
 
 /* 'NTNL': first word of a tunnelled call (as served by the kernel, see tu_knl_darwin.cc) */
 #define DARWIN_TUNNEL_MAGIC 0x4e544e4cu
 
+/* FD_DARWIN_STATS=1: how many kernel calls of each method, and their time, printed when the device goes away */
+static uint64_t call_count[32], call_ns[32];
+static bool stats = false;
+
+static kern_return_t darwin_call_raw(struct fd_device *dev, uint32_t method, const void *in, size_t in_size, void *out,
+                                     size_t out_size);
+
 kern_return_t
 darwin_call(struct fd_device *dev, uint32_t method, const void *in, size_t in_size, void *out, size_t out_size)
+{
+   if (!stats)
+      return darwin_call_raw(dev, method, in, in_size, out, out_size);
+   uint64_t t0 = os_time_get_nano();
+   kern_return_t kr = darwin_call_raw(dev, method, in, in_size, out, out_size);
+   p_atomic_inc(&call_count[method & 31]);
+   p_atomic_add(&call_ns[method & 31], os_time_get_nano() - t0);
+   return kr;
+}
+
+static void
+print_stats(void)
+{
+   static const char *const names[32] = {
+      [NativeAdrenoMethodQuery] = "Query", [NativeAdrenoMethodBoAlloc] = "BoAlloc", [NativeAdrenoMethodBoMap] = "BoMap",
+      [NativeAdrenoMethodBoFree] = "BoFree", [NativeAdrenoMethodSubmit] = "Submit", [NativeAdrenoMethodWaitFence] = "WaitFence",
+      [NativeAdrenoMethodGetTimestamp] = "GetTimestamp", [NativeAdrenoMethodGetStatus] = "GetStatus",
+      [NativeAdrenoMethodSetMetadata] = "SetMetadata", [NativeAdrenoMethodBoCpuMap] = "BoCpuMap",
+      [NativeAdrenoMethodBoCpuUnmap] = "BoCpuUnmap", [NativeAdrenoMethodGetDeviceInfo] = "GetDeviceInfo",
+   };
+   for (unsigned i = 0; i < 32; i++) {
+      if (call_count[i])
+         fprintf(stderr, "darwin stats: %-14s %8llu calls, %10.3f ms, %7.2f us each\n", names[i] ? names[i] : "?",
+                   (unsigned long long)call_count[i], call_ns[i] / 1e6, call_ns[i] / 1e3 / call_count[i]);
+   }
+}
+
+static kern_return_t
+darwin_call_raw(struct fd_device *dev, uint32_t method, const void *in, size_t in_size, void *out, size_t out_size)
 {
    struct darwin_device *d = to_darwin_device(dev);
    size_t out_bytes = out_size;
@@ -50,6 +89,8 @@ static void
 darwin_device_destroy(struct fd_device *dev)
 {
    struct darwin_device *d = to_darwin_device(dev);
+   if (stats)
+      print_stats();
    util_vma_heap_finish(&d->address_space);
    if (d->conn)
       IOServiceClose(d->conn);
@@ -72,6 +113,7 @@ static const struct fd_device_funcs funcs = {
 struct fd_device *
 darwin_device_new(void)
 {
+   stats = debug_get_bool_option("FD_DARWIN_STATS", false);
    const char *service_name = getenv("FD_DARWIN_SERVICE");
    if (!service_name || !*service_name)
       service_name = "IOAcceleratorES";

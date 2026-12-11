@@ -1,0 +1,17 @@
+diff -ruN a/src/gallium/targets/relish/meson.build b/src/gallium/targets/relish/meson.build
+--- a/src/gallium/targets/relish/meson.build	2026-12-11 09:00:55.093002783 +0000
++++ b/src/gallium/targets/relish/meson.build	2026-12-11 09:00:55.095002783 +0000
+@@ -19,3 +19,13 @@
+   dependencies : [driver_freedreno, idep_nir, idep_vtn, idep_mesautil, dep_thread],
+   install : false,
+ )
++
++# M4: the per-dispatch CPU cost straight on gallium (tools/m4/galliumbench.c), against tools/m4/metalbench.m
++relish_galliumbench = executable(
++  'relish-galliumbench',
++  ['galliumbench.c', 'relish_renderonly.c'],
++  include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_gallium_drivers, inc_freedreno],
++  link_with : [libgallium],
++  dependencies : [driver_freedreno, idep_nir, idep_vtn, idep_mesautil, dep_thread],
++  install : false,
++)

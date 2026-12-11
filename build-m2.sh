@@ -16,7 +16,10 @@ MESA_SRC=${MESA_SRC:-$work/metal-work/turnip/mesa}
 MESON=${MESON:-$work/ios-sweet-latest/work/UniXNU/.cache/mesa-venv/bin/meson}
 CROSS=${CROSS:-$work/ios-sweet-latest/work/UniXNU/build/mesa-tu-macos27.cross}
 ABI_DIR=${ABI_DIR:-$top/relish-userland/macos/turnip}
-B=$top/build/relish-gpu; TREE=$B/mesa; BUILD=$B/build-macos; OUT=$here/out
+B=$top/build/relish-gpu; TREE=$B/mesa; OUT=$here/out
+# RELEASE=1: a separate optimized build without assertions (build-macos-release), for timing
+if [ -n "$RELEASE" ]; then BUILD=$B/build-macos-release; BTYPE="-Dbuildtype=release -Db_ndebug=true"; SUFFIX=-release
+else BUILD=$B/build-macos; BTYPE="-Dbuildtype=debugoptimized -Db_ndebug=false"; SUFFIX=; fi
 for f in "$MESA_SRC/meson.build" "$MESON" "$CROSS" "$ABI_DIR/NativeAdrenoABI.h"; do
 	[ -e "$f" ] || { echo "build-m2.sh: missing $f (see the variables at the top)"; exit 1; }
 done
@@ -54,7 +57,7 @@ done
 mkdir -p "$TREE/src/freedreno/drm/darwin/compat" "$TREE/src/gallium/targets/relish"
 cp "$here"/src/freedreno/drm/darwin/*.c "$here"/src/freedreno/drm/darwin/*.h "$TREE/src/freedreno/drm/darwin/"
 cp "$here"/src/freedreno/drm/darwin/compat/*.h "$TREE/src/freedreno/drm/darwin/compat/"
-cp "$here/tools/m2test.c" "$here/tools/m3run.c" "$here/tools/relish_renderonly.c" "$TREE/src/gallium/targets/relish/"
+cp "$here/tools/m2test.c" "$here/tools/m3run.c" "$here/tools/m4/galliumbench.c" "$here/tools/relish_renderonly.c" "$TREE/src/gallium/targets/relish/"
 
 # a configured build that found Apple's old bison (before TOOLS was in PATH) is set up again
 if [ -f "$BUILD/build.ninja" ] && grep -q "/usr/bin/bison " "$BUILD/build.ninja"; then
@@ -68,13 +71,13 @@ if [ ! -f "$BUILD/build.ninja" ]; then
 		-Dplatforms=macos -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled \
 		-Dllvm=disabled -Dxmlconfig=disabled -Dtools= -Dbuild-tests=false -Dvideo-codecs= \
 		-Dvulkan-layers= -Dlibunwind=disabled -Dlmsensors=disabled -Dvalgrind=disabled -Dexpat=disabled -Dzstd=disabled \
-		-Dshader-cache=disabled -Dperfetto=false -Dbuildtype=debugoptimized -Db_ndebug=false -Dwrap_mode=nodownload
+		-Dshader-cache=disabled -Dperfetto=false $BTYPE -Dwrap_mode=nodownload
 fi
-TARGETS=${TARGETS:-relish-m2test relish-m3run}
+TARGETS=${TARGETS:-relish-m2test relish-m3run relish-galliumbench}
 for t in $TARGETS; do
 	echo "== ninja $t"
 	ninja -C "$BUILD" "src/gallium/targets/relish/$t"
-	cp "$BUILD/src/gallium/targets/relish/$t" "$OUT/$t"
-	codesign -f -s - "$OUT/$t" 2>/dev/null
-	ls -la "$OUT/$t"
+	cp "$BUILD/src/gallium/targets/relish/$t" "$OUT/$t$SUFFIX"
+	codesign -f -s - "$OUT/$t$SUFFIX" 2>/dev/null
+	ls -la "$OUT/$t$SUFFIX"
 done

@@ -1,0 +1,65 @@
+diff -ruN a/src/util/futex.c b/src/util/futex.c
+--- a/src/util/futex.c	2026-12-11 09:08:41.057003005 +0000
++++ b/src/util/futex.c	2026-12-11 09:08:41.066003005 +0000
+@@ -89,6 +89,47 @@
+    return _umtx_op(addr, UMTX_OP_WAIT_UINT, (uint32_t)value, uaddr, uaddr2) == -1 ? errno : 0;
+ }
+ 
++#elif defined(__APPLE__)
++
++/*
++ * macOS 14.4+ (Project Relish): os_sync_wait_on_address / os_sync_wake_by_address_*, the public form of the kernel's
++ * ulock, so simple_mtx and util_queue_fence get their uncontended atomic fast path instead of pthread mutexes. Same
++ * conventions as the Linux version: futex_wait takes an absolute CLOCK_MONOTONIC timeout and returns 0, or -1 with errno
++ * (ETIMEDOUT when the timeout passed).
++ */
++#include <errno.h>
++#include <time.h>
++#include <os/os_sync_wait_on_address.h>
++#include <os/clock.h>
++
++int futex_wake(uint32_t *addr, int32_t count)
++{
++   if (count == 1)
++      os_sync_wake_by_address_any(addr, sizeof(*addr), OS_SYNC_WAKE_BY_ADDRESS_NONE);
++   else
++      os_sync_wake_by_address_all(addr, sizeof(*addr), OS_SYNC_WAKE_BY_ADDRESS_NONE);
++   return 0;
++}
++
++int futex_wait(uint32_t *addr, int32_t value, const struct timespec *timeout)
++{
++   int r;
++   if (timeout == NULL) {
++      r = os_sync_wait_on_address(addr, (uint64_t)(uint32_t)value, sizeof(*addr), OS_SYNC_WAIT_ON_ADDRESS_NONE);
++   } else {
++      struct timespec now;
++      clock_gettime(CLOCK_MONOTONIC, &now);
++      int64_t ns = (int64_t)(timeout->tv_sec - now.tv_sec) * 1000000000ll + (timeout->tv_nsec - now.tv_nsec);
++      if (ns <= 0) {
++         errno = ETIMEDOUT;
++         return -1;
++      }
++      r = os_sync_wait_on_address_with_timeout(addr, (uint64_t)(uint32_t)value, sizeof(*addr),
++                                               OS_SYNC_WAIT_ON_ADDRESS_NONE, OS_CLOCK_MACH_ABSOLUTE_TIME, (uint64_t)ns);
++   }
++   return r < 0 ? -1 : 0;
++}
++
+ #elif defined(__OpenBSD__)
+ 
+ #include <sys/futex.h>
+diff -ruN a/src/util/futex.h b/src/util/futex.h
+--- a/src/util/futex.h	2026-12-11 09:08:41.056003005 +0000
++++ b/src/util/futex.h	2026-12-11 09:08:41.066003005 +0000
+@@ -33,6 +33,10 @@
+ #define UTIL_FUTEX_SUPPORTED 1
+ #elif defined(__OpenBSD__)
+ #define UTIL_FUTEX_SUPPORTED 1
++#elif defined(__APPLE__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__) && \
++      __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ >= 140400
++/* macOS 14.4+: os_sync_wait_on_address (Project Relish) */
++#define UTIL_FUTEX_SUPPORTED 1
+ #elif defined(_WIN32) && !defined(WINDOWS_NO_FUTEX)
+ #define UTIL_FUTEX_SUPPORTED 1
+ #else

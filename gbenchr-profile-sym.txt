@@ -1,0 +1,603 @@
+profile gbenchr[15664] 10000 ms, 8517 ticks, 8713 thread samples (1.02 threads running per tick on average, 2 at most), 0 dropped
+== leaf
+   441  0x19c5c3c20
+   222  mtx_lock (in relish-galliumbench-release) + 32
+   210  DYLD-STUB$$pthread_mutex_unlock (in relish-galliumbench-release) + 12
+   208  0x19c6034bc
+   204  DYLD-STUB$$pthread_mutex_lock (in relish-galliumbench-release) + 12
+   196  0x1a15d1d60
+   191  mtx_unlock (in relish-galliumbench-release) + 32
+   181  DYLD-STUB$$memcpy (in relish-galliumbench-release) + 12
+   178  0x19c603a00
+   141  fd_bo_state (in relish-galliumbench-release) + 80
+   139  0x19c5c4118
+   126  fd6_state_emit(fd6_state*, fd_cs&) (in relish-galliumbench-release) + 284
+   123  fd_submit_append_bo (in relish-galliumbench-release) + 132
+   104  u_upload_data (in relish-galliumbench-release) + 188
+   100  fd_set_constant_buffer (in relish-galliumbench-release) + 232
+    92  fd_bo_del (in relish-galliumbench-release) + 208
+    88  fd6_state_emit(fd6_state*, fd_cs&) (in relish-galliumbench-release) + 288
+    87  fd_set_constant_buffer (in relish-galliumbench-release) + 0
+    85  darwin_bo_madvise (in relish-galliumbench-release) + 0
+    80  fd_ringbuffer_sp_attach_ring_nonobj (in relish-galliumbench-release) + 0
+    75  fd_ringbuffer_sp_attach_ring_nonobj (in relish-galliumbench-release) + 108
+    74  fd_set_constant_buffer (in relish-galliumbench-release) + 600
+    70  u_upload_data_ref (in relish-galliumbench-release) + 208
+    64  u_upload_data_ref (in relish-galliumbench-release) + 64
+    61  fdl6_format_swiz (in relish-galliumbench-release) + 292
+    61  void fd6_set_shader_buffers<(chip)6>(pipe_context*, mesa_shader_stage, unsigned int, unsigned int, pipe_shader_buffer const*, unsigned int) (in relish-galliumbench-release) + 0
+    60  fd6_emit_const_user(fd_cs&, ir3_shader_variant const*, unsigned int, unsigned int, unsigned int const*) (in relish-galliumbench-release) + 324
+    58  0x19c6300c4
+    57  bo_new (in relish-galliumbench-release) + 328
+    57  ir3_emit_cs_driver_params(ir3_shader_variant const*, fd_ringbuffer*, fd_context*, pipe_grid_info const*) (in relish-galliumbench-release) + 568
+    56  fd_ringbuffer* fd6_build_bindless_state<(chip)6>(fd_context*, mesa_shader_stage, bool) (in relish-galliumbench-release) + 560
+    56  fd_batch_resource_write (in relish-galliumbench-release) + 272
+    56  fd_bo_state (in relish-galliumbench-release) + 252
+    56  fd_launch_grid (in relish-galliumbench-release) + 968
+    56  fdl6_format_swiz (in relish-galliumbench-release) + 204
+    55  0x19c5c750c
+    53  fd_render_condition_check (in relish-galliumbench-release) + 208
+    53  fd_ringbuffer* fd6_build_bindless_state<(chip)6>(fd_context*, mesa_shader_stage, bool) (in relish-galliumbench-release) + 1140
+    52  fd_launch_grid (in relish-galliumbench-release) + 328
+    52  DYLD-STUB$$bzero (in relish-galliumbench-release) + 12
+    52  fd_launch_grid (in relish-galliumbench-release) + 44
+    52  0x1a15d1a30
+    51  fd_set_shader_buffers (in relish-galliumbench-release) + 1156
+    51  void fd6_set_shader_buffers<(chip)6>(pipe_context*, mesa_shader_stage, unsigned int, unsigned int, pipe_shader_buffer const*, unsigned int) (in relish-galliumbench-release) + 296
+    51  fd6_state_emit(fd6_state*, fd_cs&) (in relish-galliumbench-release) + 532
+    51  fd_launch_grid (in relish-galliumbench-release) + 64
+    51  DYLD-STUB$$clock_gettime (in relish-galliumbench-release) + 12
+    50  util_format_is_alpha (in relish-galliumbench-release) + 80
+    50  fd_submit_append_bo (in relish-galliumbench-release) + 172
+    50  fd_submit_sp_new_ringbuffer (in relish-galliumbench-release) + 404
+    50  0x19def66f0
+    50  slab_alloc (in relish-galliumbench-release) + 236
+    49  fd6_emit_ubos(ir3_shader_variant const*, fd_cs&, fd_constbuf_stateobj*) (in relish-galliumbench-release) + 336
+    49  hash_table_insert (in relish-galliumbench-release) + 356
+    49  ir3_emit_user_consts(ir3_shader_variant const*, fd_ringbuffer*, fd_constbuf_stateobj*) (in relish-galliumbench-release) + 528
+    49  fd_ringbuffer_sp_attach_ring_nonobj (in relish-galliumbench-release) + 224
+    49  fd_bo_cache_alloc (in relish-galliumbench-release) + 280
+    49  fd_ringbuffer* fd6_build_bindless_state<(chip)6>(fd_context*, mesa_shader_stage, bool) (in relish-galliumbench-release) + 564
+    49  fd_launch_grid (in relish-galliumbench-release) + 884
+    49  DYLD-STUB$$free (in relish-galliumbench-release) + 12
+    49  _mesa_hash_table_search_pre_hashed (in relish-galliumbench-release) + 208
+    48  main (in relish-galliumbench-release) + 5780
+    48  main (in relish-galliumbench-release) + 5688
+    48  fd_launch_grid (in relish-galliumbench-release) + 0
+    48  void fd6_launch_grid<(chip)6>(fd_context*, pipe_grid_info const*) (in relish-galliumbench-release) + 356
+    48  fd_ringbuffer* fd6_build_bindless_state<(chip)6>(fd_context*, mesa_shader_stage, bool) (in relish-galliumbench-release) + 200
+    48  fd_submit_new_ringbuffer (in relish-galliumbench-release) + 64
+    47  void fd6_launch_grid<(chip)6>(fd_context*, pipe_grid_info const*) (in relish-galliumbench-release) + 1108
+    47  void fd6_launch_grid<(chip)6>(fd_context*, pipe_grid_info const*) (in relish-galliumbench-release) + 388
+    47  fd_submit_append_bo (in relish-galliumbench-release) + 284
+    47  util_format_is_intensity (in relish-galliumbench-release) + 68
+    47  fd_bo_cache_free (in relish-galliumbench-release) + 100
+    46  fd_submit_new_ringbuffer (in relish-galliumbench-release) + 32
+    46  fd_launch_grid (in relish-galliumbench-release) + 196
+    46  util_format_is_luminance_alpha (in relish-galliumbench-release) + 84
+    46  fd_ringbuffer_sp_destroy (in relish-galliumbench-release) + 32
+    46  fd_submit_sp_new_ringbuffer (in relish-galliumbench-release) + 248
+    46  fd_context_batch_nondraw (in relish-galliumbench-release) + 132
+    46  fd_bo_cache_alloc (in relish-galliumbench-release) + 376
+    46  bo_new (in relish-galliumbench-release) + 180
+    45  slab_free (in relish-galliumbench-release) + 72
+    45  fdl6_format_swiz (in relish-galliumbench-release) + 344
+    45  void fd6_set_shader_buffers<(chip)6>(pipe_context*, mesa_shader_stage, unsigned int, unsigned int, pipe_shader_buffer const*, unsigned int) (in relish-galliumbench-release) + 408
+    45  fd_launch_grid (in relish-galliumbench-release) + 1140
+    44  main (in relish-galliumbench-release) + 5728
+    44  util_format_is_luminance (in relish-galliumbench-release) + 84
+    44  fd_submit_append_bo (in relish-galliumbench-release) + 308
+    44  fd_bo_cache_cleanup (in relish-galliumbench-release) + 428
+    44  void fd6_emit_cs_state<(chip)6>(fd_context*, fd_cs&, fd6_compute_state*) (in relish-galliumbench-release) + 320
+    44  fd_ringbuffer_sp_destroy (in relish-galliumbench-release) + 0
+    44  fdl6_format_swiz (in relish-galliumbench-release) + 264
+    43  fd_launch_grid (in relish-galliumbench-release) + 972
+    43  fdl6_format_swiz (in relish-galliumbench-release) + 156
+    43  fd_bo_cache_alloc (in relish-galliumbench-release) + 236
+    43  fd_bo_cache_free (in relish-galliumbench-release) + 196
+    43  main (in relish-galliumbench-release) + 5768
+    43  ir3_emit_cs_driver_params(ir3_shader_variant const*, fd_ringbuffer*, fd_context*, pipe_grid_info const*) (in relish-galliumbench-release) + 612
+    43  void fdl6_buffer_view_init<(chip)6>(unsigned int*, pipe_format, unsigned char const (&) [4], unsigned long long, unsigned int, unsigned int, fdl_ssbo_emulation_mode) (in relish-galliumbench-release) + 512
+    42  fd_ringbuffer_sp_attach_bo_nonobj (in relish-galliumbench-release) + 0
+    42  fd_submit_sp_new_ringbuffer (in relish-galliumbench-release) + 44
+    42  fd_bo_del_array (in relish-galliumbench-release) + 176
+    41  main (in relish-galliumbench-release) + 5764
+    41  void fd6_emit_cs_driver_params<(chip)6>(fd_context*, fd_cs&, ir3_shader_variant const*, pipe_grid_info const*) (in relish-galliumbench-release) + 40
+    41  void fd6_launch_grid<(chip)6>(fd_context*, pipe_grid_info const*) (in relish-galliumbench-release) + 332
+    41  fd_context_batch_nondraw (in relish-galliumbench-release) + 148
+    40  fdl6_format_swiz (in relish-galliumbench-release) + 324
+    40  void fd6_emit_cs_driver_params<(chip)6>(fd_context*, fd_cs&, ir3_shader_variant const*, pipe_grid_info const*) (in relish-galliumbench-release) + 80
+    40  fd_submit_new_ringbuffer (in relish-galliumbench-release) + 36
+    40  fd_ringbuffer_sp_attach_ring_nonobj (in relish-galliumbench-release) + 152
+    39  fd_bo_cache_free (in relish-galliumbench-release) + 296
+    39  main (in relish-galliumbench-release) + 5636
+    39  fd_submit_sp_new_ringbuffer (in relish-galliumbench-release) + 0
+    38  void fd6_emit_cs_state<(chip)6>(fd_context*, fd_cs&, fd6_compute_state*) (in relish-galliumbench-release) + 368
+    38  main (in relish-galliumbench-release) + 5784
+    38  void fd6_emit_cs_state<(chip)6>(fd_context*, fd_cs&, fd6_compute_state*) (in relish-galliumbench-release) + 160
+    37  _fd_bo_new (in relish-galliumbench-release) + 44
+    37  fd_submit_sp_new_ringbuffer (in relish-galliumbench-release) + 252
+    37  main (in relish-galliumbench-release) + 5684
+    36  _fd_bo_new (in relish-galliumbench-release) + 20
+    36  fd_bind_compute_state (in relish-galliumbench-release) + 0
+    36  fd_ringbuffer_sp_attach_ring_nonobj (in relish-galliumbench-release) + 184
+    36  void fd6_emit_cs_user_consts<(chip)6>(fd_context*, fd_cs&, ir3_shader_variant const*) (in relish-galliumbench-release) + 48
+    35  void fd6_launch_grid<(chip)6>(fd_context*, pipe_grid_info const*) (in relish-galliumbench-release) + 0
+    35  fd_context_switch_to (in relish-galliumbench-release) + 260
+    35  fd_bo_cache_free (in relish-galliumbench-release) + 244
+    33  fd_bo_cache_alloc (in relish-galliumbench-release) + 356
+    33  fd_ringbuffer* fd6_build_bindless_state<(chip)6>(fd_context*, mesa_shader_stage, bool) (in relish-galliumbench-release) + 488
+    33  void fd6_set_shader_buffers<(chip)6>(pipe_context*, mesa_shader_stage, unsigned int, unsigned int, pipe_shader_buffer const*, unsigned int) (in relish-galliumbench-release) + 384
+    32  main (in relish-galliumbench-release) + 5732
+    31  void fd6_set_shader_buffers<(chip)6>(pipe_context*, mesa_shader_stage, unsigned int, unsigned int, pipe_shader_buffer const*, unsigned int) (in relish-galliumbench-release) + 236
+    31  fd_bo_cache_free (in relish-galliumbench-release) + 284
+    30  void fdl6_buffer_view_init<(chip)6>(unsigned int*, pipe_format, unsigned char const (&) [4], unsigned long long, unsigned int, unsigned int, fdl_ssbo_emulation_mode) (in relish-galliumbench-release) + 232
+    26  util_format_has_alpha (in relish-galliumbench-release) + 44
+    10  0x19c5c8a70
+     6  0x19def5ce8
+     6  0x19def792c
+     6  cnd_wait (in relish-galliumbench-release) + 32
+     6  util_queue_fence_destroy (in relish-galliumbench-release) + 32
+     6  util_queue_thread_func (in relish-galliumbench-release) + 360
+     5  0x19c607d64
+     5  _mesa_hash_table_rehash (in relish-galliumbench-release) + 172
+     5  0x19def7928
+     4  DYLD-STUB$$realloc (in relish-galliumbench-release) + 12
+     4  DYLD-STUB$$calloc (in relish-galliumbench-release) + 12
+     4  fd_submit_append_bo (in relish-galliumbench-release) + 208
+     4  mtx_init (in relish-galliumbench-release) + 172
+     4  fd_submit_sp_flush (in relish-galliumbench-release) + 672
+     3  util_queue_thread_func (in relish-galliumbench-release) + 388
+     3  fd_batch_create (in relish-galliumbench-release) + 92
+     3  fd_bo_heap_alloc (in relish-galliumbench-release) + 96
+     3  0x1a0eeddb0
+     3  rzalloc_array_size (in relish-galliumbench-release) + 136
+     3  DYLD-STUB$$malloc (in relish-galliumbench-release) + 12
+     3  void fd6_emit_restore<(chip)6>(fd_cs&, fd_batch*) (in relish-galliumbench-release) + 408
+     3  DYLD-STUB$$pthread_cond_wait (in relish-galliumbench-release) + 12
+     3  flush_deferred_submits (in relish-galliumbench-release) + 488
+     3  fd_ringbuffer_sp_cmd_count (in relish-galliumbench-release) + 0
+     3  fd_acc_query_update_batch (in relish-galliumbench-release) + 0
+     3  fd_bo_del_array (in relish-galliumbench-release) + 268
+     3  fd_bo_new_ring (in relish-galliumbench-release) + 60
+     3  u_trace_fini (in relish-galliumbench-release) + 288
+     3  process_flush (in relish-galliumbench-release) + 1168
+     3  fd_batch_create (in relish-galliumbench-release) + 88
+     3  util_queue_thread_func (in relish-galliumbench-release) + 412
+     3  fd_submit_append_bo.cold.1 (in relish-galliumbench-release) + 164
+     3  util_queue_thread_func (in relish-galliumbench-release) + 396
+     3  0x19c606fb8
+     3  0x19c6044cc
+     2  _fd_fence_ref (in relish-galliumbench-release) + 0
+     2  fd_fence_new (in relish-galliumbench-release) + 144
+     2  DYLD-STUB$$pthread_cond_broadcast (in relish-galliumbench-release) + 12
+     2  fd_bo_del_array (in relish-galliumbench-release) + 264
+     2  void emit_common_fini<(chip)6>(fd_cs&, fd_batch*) (in relish-galliumbench-release) + 52
+     2  main (in relish-galliumbench-release) + 5492
+     2  util_queue_thread_func (in relish-galliumbench-release) + 424
+     2  fd_bc_alloc_batch (in relish-galliumbench-release) + 348
+     2  util_queue_thread_func (in relish-galliumbench-release) + 348
+     2  fd_launch_grid (in relish-galliumbench-release) + 1220
+     2  fd_ringbuffer_sp_emit_reloc_nonobj_64 (in relish-galliumbench-release) + 0
+     2  fd_context_flush (in relish-galliumbench-release) + 64
+     2  sa_destroy (in relish-galliumbench-release) + 48
+     2  u_trace_context_process (in relish-galliumbench-release) + 60
+     2  fd_ringbuffer_sp_destroy (in relish-galliumbench-release) + 72
+     2  0x19c626ca0
+     2  cleanup_chunk (in relish-galliumbench-release) + 0
+     2  util_queue_thread_func (in relish-galliumbench-release) + 324
+     2  u_cnd_monotonic_broadcast (in relish-galliumbench-release) + 32
+     2  _mesa_pointer_hash_table_create (in relish-galliumbench-release) + 72
+     2  darwin_wait_kfence (in relish-galliumbench-release) + 548
+     2  fd_bo_heap_alloc (in relish-galliumbench-release) + 56
+     2  util_queue_thread_func (in relish-galliumbench-release) + 452
+     2  __fd_batch_destroy_locked (in relish-galliumbench-release) + 72
+     2  _mesa_pointer_hash_table_create (in relish-galliumbench-release) + 56
+     2  util_queue_thread_func (in relish-galliumbench-release) + 376
+     2  flush_submit_list (in relish-galliumbench-release) + 368
+     2  util_queue_fence_destroy (in relish-galliumbench-release) + 24
+     2  fd_pipe_ref (in relish-galliumbench-release) + 44
+     2  DYLD-STUB$$pthread_cond_signal (in relish-galliumbench-release) + 12
+     2  fd_gmem_render_tiles (in relish-galliumbench-release) + 480
+     2  fd_submit_sp_new_ringbuffer (in relish-galliumbench-release) + 96
+     2  process_flush (in relish-galliumbench-release) + 0
+     2  fd_pipe_fence_set_submit_fence (in relish-galliumbench-release) + 148
+     2  hash_table_insert (in relish-galliumbench-release) + 108
+     2  fd_bc_add_flush_deps (in relish-galliumbench-release) + 484
+     2  cnd_signal (in relish-galliumbench-release) + 32
+     2  DYLD-STUB$$pthread_cond_destroy (in relish-galliumbench-release) + 12
+     2  void fd6_emit_flushes<(chip)6>(fd_context*, fd_cs&, unsigned int) (in relish-galliumbench-release) + 444
+     1  fdl6_format_swiz (in relish-galliumbench-release) + 256
+     1  fd_batch_resource_read_slowpath (in relish-galliumbench-release) + 104
+     1  main (in relish-galliumbench-release) + 5516
+     1  util_vma_heap_free (in relish-galliumbench-release) + 340
+     1  _mesa_hash_table_rehash (in relish-galliumbench-release) + 480
+     1  fd_pipe_wait_timeout (in relish-galliumbench-release) + 80
+     1  DYLD-STUB$$pthread_mutex_init (in relish-galliumbench-release) + 12
+     1  batch_flush (in relish-galliumbench-release) + 672
+     1  fd_submit_append_bo.cold.1 (in relish-galliumbench-release) + 64
+     1  batch_flush (in relish-galliumbench-release) + 96
+     1  fd_bo_del (in relish-galliumbench-release) + 196
+     1  fd_fence_ref (in relish-galliumbench-release) + 72
+     1  void fd6_emit_gmem_cache_cntl<(chip)6>(fd_cs&, fd_screen*, bool) (in relish-galliumbench-release) + 220
+     1  fd_batch_resource_read_slowpath (in relish-galliumbench-release) + 376
+     1  set_search_or_add (in relish-galliumbench-release) + 388
+     1  emit_preamble(fd_context*, fd_cs&, bool) (in relish-galliumbench-release) + 136
+     1  DYLD-STUB$$vsnprintf (in relish-galliumbench-release) + 12
+     1  util_queue_thread_func (in relish-galliumbench-release) + 364
+     1  fd_launch_grid (in relish-galliumbench-release) + 600
+     1  DYLD-STUB$$pthread_mutex_destroy (in relish-galliumbench-release) + 12
+     1  DYLD-STUB$$pthread_condattr_init (in relish-galliumbench-release) + 12
+     1  fd_gmem_render_tiles (in relish-galliumbench-release) + 1932
+     1  fd_batch_resource_write.cold.1 (in relish-galliumbench-release) + 52
+     1  fd_pipe_emit_fence (in relish-galliumbench-release) + 196
+     1  fd_pipe_del (in relish-galliumbench-release) + 44
+     1  fd_batch_resource_write.cold.1 (in relish-galliumbench-release) + 120
+     1  fd_fence_del (in relish-galliumbench-release) + 48
+     1  fd_bc_dump (in relish-galliumbench-release) + 112
+     1  fd_bo_heap_alloc (in relish-galliumbench-release) + 240
+     1  u_cnd_monotonic_init (in relish-galliumbench-release) + 124
+     1  0x19c605a84
+     1  __fd_batch_destroy_locked (in relish-galliumbench-release) + 544
+     1  os_time_get_nano (in relish-galliumbench-release) + 92
+     1  0x19c606a78
+     1  fd_fence_flush (in relish-galliumbench-release) + 60
+     1  fd_fence_new (in relish-galliumbench-release) + 104
+     1  fd_submit_del (in relish-galliumbench-release) + 92
+     1  fd_pipe_emit_fence (in relish-galliumbench-release) + 248
+     1  0x19c6260e0
+     1  alloc_batch_locked (in relish-galliumbench-release) + 68
+     1  util_queue_fence_init (in relish-galliumbench-release) + 88
+     1  fd_bo_new_ring (in relish-galliumbench-release) + 24
+     1  u_transfer_helper_transfer_unmap (in relish-galliumbench-release) + 0
+     1  fd_batch_resource_write.cold.1 (in relish-galliumbench-release) + 96
+     1  main (in relish-galliumbench-release) + 5460
+     1  fd_pipe_ref (in relish-galliumbench-release) + 84
+     1  fd_submit_sp_destroy (in relish-galliumbench-release) + 0
+     1  fd_bo_fini_fences (in relish-galliumbench-release) + 112
+     1  fd_submit_del (in relish-galliumbench-release) + 76
+     1  fd_bo_heap_alloc (in relish-galliumbench-release) + 352
+     1  main (in relish-galliumbench-release) + 5452
+     1  heap_clean (in relish-galliumbench-release) + 152
+     1  void fd6_emit_sysmem_fini<(chip)6>(fd_batch*) (in relish-galliumbench-release) + 252
+     1  fd_bc_alloc_batch (in relish-galliumbench-release) + 96
+     1  sa_iova (in relish-galliumbench-release) + 0
+     1  void fd6_emit_sysmem<(chip)6>(fd_batch*) (in relish-galliumbench-release) + 172
+     1  cleanup_chunk (in relish-galliumbench-release) + 60
+     1  util_queue_fence_init (in relish-galliumbench-release) + 64
+     1  void fd6_emit_sysmem_fini<(chip)6>(fd_batch*) (in relish-galliumbench-release) + 100
+     1  slab_destroy_child (in relish-galliumbench-release) + 44
+     1  0x19c603dbc
+     1  fd_batch_resource_read_slowpath (in relish-galliumbench-release) + 380
+     1  void emit_lrz<(chip)6>(fd_cs&, fd_batch*, fd_batch_subpass*) (in relish-galliumbench-release) + 576
+     1  0x19c60b2a0
+     1  __fd_batch_destroy (in relish-galliumbench-release) + 60
+     1  DYLD-STUB$$__memcpy_chk (in relish-galliumbench-release) + 12
+     1  fd_batch_resource_write (in relish-galliumbench-release) + 444
+     1  emit_preamble(fd_context*, fd_cs&, bool) (in relish-galliumbench-release) + 132
+     1  fd_bc_invalidate_batch (in relish-galliumbench-release) + 440
+     1  fd_context_flush (in relish-galliumbench-release) + 448
+     1  fd_pipe_sp_flush (in relish-galliumbench-release) + 0
+     1  _mesa_set_create (in relish-galliumbench-release) + 32
+     1  void fd6_emit_sysmem_prep<(chip)6>(fd_batch*) (in relish-galliumbench-release) + 72
+     1  void fd6_emit_ib<(chip)6>(fd_cs&, fd_ringbuffer*) (in relish-galliumbench-release) + 340
+     1  _mesa_set_add_pre_hashed (in relish-galliumbench-release) + 28
+     1  batch_flush (in relish-galliumbench-release) + 364
+     1  util_vma_heap_alloc (in relish-galliumbench-release) + 624
+     1  main (in relish-galliumbench-release) + 5488
+     1  fd_pipe_wait_timeout (in relish-galliumbench-release) + 128
+     1  fd_pipe_emit_fence (in relish-galliumbench-release) + 192
+     1  fd_bo_cache_alloc (in relish-galliumbench-release) + 308
+     1  fd_submit_del (in relish-galliumbench-release) + 104
+     1  ralloc_size (in relish-galliumbench-release) + 68
+     1  void fd6_emit_sysmem<(chip)6>(fd_batch*) (in relish-galliumbench-release) + 920
+     1  heap_clean (in relish-galliumbench-release) + 104
+     1  fd_submit_sp_destroy (in relish-galliumbench-release) + 88
+     1  fd_bo_init_common (in relish-galliumbench-release) + 32
+     1  DYLD-STUB$$pthread_cond_init (in relish-galliumbench-release) + 12
+     1  fd_submit_sp_flush (in relish-galliumbench-release) + 832
+     1  fd_submit_new (in relish-galliumbench-release) + 28
+     1  fd_acc_query_update_batch (in relish-galliumbench-release) + 392
+     1  fd_batch_resource_write.cold.1 (in relish-galliumbench-release) + 100
+     1  bo_new (in relish-galliumbench-release) + 96
+== incl
+  7110  0x19c534d7c
+  4019  main (in relish-galliumbench-release) + 5784
+  3066  fd_launch_grid (in relish-galliumbench-release) + 972
+  2144  void fd6_launch_grid<(chip)6>(fd_context*, pipe_grid_info const*) (in relish-galliumbench-release) + 332
+  1489  void fd6_emit_cs_state<(chip)6>(fd_context*, fd_cs&, fd6_compute_state*) (in relish-galliumbench-release) + 160
+  1019  void fd6_emit_cs_state<(chip)6>(fd_context*, fd_cs&, fd6_compute_state*) (in relish-galliumbench-release) + 320
+   987  main (in relish-galliumbench-release) + 5456
+   938  fd_batch_flush (in relish-galliumbench-release) + 44
+   934  fd_context_flush (in relish-galliumbench-release) + 624
+   854  main (in relish-galliumbench-release) + 5688
+   830  cleanup_submit (in relish-galliumbench-release) + 552
+   825  bo_new (in relish-galliumbench-release) + 180
+   818  fd_submit_del (in relish-galliumbench-release) + 96
+   783  fd_submit_sp_destroy (in relish-galliumbench-release) + 100
+   781  fd_bo_del_array (in relish-galliumbench-release) + 176
+   665  fd_ringbuffer* fd6_build_bindless_state<(chip)6>(fd_context*, mesa_shader_stage, bool) (in relish-galliumbench-release) + 488
+   646  void fd6_launch_grid<(chip)6>(fd_context*, pipe_grid_info const*) (in relish-galliumbench-release) + 388
+   627  fd6_state_emit(fd6_state*, fd_cs&) (in relish-galliumbench-release) + 288
+   616  _fd_bo_new (in relish-galliumbench-release) + 20
+   572  fd_bo_cache_alloc (in relish-galliumbench-release) + 356
+   537  void fdl6_buffer_view_init<(chip)6>(unsigned int*, pipe_format, unsigned char const (&) [4], unsigned long long, unsigned int, unsigned int, fdl_ssbo_emulation_mode) (in relish-galliumbench-release) + 232
+   441  0x19c5c3c20
+   441  0x1a0eed094
+   441  0x19c5d68e0
+   441  0x1a0eedde8
+   427  fd_submit_new_ringbuffer (in relish-galliumbench-release) + 36
+   426  main (in relish-galliumbench-release) + 5492
+   425  darwin_wait_kfence (in relish-galliumbench-release) + 380
+   424  0x1a0eece24
+   423  mtx_lock (in relish-galliumbench-release) + 16
+   421  fd_pipe_fence_finish (in relish-galliumbench-release) + 300
+   396  mtx_unlock (in relish-galliumbench-release) + 16
+   394  fd_set_constant_buffer (in relish-galliumbench-release) + 232
+   386  void fd6_set_shader_buffers<(chip)6>(pipe_context*, mesa_shader_stage, unsigned int, unsigned int, pipe_shader_buffer const*, unsigned int) (in relish-galliumbench-release) + 236
+   374  main (in relish-galliumbench-release) + 5732
+   363  main (in relish-galliumbench-release) + 5768
+   330  fd_ringbuffer* fd6_build_bindless_state<(chip)6>(fd_context*, mesa_shader_stage, bool) (in relish-galliumbench-release) + 200
+   318  u_upload_data_ref (in relish-galliumbench-release) + 64
+   315  void fd6_launch_grid<(chip)6>(fd_context*, pipe_grid_info const*) (in relish-galliumbench-release) + 356
+   301  void fd6_emit_cs_driver_params<(chip)6>(fd_context*, fd_cs&, ir3_shader_variant const*, pipe_grid_info const*) (in relish-galliumbench-release) + 40
+   292  fd_ringbuffer* fd6_build_bindless_state<(chip)6>(fd_context*, mesa_shader_stage, bool) (in relish-galliumbench-release) + 564
+   253  fd_bo_state (in relish-galliumbench-release) + 252
+   233  main.b (in relish-galliumbench-release) + 524
+   227  fd_bo_cache_free (in relish-galliumbench-release) + 296
+   227  fd_launch_grid (in relish-galliumbench-release) + 64
+   222  mtx_lock (in relish-galliumbench-release) + 32
+   219  ir3_emit_cs_driver_params(ir3_shader_variant const*, fd_ringbuffer*, fd_context*, pipe_grid_info const*) (in relish-galliumbench-release) + 568
+   218  fd_bo_state (in relish-galliumbench-release) + 80
+   210  DYLD-STUB$$pthread_mutex_unlock (in relish-galliumbench-release) + 12
+   208  0x19c6034bc
+   204  DYLD-STUB$$pthread_mutex_lock (in relish-galliumbench-release) + 12
+   196  0x1a15d1d60
+   195  0x19c608ce4
+   195  0x19c603cd0
+   195  impl_thrd_routine (in relish-galliumbench-release) + 32
+   191  mtx_unlock (in relish-galliumbench-release) + 32
+   187  fd_bo_cache_alloc (in relish-galliumbench-release) + 304
+   184  swiz_identity (in relish-galliumbench-release) + 0
+   183  0x7633080000
+   181  DYLD-STUB$$memcpy (in relish-galliumbench-release) + 12
+   180  fd_submit_sp_new_ringbuffer (in relish-galliumbench-release) + 252
+   178  0x19c603a00
+   177  fd_ringbuffer* fd6_build_bindless_state<(chip)6>(fd_context*, mesa_shader_stage, bool) (in relish-galliumbench-release) + 504
+   175  fd_launch_grid (in relish-galliumbench-release) + 196
+   170  fd_ringbuffer_sp_attach_ring_nonobj (in relish-galliumbench-release) + 108
+   169  fd_launch_grid (in relish-galliumbench-release) + 884
+   167  fd_ringbuffer* fd6_build_bindless_state<(chip)6>(fd_context*, mesa_shader_stage, bool) (in relish-galliumbench-release) + 520
+   160  fd_launch_grid (in relish-galliumbench-release) + 328
+   159  u_upload_data (in relish-galliumbench-release) + 140
+   153  0x43fc04000
+   142  fd_bo_cache_free (in relish-galliumbench-release) + 244
+   139  0x19c5c4118
+   135  fd_bo_cache_free (in relish-galliumbench-release) + 284
+   133  fd_launch_grid (in relish-galliumbench-release) + 44
+   129  0x80000010
+   126  fd6_state_emit(fd6_state*, fd_cs&) (in relish-galliumbench-release) + 284
+   123  fd_submit_append_bo (in relish-galliumbench-release) + 132
+   121  fd_bo_cache_free (in relish-galliumbench-release) + 212
+   119  0x19c6301f0
+   118  0x19c656be4
+   117  0x19c627efc
+   115  fd_bo_cache_alloc (in relish-galliumbench-release) + 280
+   113  0x19c5c5c20
+   112  fd_submit_append_bo (in relish-galliumbench-release) + 284
+   111  fdl6_format_swiz (in relish-galliumbench-release) + 292
+   107  batch_flush (in relish-galliumbench-release) + 724
+   105  fdl6_format_swiz (in relish-galliumbench-release) + 204
+   104  u_upload_data (in relish-galliumbench-release) + 188
+   101  void fd6_emit_cs_state<(chip)6>(fd_context*, fd_cs&, fd6_compute_state*) (in relish-galliumbench-release) + 72
+    99  fd_submit_append_bo (in relish-galliumbench-release) + 172
+    98  fd_ringbuffer_sp_destroy (in relish-galliumbench-release) + 32
+    97  fdl6_format_swiz (in relish-galliumbench-release) + 156
+    97  void fd6_set_shader_buffers<(chip)6>(pipe_context*, mesa_shader_stage, unsigned int, unsigned int, pipe_shader_buffer const*, unsigned int) (in relish-galliumbench-release) + 296
+    97  fd_submit_sp_new_ringbuffer (in relish-galliumbench-release) + 44
+    97  fd6_emit_const_user(fd_cs&, ir3_shader_variant const*, unsigned int, unsigned int, unsigned int const*) (in relish-galliumbench-release) + 188
+    95  fdl6_format_swiz (in relish-galliumbench-release) + 264
+    92  fd_bo_del (in relish-galliumbench-release) + 208
+    92  fd_context_batch_nondraw (in relish-galliumbench-release) + 132
+    90  void fd6_set_shader_buffers<(chip)6>(pipe_context*, mesa_shader_stage, unsigned int, unsigned int, pipe_shader_buffer const*, unsigned int) (in relish-galliumbench-release) + 384
+    88  void fd6_emit_cs_user_consts<(chip)6>(fd_context*, fd_cs&, ir3_shader_variant const*) (in relish-galliumbench-release) + 48
+    87  fd_set_constant_buffer (in relish-galliumbench-release) + 0
+    86  fd_ringbuffer_sp_attach_ring_nonobj (in relish-galliumbench-release) + 184
+    85  darwin_bo_madvise (in relish-galliumbench-release) + 0
+    83  0x1
+    80  fd_ringbuffer_sp_attach_ring_nonobj (in relish-galliumbench-release) + 0
+    78  fd_ringbuffer_sp_destroy (in relish-galliumbench-release) + 96
+    75  0x7632d8c5c8
+    74  fd_gmem_render_tiles (in relish-galliumbench-release) + 1916
+    74  main (in relish-galliumbench-release) + 5640
+    74  fd_set_constant_buffer (in relish-galliumbench-release) + 600
+    73  alloc_batch_locked (in relish-galliumbench-release) + 68
+    72  fdl6_format_swiz (in relish-galliumbench-release) + 324
+    71  fd_context_batch_nondraw (in relish-galliumbench-release) + 56
+    70  u_upload_data_ref (in relish-galliumbench-release) + 208
+    69  fd_bc_alloc_batch (in relish-galliumbench-release) + 112
+    67  fd_submit_sp_new_ringbuffer (in relish-galliumbench-release) + 260
+    67  0x7632d8c558
+    64  util_queue_thread_func (in relish-galliumbench-release) + 452
+    61  void fd6_set_shader_buffers<(chip)6>(pipe_context*, mesa_shader_stage, unsigned int, unsigned int, pipe_shader_buffer const*, unsigned int) (in relish-galliumbench-release) + 0
+    60  0x2
+    60  fd6_emit_const_user(fd_cs&, ir3_shader_variant const*, unsigned int, unsigned int, unsigned int const*) (in relish-galliumbench-release) + 324
+    59  cnd_wait (in relish-galliumbench-release) + 16
+    58  0x19c6300c4
+    57  bo_new (in relish-galliumbench-release) + 328
+    56  fd_ringbuffer* fd6_build_bindless_state<(chip)6>(fd_context*, mesa_shader_stage, bool) (in relish-galliumbench-release) + 560
+    56  fd_launch_grid (in relish-galliumbench-release) + 956
+    56  fd_batch_resource_write (in relish-galliumbench-release) + 272
+    56  fd_launch_grid (in relish-galliumbench-release) + 968
+    55  0x19c5c750c
+    55  0x19c6091b4
+    53  fd_render_condition_check (in relish-galliumbench-release) + 208
+    53  fd_ringbuffer* fd6_build_bindless_state<(chip)6>(fd_context*, mesa_shader_stage, bool) (in relish-galliumbench-release) + 1140
+    52  DYLD-STUB$$bzero (in relish-galliumbench-release) + 12
+    52  0x1a15d1a30
+    51  fd_set_shader_buffers (in relish-galliumbench-release) + 1156
+    51  fd6_state_emit(fd6_state*, fd_cs&) (in relish-galliumbench-release) + 532
+    51  DYLD-STUB$$clock_gettime (in relish-galliumbench-release) + 12
+    50  util_format_is_alpha (in relish-galliumbench-release) + 80
+    50  fd_submit_sp_new_ringbuffer (in relish-galliumbench-release) + 404
+    50  0x19def66f0
+    50  slab_alloc (in relish-galliumbench-release) + 236
+    49  fd6_emit_ubos(ir3_shader_variant const*, fd_cs&, fd_constbuf_stateobj*) (in relish-galliumbench-release) + 336
+    49  hash_table_insert (in relish-galliumbench-release) + 356
+    49  ir3_emit_user_consts(ir3_shader_variant const*, fd_ringbuffer*, fd_constbuf_stateobj*) (in relish-galliumbench-release) + 528
+    49  fd_ringbuffer_sp_attach_ring_nonobj (in relish-galliumbench-release) + 224
+    49  DYLD-STUB$$free (in relish-galliumbench-release) + 12
+    49  _mesa_hash_table_search_pre_hashed (in relish-galliumbench-release) + 208
+    48  main (in relish-galliumbench-release) + 5780
+    48  fd_launch_grid (in relish-galliumbench-release) + 0
+    48  fd_submit_new_ringbuffer (in relish-galliumbench-release) + 64
+    48  bo_new (in relish-galliumbench-release) + 96
+    47  void fd6_launch_grid<(chip)6>(fd_context*, pipe_grid_info const*) (in relish-galliumbench-release) + 1108
+    47  util_format_is_intensity (in relish-galliumbench-release) + 68
+    47  fd_bo_cache_free (in relish-galliumbench-release) + 200
+    47  fd_bo_cache_free (in relish-galliumbench-release) + 100
+    46  fd_submit_new_ringbuffer (in relish-galliumbench-release) + 32
+    46  util_format_is_luminance_alpha (in relish-galliumbench-release) + 84
+    46  fd_submit_sp_new_ringbuffer (in relish-galliumbench-release) + 248
+    46  fd_bo_cache_alloc (in relish-galliumbench-release) + 376
+    45  slab_free (in relish-galliumbench-release) + 72
+    45  fdl6_format_swiz (in relish-galliumbench-release) + 344
+    45  void fd6_set_shader_buffers<(chip)6>(pipe_context*, mesa_shader_stage, unsigned int, unsigned int, pipe_shader_buffer const*, unsigned int) (in relish-galliumbench-release) + 408
+    45  fd_launch_grid (in relish-galliumbench-release) + 1140
+    44  main (in relish-galliumbench-release) + 5728
+    44  util_format_is_luminance (in relish-galliumbench-release) + 84
+    44  fd_submit_append_bo (in relish-galliumbench-release) + 308
+    44  fd_bo_cache_cleanup (in relish-galliumbench-release) + 428
+    44  fd_ringbuffer_sp_destroy (in relish-galliumbench-release) + 0
+    43  fd_bo_cache_alloc (in relish-galliumbench-release) + 380
+    43  fd_bo_cache_alloc (in relish-galliumbench-release) + 236
+    43  fd_bo_cache_free (in relish-galliumbench-release) + 196
+    43  fd_submit_sp_new_ringbuffer (in relish-galliumbench-release) + 188
+    43  ir3_emit_cs_driver_params(ir3_shader_variant const*, fd_ringbuffer*, fd_context*, pipe_grid_info const*) (in relish-galliumbench-release) + 612
+    43  void fdl6_buffer_view_init<(chip)6>(unsigned int*, pipe_format, unsigned char const (&) [4], unsigned long long, unsigned int, unsigned int, fdl_ssbo_emulation_mode) (in relish-galliumbench-release) + 512
+    42  fd_ringbuffer_sp_attach_bo_nonobj (in relish-galliumbench-release) + 0
+    41  main (in relish-galliumbench-release) + 5764
+    41  fd_bo_new_ring (in relish-galliumbench-release) + 24
+    41  fd_context_batch_nondraw (in relish-galliumbench-release) + 148
+    40  void fd6_emit_cs_driver_params<(chip)6>(fd_context*, fd_cs&, ir3_shader_variant const*, pipe_grid_info const*) (in relish-galliumbench-release) + 80
+    40  util_queue_thread_func (in relish-galliumbench-release) + 416
+    40  0x97
+    40  fd_ringbuffer_sp_attach_ring_nonobj (in relish-galliumbench-release) + 152
+    39  main (in relish-galliumbench-release) + 5636
+    39  fd_submit_sp_new_ringbuffer (in relish-galliumbench-release) + 0
+    38  void fd6_emit_cs_state<(chip)6>(fd_context*, fd_cs&, fd6_compute_state*) (in relish-galliumbench-release) + 368
+    37  _fd_bo_new (in relish-galliumbench-release) + 44
+    37  main (in relish-galliumbench-release) + 5684
+    36  fd_bind_compute_state (in relish-galliumbench-release) + 0
+    35  void fd6_launch_grid<(chip)6>(fd_context*, pipe_grid_info const*) (in relish-galliumbench-release) + 0
+    35  fd_context_switch_to (in relish-galliumbench-release) + 260
+    33  fd_submit_sp_new_ringbuffer (in relish-galliumbench-release) + 96
+    33  fd_submit_sp_flush (in relish-galliumbench-release) + 832
+    29  fd_batch_create (in relish-galliumbench-release) + 244
+    26  util_format_has_alpha (in relish-galliumbench-release) + 44
+    26  cleanup_chunk (in relish-galliumbench-release) + 68
+    25  0x109d78900
+    24  hash_table_insert (in relish-galliumbench-release) + 108
+    23  fd_submit_append_bo (in relish-galliumbench-release) + 208
+    23  fd_gmem_render_tiles (in relish-galliumbench-release) + 480
+    21  fd_bo_heap_alloc (in relish-galliumbench-release) + 56
+    21  fd_submit_sp_destroy (in relish-galliumbench-release) + 120
+    21  fd_context_flush (in relish-galliumbench-release) + 448
+    21  flush_deferred_submits (in relish-galliumbench-release) + 492
+    19  darwin_call (in relish-galliumbench-release) + 220
+    18  util_queue_thread_func (in relish-galliumbench-release) + 348
+    18  0x19df2da60
+    17  0x1a0eece60
+    17  fd_bo_del_array (in relish-galliumbench-release) + 268
+    17  util_queue_thread_func (in relish-galliumbench-release) + 396
+    16  0x100000040
+    16  util_queue_thread_func (in relish-galliumbench-release) + 424
+    16  0x2cae28590
+    16  __fd_batch_destroy (in relish-galliumbench-release) + 60
+    15  cnd_signal (in relish-galliumbench-release) + 16
+    15  0x16bc65880
+    15  fd_batch_create (in relish-galliumbench-release) + 416
+    14  0x763303c800
+    14  util_queue_thread_func (in relish-galliumbench-release) + 376
+    14  fd_context_flush (in relish-galliumbench-release) + 464
+    14  grow (in relish-galliumbench-release) + 88
+    13  render_sysmem (in relish-galliumbench-release) + 128
+    13  flush_submit_list (in relish-galliumbench-release) + 816
+    13  subpass_create (in relish-galliumbench-release) + 96
+    12  _mesa_hash_table_rehash (in relish-galliumbench-release) + 172
+    12  fd_context_flush (in relish-galliumbench-release) + 296
+    11  0x104f8fec0
+    11  fd_batch_create (in relish-galliumbench-release) + 144
+    11  util_queue_thread_func (in relish-galliumbench-release) + 324
+    11  util_queue_fence_destroy (in relish-galliumbench-release) + 32
+    10  0x19c60802c
+    10  u_trace_context_process (in relish-galliumbench-release) + 100
+    10  0x19c5c8a70
+    10  flush_submit_list (in relish-galliumbench-release) + 1120
+    10  c23_timespec_get (in relish-galliumbench-release) + 104
+    10  fd_batch_create (in relish-galliumbench-release) + 392
+    10  util_queue_fence_destroy (in relish-galliumbench-release) + 24
+     9  fd_submit_append_bo.cold.1 (in relish-galliumbench-release) + 64
+     9  util_queue_thread_func (in relish-galliumbench-release) + 364
+     9  _mesa_hash_table_rehash (in relish-galliumbench-release) + 432
+     9  fd_submit_append_bo.cold.1 (in relish-galliumbench-release) + 144
+     9  fd_submit_sp_flush (in relish-galliumbench-release) + 484
+     8  fd_pipe_emit_fence (in relish-galliumbench-release) + 196
+     8  fd_fence_del (in relish-galliumbench-release) + 48
+     8  fd_bo_heap_alloc (in relish-galliumbench-release) + 96
+     8  _mesa_pointer_hash_table_create (in relish-galliumbench-release) + 20
+     8  util_queue_add_job_locked (in relish-galliumbench-release) + 440
+     8  util_queue_fence_init (in relish-galliumbench-release) + 64
+     8  fd_bo_heap_alloc (in relish-galliumbench-release) + 124
+     8  fd_submit_flush (in relish-galliumbench-release) + 44
+     7  util_queue_thread_func (in relish-galliumbench-release) + 388
+     7  fd_batch_create (in relish-galliumbench-release) + 40
+     7  fd_submit_new (in relish-galliumbench-release) + 32
+     7  fd_submit_del (in relish-galliumbench-release) + 104
+     7  fd_bo_heap_alloc (in relish-galliumbench-release) + 296
+     6  void fd6_emit_sysmem_prep<(chip)6>(fd_batch*) (in relish-galliumbench-release) + 100
+     6  0x10549e5c8
+     6  fd_fence_ref (in relish-galliumbench-release) + 72
+     6  render_sysmem (in relish-galliumbench-release) + 36
+     6  0x19def5ce8
+     6  __fd_batch_destroy_locked (in relish-galliumbench-release) + 1044
+     6  0x19def792c
+     6  sa_destroy (in relish-galliumbench-release) + 48
+     6  cnd_wait (in relish-galliumbench-release) + 32
+     6  util_queue_fence_init (in relish-galliumbench-release) + 72
+     6  util_queue_fence_destroy (in relish-galliumbench-release) + 40
+     6  0x4a1ed60097
+     6  util_queue_thread_func (in relish-galliumbench-release) + 360
+     6  flush_deferred_submits (in relish-galliumbench-release) + 152
+     6  void fd6_emit_sysmem<(chip)6>(fd_batch*) (in relish-galliumbench-release) + 200
+     6  fd_submit_sp_flush (in relish-galliumbench-release) + 672
+     5  0x19c607d64
+     5  heap_clean (in relish-galliumbench-release) + 124
+     5  fd_launch_grid (in relish-galliumbench-release) + 600
+     5  fd_pipe_del (in relish-galliumbench-release) + 44
+     5  fd_submit_sp_new_ringbuffer (in relish-galliumbench-release) + 176
+     5  fd_submit_sp_flush (in relish-galliumbench-release) + 336
+     5  main (in relish-galliumbench-release) + 5460
+     5  fd_submit_del (in relish-galliumbench-release) + 76
+     5  heap_clean (in relish-galliumbench-release) + 152
+     5  fd_batch_resource_read_slowpath (in relish-galliumbench-release) + 380
+     5  flush_deferred_submits (in relish-galliumbench-release) + 532
+     5  fd_batch_resource_write (in relish-galliumbench-release) + 444
+     5  heap_clean (in relish-galliumbench-release) + 52
+     5  rzalloc_array_size (in relish-galliumbench-release) + 56
+     5  0x19def7928
+     4  fd_pipe_ref (in relish-galliumbench-release) + 72
+     4  main (in relish-galliumbench-release) + 5516
+     4  fd_context_flush (in relish-galliumbench-release) + 612
+     4  DYLD-STUB$$realloc (in relish-galliumbench-release) + 12
+     4  u_trace_flush (in relish-galliumbench-release) + 84
+     4  0x19df25754
+     4  batch_flush (in relish-galliumbench-release) + 96
+     4  fd_bo_del (in relish-galliumbench-release) + 196
+     4  DYLD-STUB$$calloc (in relish-galliumbench-release) + 12
+     4  0x7632d8c638
+     4  emit_preamble(fd_context*, fd_cs&, bool) (in relish-galliumbench-release) + 136
+     4  void emit_common_fini<(chip)6>(fd_cs&, fd_batch*) (in relish-galliumbench-release) + 52
+     4  fd_pipe_fence_create (in relish-galliumbench-release) + 88
+     4  void fd6_emit_ib<(chip)6>(fd_cs&, fd_ringbuffer*) (in relish-galliumbench-release) + 344
+     4  fd_bc_alloc_batch (in relish-galliumbench-release) + 348
