@@ -46,3 +46,27 @@ kernel void texsample(texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]
     float2 uv = (float2(gid) + 0.5) / float2(t.get_width(), t.get_height());
     out[gid.y * t.get_width() + gid.x] = t.sample(s, uv);
 }
+
+// M5: render. Vertices fetched in the vertex function ([[vertex_id]]), a varying color, a constant color
+struct RVOut {
+    float4 pos [[position]];
+    float4 color;
+};
+
+vertex RVOut quad_vs(uint vid [[vertex_id]], constant float4 *pos [[buffer(0)]], constant float4 *col [[buffer(1)]])
+{
+    RVOut o;
+    o.pos = pos[vid];
+    o.color = col[vid];
+    return o;
+}
+
+fragment float4 color_fs(RVOut in [[stage_in]])
+{
+    return in.color;
+}
+
+fragment float4 solid_fs(RVOut in [[stage_in]], constant float4 &c [[buffer(0)]])
+{
+    return c;
+}

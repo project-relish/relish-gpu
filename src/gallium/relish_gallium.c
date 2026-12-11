@@ -44,8 +44,18 @@ struct rg_device {
    driOptionCache driconf_info, driconf;
    /* Constant-buffer bytes (setBytes, push constants) live here: freedreno reads a user buffer when it emits the
     * dispatch, so the pointer it holds stays valid until the slot is set again. */
-   uint8_t cbuf[RG_MAX_CBUF][RG_CBUF_BYTES] __attribute__((aligned(16)));
+   uint8_t cbuf[3][RG_MAX_CBUF][RG_CBUF_BYTES] __attribute__((aligned(16)));
+   /* which stages rg_set_* bind into (RG_STAGE_x): the compute encoder sets CS, a render encoder VS|FS */
+   uint32_t stages;
+   /* render state made once: no vertex elements (vertices are fetched by the shaders) */
+   void *velems;
 };
+
+static const mesa_shader_stage rg_stages[3] = {MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT, MESA_SHADER_COMPUTE};
+/* each gallium stage in dev->stages: st its mesa_shader_stage, si its index in rg_stages (and its RG_STAGE_x bit) */
+#define FOREACH_STAGE(dev, st, si)                                                                                   \
+   for (unsigned si = 0, st##_done = 0; si < 3; si++, st##_done = 0)                                                \
+      for (mesa_shader_stage st = rg_stages[si]; !st##_done && ((dev)->stages & (1u << si)); st##_done = 1)
 
 struct rg_buffer {
    struct pipe_resource *res;
@@ -87,6 +97,7 @@ rg_device_create(void)
    struct pipe_screen_config config = {.options = &dev->driconf, .options_info = &dev->driconf_info};
    dev->screen = fd_screen_create(-1, &config, NULL);
    dev->ctx = dev->screen ? dev->screen->context_create(dev->screen, NULL, 0) : NULL;
+   dev->stages = RG_STAGE_CS;
    if (!dev->ctx) {
       fprintf(stderr, "relish_gallium: no gallium screen/context (is sweetmtl=3 booted?)\n");
       if (dev->screen)
@@ -103,6 +114,8 @@ rg_device_destroy(rg_device *dev)
 {
    if (!dev)
       return;
+   if (dev->velems)
+      dev->ctx->delete_vertex_elements_state(dev->ctx, dev->velems);
    dev->ctx->destroy(dev->ctx);
    dev->screen->destroy(dev->screen);
    driDestroyOptionInfo(&dev->driconf_info);
@@ -311,9 +324,10 @@ shared_var_info(const struct glsl_type *type, unsigned *size, unsigned *align)
    *align = comp_size;
 }
 
-rg_compute *
-rg_compute_create(rg_device *dev, const uint32_t *words, uint32_t nwords, const char *entry, const rg_spec *spec,
-                  uint32_t nspec, const rg_binding *bindings, uint32_t nbindings)
+/* metal2vulkan SPIR-V of one stage -> NIR in gallium's model (Vulkan set/binding -> gallium slots), not yet finalized */
+static nir_shader *
+compile_nir(rg_device *dev, mesa_shader_stage stage, const uint32_t *words, uint32_t nwords, const char *entry,
+            const rg_spec *spec, uint32_t nspec, const rg_binding *bindings, uint32_t nbindings)
 {
    static struct spirv_capabilities caps;
    memset(&caps, 1, sizeof(caps)); /* permissive: metal2vulkan declared what it uses for its profile */
@@ -337,8 +351,7 @@ rg_compute_create(rg_device *dev, const uint32_t *words, uint32_t nwords, const 
    }
    struct nir_spirv_specialization sp = {.num_entries = nspec, .entries = entries};
    struct pipe_screen *screen = dev->screen;
-   nir_shader *nir = spirv_to_nir(words, nwords, &sp, MESA_SHADER_COMPUTE, entry, &options,
-                                  screen->nir_options[MESA_SHADER_COMPUTE]);
+   nir_shader *nir = spirv_to_nir(words, nwords, &sp, stage, entry, &options, screen->nir_options[stage]);
    if (!nir)
       return NULL;
 
@@ -368,7 +381,8 @@ rg_compute_create(rg_device *dev, const uint32_t *words, uint32_t nwords, const 
    NIR_PASS(_, nir, nir_lower_vars_to_explicit_types, nir_var_mem_shared, shared_var_info);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_shared, nir_address_format_32bit_offset);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global, nir_address_format_64bit_global);
-   NIR_PASS(_, nir, nir_lower_compute_system_values, NULL);
+   if (stage == MESA_SHADER_COMPUTE)
+      NIR_PASS(_, nir, nir_lower_compute_system_values, NULL);
    NIR_PASS(_, nir, nir_lower_system_values);
    NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp | nir_var_shader_temp, NULL);
    NIR_PASS(_, nir, nir_opt_dce);
@@ -394,10 +408,26 @@ rg_compute_create(rg_device *dev, const uint32_t *words, uint32_t nwords, const 
    nir->info.num_ubos = cb;
    nir->info.num_textures = tex;
    nir->info.num_images = img;
+   if (stage != MESA_SHADER_COMPUTE) {
+      /* inputs and outputs keep metal2vulkan's locations (VARYING_SLOT_VAR0 + n, FRAG_RESULT_DATA0 + n), which
+       * is how the vertex and fragment stages of a pipeline meet */
+      nir_assign_io_var_locations(nir, nir_var_shader_in);
+      nir_assign_io_var_locations(nir, nir_var_shader_out);
+   }
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
    if (getenv("RG_PRINT_NIR"))
       nir_print_shader(nir, stdout);
+   return nir;
+}
 
+rg_compute *
+rg_compute_create(rg_device *dev, const uint32_t *words, uint32_t nwords, const char *entry, const rg_spec *spec,
+                  uint32_t nspec, const rg_binding *bindings, uint32_t nbindings)
+{
+   struct pipe_screen *screen = dev->screen;
+   nir_shader *nir = compile_nir(dev, MESA_SHADER_COMPUTE, words, nwords, entry, spec, nspec, bindings, nbindings);
+   if (!nir)
+      return NULL;
    rg_compute *cs = calloc(1, sizeof(*cs));
    cs->block[0] = nir->info.workgroup_size[0];
    cs->block[1] = nir->info.workgroup_size[1];
@@ -438,7 +468,8 @@ rg_set_ssbo(rg_device *dev, uint32_t index, rg_buffer *buf, uint64_t offset, uin
 {
    struct pipe_shader_buffer sb = {.buffer = buf ? buf->res : NULL, .buffer_offset = (unsigned)offset,
                                    .buffer_size = (unsigned)size};
-   dev->ctx->set_shader_buffers(dev->ctx, MESA_SHADER_COMPUTE, index, 1, &sb, writable ? 1 : 0);
+   FOREACH_STAGE (dev, st, si)
+      dev->ctx->set_shader_buffers(dev->ctx, st, index, 1, &sb, writable ? 1 : 0);
 }
 
 void
@@ -446,7 +477,8 @@ rg_set_cbuf(rg_device *dev, uint32_t index, rg_buffer *buf, uint64_t offset, uin
 {
    struct pipe_constant_buffer cb = {.buffer = buf ? buf->res : NULL, .buffer_offset = (unsigned)offset,
                                      .buffer_size = (unsigned)size};
-   dev->ctx->set_constant_buffer(dev->ctx, MESA_SHADER_COMPUTE, index, &cb);
+   FOREACH_STAGE (dev, st, si)
+      dev->ctx->set_constant_buffer(dev->ctx, st, index, &cb);
 }
 
 void
@@ -455,10 +487,26 @@ rg_set_cbuf_bytes(rg_device *dev, uint32_t index, const void *bytes, uint32_t si
    if (index >= RG_MAX_CBUF || size > RG_CBUF_BYTES)
       return;
    uint32_t padded = align(MAX2(size, 16), 16);
-   memcpy(dev->cbuf[index], bytes, size);
-   memset(dev->cbuf[index] + size, 0, padded - size);
-   struct pipe_constant_buffer cb = {.user_buffer = dev->cbuf[index], .buffer_size = padded};
-   dev->ctx->set_constant_buffer(dev->ctx, MESA_SHADER_COMPUTE, index, &cb);
+   FOREACH_STAGE (dev, st, si) {
+      memcpy(dev->cbuf[si][index], bytes, size);
+      memset(dev->cbuf[si][index] + size, 0, padded - size);
+      struct pipe_constant_buffer cb = {.user_buffer = dev->cbuf[si][index], .buffer_size = padded};
+      dev->ctx->set_constant_buffer(dev->ctx, st, index, &cb);
+   }
+}
+
+void
+rg_set_ssbo_bytes(rg_device *dev, uint32_t index, const void *bytes, uint32_t size)
+{
+   uint32_t padded = align(MAX2(size, 16), 16);
+   struct pipe_resource *res = pipe_buffer_create(dev->screen, PIPE_BIND_SHADER_BUFFER, PIPE_USAGE_STREAM, padded);
+   if (!res)
+      return;
+   dev->ctx->buffer_subdata(dev->ctx, res, PIPE_MAP_WRITE | PIPE_MAP_DISCARD_WHOLE_RESOURCE, 0, size, bytes);
+   struct pipe_shader_buffer sb = {.buffer = res, .buffer_offset = 0, .buffer_size = padded};
+   FOREACH_STAGE (dev, st, si)
+      dev->ctx->set_shader_buffers(dev->ctx, st, index, 1, &sb, 0);
+   pipe_resource_reference(&res, NULL);
 }
 
 void
@@ -706,14 +754,16 @@ void
 rg_set_texture(rg_device *dev, uint32_t index, rg_texture *tex, int32_t level)
 {
    struct pipe_sampler_view *view = tex ? texture_view(dev, tex, level) : NULL;
-   dev->ctx->set_sampler_views(dev->ctx, MESA_SHADER_COMPUTE, index, 1, 0, &view);
+   FOREACH_STAGE (dev, st, si)
+      dev->ctx->set_sampler_views(dev->ctx, st, index, 1, 0, &view);
 }
 
 void
 rg_set_sampler(rg_device *dev, uint32_t index, rg_sampler *smp)
 {
    void *cso = smp ? smp->cso : NULL;
-   dev->ctx->bind_sampler_states(dev->ctx, MESA_SHADER_COMPUTE, index, 1, &cso);
+   FOREACH_STAGE (dev, st, si)
+      dev->ctx->bind_sampler_states(dev->ctx, st, index, 1, &cso);
 }
 
 void
@@ -730,7 +780,183 @@ rg_set_image(rg_device *dev, uint32_t index, rg_texture *tex, uint32_t level)
       iv.u.tex.last_layer = tex->res->target == PIPE_TEXTURE_3D ? u_minify(tex->res->depth0, level) - 1
                                                                  : tex->res->array_size - 1;
    }
-   dev->ctx->set_shader_images(dev->ctx, MESA_SHADER_COMPUTE, index, 1, 0, &iv);
+   FOREACH_STAGE (dev, st, si)
+      dev->ctx->set_shader_images(dev->ctx, st, index, 1, 0, &iv);
+}
+
+void
+rg_bind_stages(rg_device *dev, uint32_t mask)
+{
+   dev->stages = mask;
+}
+
+struct rg_shader {
+   mesa_shader_stage stage;
+   void *cso;
+};
+
+rg_shader *
+rg_shader_create(rg_device *dev, uint32_t stage, const uint32_t *words, uint32_t nwords, const char *entry,
+                 const rg_spec *spec, uint32_t nspec, const rg_binding *bindings, uint32_t nbindings)
+{
+   mesa_shader_stage st = stage == 0 ? MESA_SHADER_VERTEX : MESA_SHADER_FRAGMENT;
+   nir_shader *nir = compile_nir(dev, st, words, nwords, entry, spec, nspec, bindings, nbindings);
+   if (!nir)
+      return NULL;
+   dev->screen->finalize_nir(dev->screen, nir, true);
+   struct pipe_shader_state state = {.type = PIPE_SHADER_IR_NIR, .ir.nir = nir};
+   rg_shader *sh = calloc(1, sizeof(*sh));
+   sh->stage = st;
+   sh->cso = st == MESA_SHADER_VERTEX ? dev->ctx->create_vs_state(dev->ctx, &state)
+                                      : dev->ctx->create_fs_state(dev->ctx, &state);
+   if (!sh->cso) {
+      free(sh);
+      return NULL;
+   }
+   return sh;
+}
+
+void
+rg_shader_destroy(rg_device *dev, rg_shader *sh)
+{
+   if (!sh)
+      return;
+   if (sh->stage == MESA_SHADER_VERTEX)
+      dev->ctx->delete_vs_state(dev->ctx, sh->cso);
+   else
+      dev->ctx->delete_fs_state(dev->ctx, sh->cso);
+   free(sh);
+}
+
+struct rg_render_state {
+   void *rast, *blend, *dsa;
+};
+
+rg_render_state *
+rg_render_state_create(rg_device *dev, const rg_render_desc *desc)
+{
+   struct pipe_rasterizer_state rs = {0};
+   /* Vulkan's conventions, which metal2vulkan's shaders follow: depth 0..1, upper-left origin, pixel centers at
+    * .5, the first vertex provoking */
+   rs.clip_halfz = 1;
+   rs.half_pixel_center = 1;
+   rs.bottom_edge_rule = 0;
+   rs.flatshade_first = 1;
+   rs.depth_clip_near = 1;
+   rs.depth_clip_far = 1;
+   rs.cull_face = PIPE_FACE_NONE; /* Metal's default (setCullMode: comes later) */
+   rs.fill_front = PIPE_POLYGON_MODE_FILL;
+   rs.fill_back = PIPE_POLYGON_MODE_FILL;
+   rs.point_size = 1.0f;
+   rs.point_size_per_vertex = 1;
+   rs.line_width = 1.0f;
+   rs.point_quad_rasterization = 1;
+   rs.front_ccw = 0;
+
+   struct pipe_blend_state bs = {0};
+   bs.independent_blend_enable = 1;
+   for (unsigned i = 0; i < MIN2(desc->ncolor, 8); i++) {
+      uint32_t m = desc->write_mask[i]; /* VK_COLOR_COMPONENT_R/G/B/A = 1/2/4/8, as PIPE_MASK_RGBA */
+      bs.rt[i].colormask = m & 0xf;
+   }
+
+   struct pipe_depth_stencil_alpha_state dsa = {0};
+
+   rg_render_state *r = calloc(1, sizeof(*r));
+   r->rast = dev->ctx->create_rasterizer_state(dev->ctx, &rs);
+   r->blend = dev->ctx->create_blend_state(dev->ctx, &bs);
+   r->dsa = dev->ctx->create_depth_stencil_alpha_state(dev->ctx, &dsa);
+   if (!dev->velems)
+      dev->velems = dev->ctx->create_vertex_elements_state(dev->ctx, 0, NULL);
+   return r;
+}
+
+void
+rg_render_state_destroy(rg_device *dev, rg_render_state *r)
+{
+   if (!r)
+      return;
+   dev->ctx->delete_rasterizer_state(dev->ctx, r->rast);
+   dev->ctx->delete_blend_state(dev->ctx, r->blend);
+   dev->ctx->delete_depth_stencil_alpha_state(dev->ctx, r->dsa);
+   free(r);
+}
+
+void
+rg_set_viewport(rg_device *dev, double x, double y, double w, double h, double znear, double zfar)
+{
+   /* metal2vulkan's shaders are Vulkan's: y down in clip space; Metal's clip space is y up, so the viewport is
+    * flipped, as a Vulkan consumer does with a negative height (y + h, -h) */
+   struct pipe_viewport_state vp = {0};
+   vp.scale[0] = w / 2;
+   vp.translate[0] = x + w / 2;
+   vp.scale[1] = -h / 2;
+   vp.translate[1] = y + h / 2;
+   vp.scale[2] = zfar - znear;
+   vp.translate[2] = znear;
+   vp.swizzle_x = PIPE_VIEWPORT_SWIZZLE_POSITIVE_X;
+   vp.swizzle_y = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Y;
+   vp.swizzle_z = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Z;
+   vp.swizzle_w = PIPE_VIEWPORT_SWIZZLE_POSITIVE_W;
+   dev->ctx->set_viewport_states(dev->ctx, 0, 1, &vp);
+}
+
+void
+rg_begin_render(rg_device *dev, rg_texture *color, uint32_t level, uint32_t slice, bool clear,
+                const double clear_color[4])
+{
+   struct pipe_framebuffer_state fb = {0};
+   fb.width = u_minify(color->res->width0, level);
+   fb.height = u_minify(color->res->height0, level);
+   fb.layers = 1;
+   fb.samples = 1;
+   fb.nr_cbufs = 1;
+   fb.cbufs[0].format = color->res->format;
+   fb.cbufs[0].texture = color->res;
+   fb.cbufs[0].level = level;
+   fb.cbufs[0].first_layer = slice;
+   fb.cbufs[0].last_layer = slice;
+   dev->ctx->set_framebuffer_state(dev->ctx, &fb);
+   dev->ctx->set_sample_mask(dev->ctx, ~0u);
+   dev->ctx->set_min_samples(dev->ctx, 1);
+   struct pipe_stencil_ref ref = {{0, 0}};
+   dev->ctx->set_stencil_ref(dev->ctx, ref);
+   struct pipe_blend_color bc = {{0, 0, 0, 0}};
+   dev->ctx->set_blend_color(dev->ctx, &bc);
+   rg_set_viewport(dev, 0, 0, fb.width, fb.height, 0, 1);
+   if (clear) {
+      union pipe_color_union c;
+      for (unsigned i = 0; i < 4; i++)
+         c.f[i] = (float)clear_color[i];
+      dev->ctx->clear(dev->ctx, PIPE_CLEAR_COLOR0, 0, 0, NULL, &c, 0.0, 0);
+   }
+}
+
+void
+rg_bind_render(rg_device *dev, rg_shader *vs, rg_shader *fs, rg_render_state *rs)
+{
+   dev->ctx->bind_vs_state(dev->ctx, vs ? vs->cso : NULL);
+   dev->ctx->bind_fs_state(dev->ctx, fs ? fs->cso : NULL);
+   dev->ctx->bind_rasterizer_state(dev->ctx, rs->rast);
+   dev->ctx->bind_blend_state(dev->ctx, rs->blend);
+   dev->ctx->bind_depth_stencil_alpha_state(dev->ctx, rs->dsa);
+   dev->ctx->bind_vertex_elements_state(dev->ctx, dev->velems);
+}
+
+void
+rg_draw(rg_device *dev, uint32_t mode, uint32_t first_vertex, uint32_t vertex_count, uint32_t instance_count,
+        uint32_t base_instance)
+{
+   static const enum mesa_prim prims[] = {MESA_PRIM_POINTS, MESA_PRIM_LINES, MESA_PRIM_LINE_STRIP,
+                                          MESA_PRIM_TRIANGLES, MESA_PRIM_TRIANGLE_STRIP, MESA_PRIM_TRIANGLE_FAN};
+   if (mode >= ARRAY_SIZE(prims) || !vertex_count || !instance_count)
+      return;
+   struct pipe_draw_info info = {0};
+   info.mode = prims[mode];
+   info.instance_count = instance_count;
+   info.start_instance = base_instance;
+   struct pipe_draw_start_count_bias draw = {.start = first_vertex, .count = vertex_count, .index_bias = 0};
+   dev->ctx->draw_vbo(dev->ctx, &info, 0, NULL, &draw, 1);
 }
 
 rg_fence *

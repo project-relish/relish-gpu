@@ -17,6 +17,8 @@ use std::rc::Rc;
 
 pub mod bench;
 pub mod ffi;
+pub mod render;
+pub use render::*;
 
 use ffi::*;
 use metal2vulkan::bind::{
@@ -488,59 +490,8 @@ impl ComputePipelineState {
         if !plan.variant.is_empty() {
             return Err("this binding shape needs a pipeline variant (not handled yet)".into());
         }
-        let (mut bindings, mut sources) = (Vec::new(), Vec::new());
-        // gallium slots: SSBOs, constant buffers (0 is the push constants), sampler views and sampler states (one
-        // numbering, so a combined image sampler takes the same index in both), shader images
-        let (mut ssbo, mut cbuf, mut tex, mut img) = (0u32, 1u32, 0u32, 0u32);
-        let next = |n: &mut u32| {
-            *n += 1;
-            *n - 1
-        };
-        let level_of = |l: Option<u32>| l.map(|l| l as i32).unwrap_or(-1);
-        for w in &plan.descriptors {
-            let not_yet = || -> Error { format!("set {} binding {}: {:?} (not handled yet)", w.set, w.binding, w.source).into() };
-            let (kind, uniform, index, source) = match &w.source {
-                WriteSource::Buffer { slot, .. } | WriteSource::InlineBytes { slot, .. } if slot.class == SlotClass::Buffer => {
-                    let inline = matches!(w.source, WriteSource::InlineBytes { .. });
-                    let uniform = w.ty == vk::DescriptorType::UNIFORM_BUFFER;
-                    if inline && !uniform {
-                        return Err(format!("setBytes at slot {} as a storage buffer (not handled yet)", slot.index).into());
-                    }
-                    let index = if uniform { next(&mut cbuf) } else { next(&mut ssbo) };
-                    (RG_BIND_BUFFER, uniform, index, Source::Buffer { slot: slot.index, inline })
-                }
-                WriteSource::Texture { slot, view, .. } if w.ty == vk::DescriptorType::STORAGE_IMAGE => {
-                    (RG_BIND_IMAGE, false, next(&mut img), Source::Image { slot: slot.index, level: view.level.unwrap_or(0) })
-                }
-                WriteSource::Texture { slot, view, .. } if w.ty == vk::DescriptorType::SAMPLED_IMAGE => {
-                    (RG_BIND_TEXTURE, false, next(&mut tex), Source::Texture { slot: slot.index, level: level_of(view.level) })
-                }
-                WriteSource::Sampler { slot, compare, integer, opaque_black, .. } => (
-                    RG_BIND_SAMPLER,
-                    false,
-                    next(&mut tex),
-                    Source::Sampler { slot: slot.index, key: (*compare, *integer, *opaque_black, None) },
-                ),
-                WriteSource::CombinedImageSampler {
-                    image: ImageSource::Texture { slot: ts, view, .. },
-                    sampler: SamplerSource::Slot { slot: ss, compare, integer, opaque_black, .. },
-                    ..
-                } => (
-                    RG_BIND_COMBINED,
-                    false,
-                    next(&mut tex),
-                    Source::Combined {
-                        tex: ts.index,
-                        level: level_of(view.level),
-                        smp: ss.index,
-                        key: (*compare, *integer, *opaque_black, Some(view.format)),
-                    },
-                ),
-                _ => return Err(not_yet()),
-            };
-            bindings.push(rg_binding { set: w.set, binding: w.binding, index, uniform, kind });
-            sources.push(source);
-        }
+        let (bindings, staged) = plan_bindings(&plan)?;
+        let sources = staged.into_iter().map(|(_, src)| src).collect();
         let entry = Rc::new(PlanEntry { plan, bindings, sources, states: RefCell::new(HashMap::new()) });
         self.0.plans.borrow_mut().insert(shape.clone(), entry.clone());
         Ok(entry)
@@ -579,6 +530,69 @@ impl ComputePipelineState {
         entry.states.borrow_mut().insert(spec.clone(), state.clone());
         Ok(state)
     }
+}
+
+/// A plan's descriptor writes as gallium bindings, and what each one reads (by Metal stage and slot).
+fn plan_bindings(plan: &BindingPlan) -> Result<(Vec<rg_binding>, Vec<(Stage, Source)>)> {
+    let (mut bindings, mut sources) = (Vec::new(), Vec::new());
+        // gallium slots: SSBOs, constant buffers (0 is the push constants), sampler views and sampler states (one
+        // numbering, so a combined image sampler takes the same index in both), shader images
+        let (mut ssbo, mut cbuf, mut tex, mut img) = (0u32, 1u32, 0u32, 0u32);
+        let next = |n: &mut u32| {
+            *n += 1;
+            *n - 1
+        };
+        let level_of = |l: Option<u32>| l.map(|l| l as i32).unwrap_or(-1);
+        for w in &plan.descriptors {
+            let not_yet = || -> Error { format!("set {} binding {}: {:?} (not handled yet)", w.set, w.binding, w.source).into() };
+            let stage = match &w.source {
+                WriteSource::Buffer { slot, .. }
+                | WriteSource::InlineBytes { slot, .. }
+                | WriteSource::Texture { slot, .. }
+                | WriteSource::Sampler { slot, .. } => slot.stage,
+                WriteSource::CombinedImageSampler { image: ImageSource::Texture { slot, .. }, .. } => slot.stage,
+                _ => return Err(not_yet()),
+            };
+            let (kind, uniform, index, source) = match &w.source {
+                WriteSource::Buffer { slot, .. } | WriteSource::InlineBytes { slot, .. } if slot.class == SlotClass::Buffer => {
+                    let inline = matches!(w.source, WriteSource::InlineBytes { .. });
+                    let uniform = w.ty == vk::DescriptorType::UNIFORM_BUFFER;
+                    let index = if uniform { next(&mut cbuf) } else { next(&mut ssbo) };
+                    (RG_BIND_BUFFER, uniform, index, Source::Buffer { slot: slot.index, inline })
+                }
+                WriteSource::Texture { slot, view, .. } if w.ty == vk::DescriptorType::STORAGE_IMAGE => {
+                    (RG_BIND_IMAGE, false, next(&mut img), Source::Image { slot: slot.index, level: view.level.unwrap_or(0) })
+                }
+                WriteSource::Texture { slot, view, .. } if w.ty == vk::DescriptorType::SAMPLED_IMAGE => {
+                    (RG_BIND_TEXTURE, false, next(&mut tex), Source::Texture { slot: slot.index, level: level_of(view.level) })
+                }
+                WriteSource::Sampler { slot, compare, integer, opaque_black, .. } => (
+                    RG_BIND_SAMPLER,
+                    false,
+                    next(&mut tex),
+                    Source::Sampler { slot: slot.index, key: (*compare, *integer, *opaque_black, None) },
+                ),
+                WriteSource::CombinedImageSampler {
+                    image: ImageSource::Texture { slot: ts, view, .. },
+                    sampler: SamplerSource::Slot { slot: ss, compare, integer, opaque_black, .. },
+                    ..
+                } => (
+                    RG_BIND_COMBINED,
+                    false,
+                    next(&mut tex),
+                    Source::Combined {
+                        tex: ts.index,
+                        level: level_of(view.level),
+                        smp: ss.index,
+                        key: (*compare, *integer, *opaque_black, Some(view.format)),
+                    },
+                ),
+                _ => return Err(not_yet()),
+            };
+            bindings.push(rg_binding { set: w.set, binding: w.binding, index, uniform, kind });
+            sources.push((stage, source));
+        }
+        Ok((bindings, sources))
 }
 
 /// A queue keeps its last encoder's tracked state: the next encoder starts from it, so a command buffer that binds
@@ -626,6 +640,8 @@ impl CommandBuffer {
             dev.next_state.set(id + 1);
             EncState::new(id)
         });
+        // this encoder's bindings go to the compute stage
+        unsafe { rg_bind_stages(dev.raw, RG_STAGE_CS) };
         if dev.ctx_owner.get() != s.id {
             // another queue's encoder bound its own state since: what gallium holds is unknown
             s.forget_applied();
@@ -1079,6 +1095,14 @@ impl EncState {
             };
             let (offset, range) = last.ranges[i];
             match (self.bound.get(&slot), inline) {
+                (Some(Bound::Bytes(bytes)), true) if !b.uniform => {
+                    // storage-buffer bytes: a new upload every dispatch (the shader may read any of it)
+                    unsafe { rg_set_ssbo_bytes(dev, b.index, bytes.as_ptr().cast(), bytes.len() as u32) };
+                    let idx = b.index as usize;
+                    if self.applied_ssbo.len() > idx {
+                        self.applied_ssbo[idx] = None;
+                    }
+                }
                 (Some(Bound::Bytes(bytes)), true) => {
                     let idx = b.index as usize;
                     if self.applied_cbuf.len() <= idx {

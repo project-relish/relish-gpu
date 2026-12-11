@@ -80,6 +80,9 @@ void rg_bind_compute(rg_device *dev, rg_compute *cs);
 void rg_set_ssbo(rg_device *dev, uint32_t index, rg_buffer *buf, uint64_t offset, uint64_t size, bool writable);
 void rg_set_cbuf(rg_device *dev, uint32_t index, rg_buffer *buf, uint64_t offset, uint64_t size);
 void rg_set_cbuf_bytes(rg_device *dev, uint32_t index, const void *bytes, uint32_t size);
+/* setBytes data a shader reads as a storage buffer: copied into a new GPU buffer bound read-only (gallium keeps it
+ * alive for the work that uses it) */
+void rg_set_ssbo_bytes(rg_device *dev, uint32_t index, const void *bytes, uint32_t size);
 void rg_dispatch(rg_device *dev, const uint32_t groups[3], const uint32_t block[3]);
 
 /* Textures. Formats are MTLPixelFormat values; rg_format_supported says which this layer maps (and its bytes per
@@ -109,6 +112,39 @@ void rg_set_image(rg_device *dev, uint32_t index, rg_texture *tex, uint32_t leve
 void rg_copy_buffer(rg_device *dev, rg_buffer *src, uint64_t src_offset, rg_buffer *dst, uint64_t dst_offset,
                     uint64_t size);
 void rg_fill_buffer(rg_device *dev, rg_buffer *buf, uint64_t offset, uint64_t size, uint8_t value);
+
+/* ---- render (M5) ---- */
+
+/* the stages the rg_set_* calls bind into: the compute encoder binds CS, a render encoder VS|FS (a Vulkan
+ * descriptor binding is visible to both stages; each stage's shader was compiled with the same slot numbers) */
+enum { RG_STAGE_VS = 1, RG_STAGE_FS = 2, RG_STAGE_CS = 4 };
+void rg_bind_stages(rg_device *dev, uint32_t mask);
+
+typedef struct rg_shader rg_shader;
+/* a vertex (stage 0) or fragment (stage 1) shader from metal2vulkan SPIR-V */
+rg_shader *rg_shader_create(rg_device *dev, uint32_t stage, const uint32_t *words, uint32_t nwords, const char *entry,
+                            const rg_spec *spec, uint32_t nspec, const rg_binding *bindings, uint32_t nbindings);
+void rg_shader_destroy(rg_device *dev, rg_shader *sh);
+
+/* a render pipeline's fixed-function state */
+typedef struct rg_render_desc {
+   uint32_t ncolor;
+   uint32_t write_mask[8]; /* VkColorComponentFlags per color attachment */
+} rg_render_desc;
+typedef struct rg_render_state rg_render_state;
+rg_render_state *rg_render_state_create(rg_device *dev, const rg_render_desc *desc);
+void rg_render_state_destroy(rg_device *dev, rg_render_state *rs);
+
+/* A render pass on one color attachment (a level/slice of a texture made with RENDER_TARGET usage): binds it, clears
+ * it when `clear`, sets the viewport to the whole attachment. */
+void rg_begin_render(rg_device *dev, rg_texture *color, uint32_t level, uint32_t slice, bool clear,
+                     const double clear_color[4]);
+/* MTLViewport (origin top-left, y down; Metal's clip space is y up, which this flips) */
+void rg_set_viewport(rg_device *dev, double x, double y, double w, double h, double znear, double zfar);
+void rg_bind_render(rg_device *dev, rg_shader *vs, rg_shader *fs, rg_render_state *rs);
+/* mode: VkPrimitiveTopology */
+void rg_draw(rg_device *dev, uint32_t mode, uint32_t first_vertex, uint32_t vertex_count, uint32_t instance_count,
+             uint32_t base_instance);
 
 /* Submit what was recorded since the last flush; the fence says when the GPU finished it. */
 rg_fence *rg_flush(rg_device *dev);

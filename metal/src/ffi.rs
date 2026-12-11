@@ -41,6 +41,25 @@ pub const RG_BIND_SAMPLER: u32 = 2;
 pub const RG_BIND_IMAGE: u32 = 3;
 pub const RG_BIND_COMBINED: u32 = 4;
 
+pub const RG_STAGE_VS: u32 = 1;
+pub const RG_STAGE_FS: u32 = 2;
+pub const RG_STAGE_CS: u32 = 4;
+
+#[repr(C)]
+pub struct rg_shader {
+    _p: [u8; 0],
+}
+#[repr(C)]
+pub struct rg_render_state {
+    _p: [u8; 0],
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct rg_render_desc {
+    pub ncolor: u32,
+    pub write_mask: [u32; 8],
+}
+
 #[repr(C)]
 pub struct rg_sampler {
     _p: [u8; 0],
@@ -97,6 +116,7 @@ extern "C" {
     pub fn rg_set_ssbo(dev: *mut rg_device, index: u32, buf: *mut rg_buffer, offset: u64, size: u64, writable: bool);
     pub fn rg_set_cbuf(dev: *mut rg_device, index: u32, buf: *mut rg_buffer, offset: u64, size: u64);
     pub fn rg_set_cbuf_bytes(dev: *mut rg_device, index: u32, bytes: *const c_void, size: u32);
+    pub fn rg_set_ssbo_bytes(dev: *mut rg_device, index: u32, bytes: *const c_void, size: u32);
     pub fn rg_dispatch(dev: *mut rg_device, groups: *const u32, block: *const u32);
 
     pub fn rg_copy_buffer(dev: *mut rg_device, src: *mut rg_buffer, src_offset: u64, dst: *mut rg_buffer, dst_offset: u64, size: u64);
@@ -155,6 +175,26 @@ extern "C" {
     pub fn rg_set_texture(dev: *mut rg_device, index: u32, tex: *mut rg_texture, level: i32);
     pub fn rg_set_sampler(dev: *mut rg_device, index: u32, smp: *mut rg_sampler);
     pub fn rg_set_image(dev: *mut rg_device, index: u32, tex: *mut rg_texture, level: u32);
+
+    pub fn rg_bind_stages(dev: *mut rg_device, mask: u32);
+    pub fn rg_shader_create(
+        dev: *mut rg_device,
+        stage: u32,
+        words: *const u32,
+        nwords: u32,
+        entry: *const c_char,
+        spec: *const rg_spec,
+        nspec: u32,
+        bindings: *const rg_binding,
+        nbindings: u32,
+    ) -> *mut rg_shader;
+    pub fn rg_shader_destroy(dev: *mut rg_device, sh: *mut rg_shader);
+    pub fn rg_render_state_create(dev: *mut rg_device, desc: *const rg_render_desc) -> *mut rg_render_state;
+    pub fn rg_render_state_destroy(dev: *mut rg_device, rs: *mut rg_render_state);
+    pub fn rg_begin_render(dev: *mut rg_device, color: *mut rg_texture, level: u32, slice: u32, clear: bool, clear_color: *const f64);
+    pub fn rg_set_viewport(dev: *mut rg_device, x: f64, y: f64, w: f64, h: f64, znear: f64, zfar: f64);
+    pub fn rg_bind_render(dev: *mut rg_device, vs: *mut rg_shader, fs: *mut rg_shader, rs: *mut rg_render_state);
+    pub fn rg_draw(dev: *mut rg_device, mode: u32, first_vertex: u32, vertex_count: u32, instance_count: u32, base_instance: u32);
 
     pub fn rg_flush(dev: *mut rg_device) -> *mut rg_fence;
     pub fn rg_fence_wait(dev: *mut rg_device, fence: *mut rg_fence, timeout_ns: u64) -> bool;

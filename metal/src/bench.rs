@@ -6,7 +6,7 @@
 use std::ffi::{c_char, c_int, CStr};
 use std::time::Instant;
 
-use crate::{pixel_format as pf, SamplerDescriptor, USAGE_SHADER_READ, USAGE_SHADER_WRITE, Buffer, CommandBufferStatus, Device, Library, Region, Result, TextureDescriptor, TextureType};
+use crate::{pixel_format as pf, ColorAttachment, LoadAction, PrimitiveType, RenderPassDescriptor, RenderPipelineDescriptor, SamplerDescriptor, USAGE_RENDER_TARGET, USAGE_SHADER_READ, USAGE_SHADER_WRITE, Buffer, CommandBufferStatus, Device, Library, Region, Result, TextureDescriptor, TextureType};
 
 fn u32s(b: &Buffer) -> Vec<u32> {
     b.as_slice().chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
@@ -368,6 +368,87 @@ fn selftest(dev: &Device, lib: &Library) -> Result<bool> {
         }
     }
     report("texwrite", good, (w * h) as usize, t.elapsed().as_secs_f64() * 1e3);
+
+    // render: a cleared pass, then two quads: the top-left quadrant in a constant red (setFragmentBytes), the
+    // bottom-right in a per-vertex green (a varying). Metal's y is up: y in [0, 1] is the top half of the target
+    let (w, h) = (64u32, 48u32);
+    let mut d = TextureDescriptor::new_2d(pf::RGBA8_UNORM, w, h, false);
+    d.usage = USAGE_RENDER_TARGET | USAGE_SHADER_READ;
+    let target = dev.new_texture(&d)?;
+    let pass = |load_action, clear_color| RenderPassDescriptor {
+        color: ColorAttachment { texture: target.clone(), level: 0, slice: 0, load_action, clear_color },
+    };
+    let read = |t: &crate::Texture| -> Result<Vec<u8>> {
+        let mut back = vec![0u8; (w * h * 4) as usize];
+        t.get_bytes(&mut back, w * 4, 0, Region::new_2d(0, 0, w, h), 0, 0)?;
+        Ok(back)
+    };
+
+    let t = Instant::now();
+    let mut cb = queue.command_buffer();
+    let enc = cb.render_command_encoder(&pass(LoadAction::Clear, [0.25, 0.5, 0.75, 1.0]))?;
+    enc.end_encoding();
+    cb.commit();
+    cb.wait_until_completed();
+    let back = read(&target)?;
+    let good = back.chunks_exact(4).filter(|p| *p == [64, 128, 191, 255]).count();
+    report("rclear", good, (w * h) as usize, t.elapsed().as_secs_f64() * 1e3);
+
+    let t = Instant::now();
+    let mut rd = RenderPipelineDescriptor { vertex_function: "quad_vs".into(), ..Default::default() };
+    rd.color_formats[0] = Some(pf::RGBA8_UNORM);
+    rd.fragment_function = Some("solid_fs".into());
+    let solid = dev.new_render_pipeline_state(lib, &rd)?;
+    rd.fragment_function = Some("color_fs".into());
+    let varying = dev.new_render_pipeline_state(lib, &rd)?;
+    let quad = |x0: f32, y0: f32, x1: f32, y1: f32| -> Vec<u8> {
+        [[x0, y0], [x1, y0], [x0, y1], [x0, y1], [x1, y0], [x1, y1]]
+            .iter()
+            .flat_map(|[x, y]| [*x, *y, 0.0f32, 1.0f32])
+            .flat_map(|v| v.to_le_bytes())
+            .collect()
+    };
+    let colors = |c: [f32; 4]| -> Vec<u8> { (0..6).flat_map(|_| c).flat_map(|v| v.to_le_bytes()).collect() };
+    let mut cb = queue.command_buffer();
+    let mut enc = cb.render_command_encoder(&pass(LoadAction::Clear, [0.0, 0.0, 0.0, 1.0]))?;
+    enc.set_render_pipeline_state(&solid);
+    enc.set_vertex_bytes(&quad(-1.0, 0.0, 0.0, 1.0), 0);
+    enc.set_vertex_bytes(&colors([0.0; 4]), 1);
+    enc.set_fragment_bytes(&[1.0f32, 0.0, 0.0, 1.0].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(), 0);
+    enc.draw_primitives(PrimitiveType::Triangle, 0, 6, 1, 0);
+    enc.set_render_pipeline_state(&varying);
+    enc.set_vertex_bytes(&quad(0.0, -1.0, 1.0, 0.0), 0);
+    enc.set_vertex_bytes(&colors([0.0, 1.0, 0.0, 1.0]), 1);
+    enc.draw_primitives(PrimitiveType::Triangle, 0, 6, 1, 0);
+    enc.end_encoding();
+    cb.commit();
+    cb.wait_until_completed();
+    if let Some(e) = cb.error() {
+        return Err(format!("rquads: {e}").into());
+    }
+    let back = read(&target)?;
+    let mut good = 0;
+    for y in 0..h {
+        for x in 0..w {
+            let p = &back[((y * w + x) * 4) as usize..][..4];
+            let want: [u8; 4] = if x < w / 2 && y < h / 2 {
+                [255, 0, 0, 255]
+            } else if x >= w / 2 && y >= h / 2 {
+                [0, 255, 0, 255]
+            } else {
+                [0, 0, 0, 255]
+            };
+            good += (p == want) as usize;
+        }
+    }
+    report("rquads", good, (w * h) as usize, t.elapsed().as_secs_f64() * 1e3);
+    if good != (w * h) as usize {
+        // where it went: the corners and the centre
+        for (x, y) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1), (w / 4, h / 4), (3 * w / 4, 3 * h / 4)] {
+            let p = &back[((y * w + x) * 4) as usize..][..4];
+            println!("relish-metalbench:   rquads pixel ({x},{y}) = {p:?}");
+        }
+    }
     Ok(all)
 }
 
