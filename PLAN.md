@@ -31,7 +31,7 @@
       DONE 2026-12-11 (fill, saxpy, reverse64: PASS).
 - M4  [compute + buffer blits running 2026-12-11; textures with M5] Metal state tracker, compute + blit: MTLDevice/queue/command buffer/compute + blit encoders/buffers/textures
       on pipe_context. Test tool runs Metal compute programs on it.
-- M5  [render encoder passing 2026-12-11: pipelines, blending, depth/stencil, MRT, FS textures, indirect, MSAA; IOSurface textures passing; next the nmb_* C ABI (UniXNU NativeBridgeMetalFrontend's bridge interface, drivers/AdrenoMetal/bridge/NativeMetalObjects.h) on relish-metal so the existing frontend runs on it] Render: render pipelines (vertex/fragment AIR -> NIR), render encoders, IOSurface textures, drawables.
+- M5  [render encoder passing 2026-12-11: pipelines, blending, depth/stencil, MRT, FS textures, indirect, MSAA; IOSurface textures passing; UniXNU's Objective-C frontend runs on relish-metal through the nmb_* interface (relish-mtlnative 6/6, IOSurface draw included); next: per-command-buffer cost, the plugin with both drivers per process, then WindowServer] Render: render pipelines (vertex/fragment AIR -> NIR), render encoders, IOSurface textures, drawables.
       Plug into NativeAdrenoMetal's frontend behind a switch (sweetmtl=native) so WindowServer can try it.
 - M6  Argument buffers, heaps, events/fences, indirect commands, tessellation as needed; iOS apps and games.
 

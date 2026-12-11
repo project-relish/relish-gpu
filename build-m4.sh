@@ -28,8 +28,24 @@ RUSTC_BOOTSTRAP=1 MACOSX_DEPLOYMENT_TARGET=27.0 $CARGO_CMD -Z build-std=std,pani
 	--manifest-path "$here/metal/Cargo.toml" --target arm64e-apple-darwin --target-dir "$B/metal-target"
 cp "$B/metal-target/arm64e-apple-darwin/release/librelish_metal.a" "$OUT/librelish_metal.a"
 ls -la "$OUT/librelish_metal.a"
+# for librelish_nmb.dylib (tools/m5/relish_pac.c): the imports that take a Rust callback, renamed to the wrappers that
+# sign it, so the callbacks work in the plugin's arm64e platform processes
+OBJCOPY=$(ls /opt/homebrew/opt/llvm/bin/llvm-objcopy 2>/dev/null || command -v llvm-objcopy || true)
+[ -n "$OBJCOPY" ] || { echo "build-m4.sh: no llvm-objcopy (brew install llvm)"; exit 1; }
+"$OBJCOPY" --redefine-sym=_pthread_create=_rl_pac_pthread_create --redefine-sym=__tlv_atexit=_rl_pac_tlv_atexit \
+	--redefine-sym=_atexit=_rl_pac_atexit --redefine-sym=___cxa_atexit=_rl_pac_cxa_atexit \
+	--redefine-sym=__dyld_register_func_for_add_image=_rl_pac_dyld_register_func_for_add_image \
+	--redefine-sym=__Unwind_Backtrace=_rl_pac_Unwind_Backtrace "$OUT/librelish_metal.a" "$OUT/librelish_metal_pac.a.new"
+cmp -s "$OUT/librelish_metal_pac.a.new" "$OUT/librelish_metal_pac.a" 2>/dev/null && rm "$OUT/librelish_metal_pac.a.new" \
+	|| mv "$OUT/librelish_metal_pac.a.new" "$OUT/librelish_metal_pac.a"
 
 echo "== mesa + relish-metalbench"
-if [ -n "$DEBUG" ]; then TARGETS=relish-metalbench sh "$here/build-m2.sh"
-else RELEASE=1 TARGETS=relish-metalbench sh "$here/build-m2.sh"; fi
+# librelish_nmb.dylib: the same library behind the nmb_* interface, for the Metal plugin (build-m5-plugin.sh)
+if [ -n "$DEBUG" ]; then TARGETS="relish-metalbench librelish_nmb.dylib" sh "$here/build-m2.sh"
+else RELEASE=1 TARGETS="relish-metalbench librelish_nmb.dylib" sh "$here/build-m2.sh"; fi
+# the dylib's Rust calls function pointers through the PAC trampolines (tools/m5/relish_pac.c), then it is signed again
+if [ -n "$DEBUG" ]; then NB=$B/build-macos; else NB=$B/build-macos-release; fi
+python3 "$here/tools/m5/pac-rewrite.py" "$OUT/librelish_nmb.dylib" "$NB/src/gallium/targets/relish/relish_nmb.map" librelish_metal_pac.a
+codesign -f -s - "$OUT/librelish_nmb.dylib"
+nm -gU "$OUT/librelish_nmb.dylib" | grep -c " _nmb_" | sed 's/^/librelish_nmb.dylib: exported nmb_ entry points: /'
 echo "build-m4.sh: done"

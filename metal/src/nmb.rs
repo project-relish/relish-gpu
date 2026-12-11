@@ -60,6 +60,9 @@ fn entry<T>(fail: T, f: impl FnOnce() -> Result<T>) -> T {
         match catch_unwind(AssertUnwindSafe(f)) {
             Ok(Ok(v)) => v,
             Ok(Err(e)) => {
+                if debug() {
+                    eprintln!("relish-nmb: refused: {e}");
+                }
                 set_error(e.to_string());
                 fail
             }
@@ -261,6 +264,8 @@ struct InFlight {
     cb: Locked<(CommandBuffer, Vec<Recorded>)>,
     shared: Arc<CbShared>,
     completed: Vec<Handler>,
+    /// imported memory to flush from the CPU caches once the GPU is done (imported_ranges)
+    ranges: Vec<(usize, u64)>,
 }
 
 fn completer() -> &'static Mutex<std::sync::mpsc::Sender<InFlight>> {
@@ -272,6 +277,8 @@ fn completer() -> &'static Mutex<std::sync::mpsc::Sender<InFlight>> {
             .spawn(move || {
                 for job in rx {
                     let signalled = job.words.is_none_or(|w| fence_wait_detached(w, u64::MAX));
+                    // the pages are still held (the command buffer below keeps them) until this is done
+                    flush_ranges(&job.ranges);
                     {
                         let _g = big();
                         let (mut cb, recorded) = job.cb.0;
@@ -382,6 +389,9 @@ pub unsafe extern "C" fn nmb_buffer_new(d: *mut NmbDevice, length: u64, _options
 pub unsafe extern "C" fn nmb_buffer_new_no_copy(d: *mut NmbDevice, pointer: *mut c_void, length: u64, _options: u64) -> *mut NmbBuffer {
     entry(std::ptr::null_mut(), || {
         let buf = unsafe { obj(d, "device")?.dev.new_buffer_no_copy(pointer as *mut u8, length)? };
+        if debug() {
+            eprintln!("relish-nmb: no-copy buffer {pointer:p} +{length}");
+        }
         Ok(boxed(NmbBuffer { buf, dealloc: None }))
     })
 }
@@ -398,6 +408,9 @@ pub unsafe extern "C" fn nmb_buffer_new_no_copy_releasing(
     entry(std::ptr::null_mut(), || {
         let buf = unsafe { obj(d, "device")?.dev.new_buffer_no_copy(pointer as *mut u8, length)? };
         let dealloc = release.map(|f| (f, context as usize, pointer as usize, length));
+        if debug() {
+            eprintln!("relish-nmb: no-copy buffer {pointer:p} +{length} (with a deallocator)");
+        }
         Ok(boxed(NmbBuffer { buf, dealloc }))
     })
 }
@@ -470,7 +483,8 @@ fn texture_desc(d: &NmbTextureDescriptor) -> Result<TextureDescriptor> {
         7 => TextureType::D3,
         t => return Err(format!("texture type {t} is not supported yet").into()),
     };
-    if d.swizzle != 0 && d.swizzle & 0xffff_ffff != 0x0302_0100 {
+    // MTLTextureSwizzle: 0 zero, 1 one, 2 red, 3 green, 4 blue, 5 alpha; identity is R G B A = 2 3 4 5
+    if d.swizzle != 0 && d.swizzle & 0xffff_ffff != 0x0504_0302 {
         return Err(format!("texture swizzle {:#x} is not supported yet", d.swizzle).into());
     }
     Ok(TextureDescriptor {
@@ -490,7 +504,12 @@ fn texture_desc(d: &NmbTextureDescriptor) -> Result<TextureDescriptor> {
 pub unsafe extern "C" fn nmb_texture_new(d: *mut NmbDevice, desc: *const NmbTextureDescriptor) -> *mut NmbTexture {
     entry(std::ptr::null_mut(), || {
         let desc = texture_desc(unsafe { obj(desc, "descriptor") }?)?;
-        Ok(boxed(NmbTexture { tex: unsafe { obj(d, "device") }?.dev.new_texture(&desc)? }))
+        let tex = unsafe { obj(d, "device") }?.dev.new_texture(&desc)?;
+        if debug() {
+            eprintln!("relish-nmb: texture {:#x}: {:?} format {} {}x{} usage {}", tex.id(), desc.texture_type, desc.pixel_format,
+                      desc.width, desc.height, desc.usage);
+        }
+        Ok(boxed(NmbTexture { tex }))
     })
 }
 
@@ -504,7 +523,12 @@ pub unsafe extern "C" fn nmb_texture_new_on_buffer(
 ) -> *mut NmbTexture {
     entry(std::ptr::null_mut(), || {
         let desc = texture_desc(unsafe { obj(desc, "descriptor") }?)?;
-        let tex = unsafe { obj(b, "buffer") }?.buf.new_texture(&desc, offset, bytes_per_row as u32)?;
+        let buf = &unsafe { obj(b, "buffer") }?.buf;
+        let tex = buf.new_texture(&desc, offset, bytes_per_row as u32)?;
+        if debug() {
+            eprintln!("relish-nmb: texture {:#x} on buffer {:p}+{offset} rows {bytes_per_row}: format {} {}x{} usage {}", tex.id(),
+                      buf.contents(), desc.pixel_format, desc.width, desc.height, desc.usage);
+        }
         Ok(boxed(NmbTexture { tex }))
     })
 }
@@ -1089,6 +1113,87 @@ fn bind_compute(enc: &mut ComputeCommandEncoder<'_>, b: Bind) {
     }
 }
 
+/// The imported memory (IOSurfaces, no-copy buffers) a recording uses, each range once: the GPU sees those pages
+/// uncached while the CPU caches them, so they are flushed from the CPU caches at commit (CPU writes reach memory
+/// before the GPU reads) and again at completion (the CPU then reads what the GPU wrote).
+fn imported_ranges(recorded: &[Recorded]) -> Vec<(usize, u64)> {
+    let mut out: Vec<(usize, u64)> = Vec::new();
+    let mut add = |b: &Buffer| {
+        if b.is_imported() {
+            let r = (b.contents() as usize, b.length());
+            if !out.contains(&r) {
+                out.push(r);
+            }
+        }
+    };
+    let mut tex = |t: &Texture, add: &mut dyn FnMut(&Buffer)| {
+        if let Some(b) = t.backing() {
+            add(b);
+        }
+    };
+    let bind = |b: &Bind, add: &mut dyn FnMut(&Buffer), tex: &mut dyn FnMut(&Texture, &mut dyn FnMut(&Buffer))| match b {
+        Bind::Buffer(_, buf, _, _) => add(buf),
+        Bind::Texture(_, t, _) => tex(t, add),
+        _ => {}
+    };
+    for r in recorded {
+        match r {
+            Recorded::Compute(cmds) => {
+                for c in cmds {
+                    if let ComputeCmd::Bind(b) = c {
+                        bind(b, &mut add, &mut tex);
+                    }
+                }
+            }
+            Recorded::Render(pass, cmds) => {
+                for c in pass.colors.iter().flatten() {
+                    tex(&c.texture, &mut add);
+                    if let Some((t, _, _)) = &c.resolve {
+                        tex(t, &mut add);
+                    }
+                }
+                if let Some(d) = &pass.depth {
+                    tex(&d.texture, &mut add);
+                }
+                for c in cmds {
+                    match c {
+                        RenderCmd::Bind(b) => bind(b, &mut add, &mut tex),
+                        RenderCmd::DrawIndexed(_, _, _, ib, ..) => add(ib),
+                        RenderCmd::DrawIndirect(_, b, _) => add(b),
+                        RenderCmd::DrawIndexedIndirect(_, _, ib, _, b, _) => {
+                            add(ib);
+                            add(b);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Recorded::Blit(cmds) => {
+                for c in cmds {
+                    match c {
+                        BlitCmd::CopyBuffer(s, _, d, _, _) => {
+                            add(s);
+                            add(d);
+                        }
+                        BlitCmd::Fill(b, ..) => add(b),
+                        BlitCmd::CopyTexture(s, _, _, _, _, d, ..) => {
+                            tex(s, &mut add);
+                            tex(d, &mut add);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn flush_ranges(ranges: &[(usize, u64)]) {
+    for &(p, n) in ranges {
+        cpu_cache_flush(p as *const u8, n);
+    }
+}
+
 /// Replays the recording on relish-metal (gallium) and flushes. The Recorded list is handed back so its objects
 /// live until the GPU is done.
 fn replay(queue: &CommandQueue, recorded: Vec<Recorded>) -> (CommandBuffer, Vec<Recorded>) {
@@ -1193,6 +1298,11 @@ pub unsafe extern "C" fn nmb_command_buffer_commit(c: *mut NmbCommandBuffer) -> 
         cb.committed = true;
         *cb.shared.state.lock().unwrap_or_else(|e| e.into_inner()) = (3, None); // scheduled
         let recorded = std::mem::take(&mut cb.recorded);
+        let ranges = imported_ranges(&recorded);
+        if debug() {
+            eprintln!("relish-nmb: commit: {} encoders, imported memory {:?}", recorded.len(), ranges);
+        }
+        flush_ranges(&ranges);
         let (done, keep) = replay(&cb.queue, recorded);
         for (f, ctx) in std::mem::take(&mut cb.scheduled) {
             later(move || unsafe { f(ctx as *mut c_void) });
@@ -1202,6 +1312,7 @@ pub unsafe extern "C" fn nmb_command_buffer_commit(c: *mut NmbCommandBuffer) -> 
             cb: Locked((done, keep)),
             shared: cb.shared.clone(),
             completed: std::mem::take(&mut cb.completed),
+            ranges,
         };
         completer().lock().unwrap_or_else(|e| e.into_inner()).send(job).map_err(|_| "the completion thread is gone")?;
         Ok(true)
@@ -1399,10 +1510,27 @@ fn pass(n: &NmbRenderPassDescriptor) -> Result<RenderPassDescriptor> {
     Ok(RenderPassDescriptor { colors, depth })
 }
 
+fn debug() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RELISH_NMB_DEBUG").is_some())
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn nmb_render_encoder_new(c: *mut NmbCommandBuffer, desc: *const NmbRenderPassDescriptor) -> *mut NmbEncoder {
     entry(std::ptr::null_mut(), || {
-        let p = pass(unsafe { obj(desc, "pass descriptor") }?)?;
+        let n = unsafe { obj(desc, "pass descriptor") }?;
+        if debug() {
+            let a = |x: &NmbPassAttachment| {
+                let id = unsafe { x.texture.as_ref() }.map_or(0, |t| t.tex.id());
+                format!("{id:#x} l{} s{} load {} store {}", x.level, x.slice, x.load, x.store)
+            };
+            eprintln!("relish-nmb: render pass {}x{} samples {}: c0 {} | c1 {} | depth {} | stencil {}", n.width, n.height, n.samples,
+                      a(&n.colors[0]), a(&n.colors[1]), a(&n.depth), a(&n.stencil));
+        }
+        let p = pass(n)?;
+        if p.colors.is_empty() && p.depth.is_none() {
+            return Err("a render pass without attachments is not supported yet".into());
+        }
         new_encoder(c, EncKind::Render(Some(p), Vec::new()))
     })
 }
@@ -1785,8 +1913,127 @@ pub unsafe extern "C" fn nmb_blit_copy_texture(
 ) -> bool {
     entry(false, || {
         let (st, dt) = (unsafe { obj(s, "source") }?.tex.clone(), unsafe { obj(d, "destination") }?.tex.clone());
+        if debug() {
+            eprintln!("relish-nmb: blit texture {:#x} -> {:#x}", st.id(), dt.id());
+        }
         blit_cmds(e)?.push(BlitCmd::CopyTexture(st, ss as u32, sl as u32, three(so)?, three(size)?, dt, ds as u32, dl as u32, three(dorig)?));
         Ok(true)
+    })
+}
+
+// ---- answers with nothing behind them yet -----------------------------------------------------------------------
+
+/// The frontend's command buffers name what they keep alive until completion; recorded commands already hold every
+/// object they use, so there is nothing more to keep.
+#[no_mangle]
+pub unsafe extern "C" fn nmb_command_buffer_keep(_c: *const NmbCommandBuffer, _what: *const c_void, _kind: u32) -> bool {
+    true
+}
+
+/// IOSurface seeds tell the bridge when the CPU wrote a surface (to skip copies); relish-metal reads surfaces in
+/// place, so it needs none.
+#[no_mangle]
+pub unsafe extern "C" fn nmb_buffer_set_surface_seed_source(_b: *mut NmbBuffer, _seed: *const c_void, _context: *const c_void) -> bool {
+    true
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_texture_set_surface_seed(_t: *const NmbTexture, _seed: u32) {}
+
+/// MTLPatchTypeNone: no tessellation functions yet
+#[no_mangle]
+pub unsafe extern "C" fn nmb_function_patch_type(_f: *const NmbFunction) -> u64 {
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_function_patch_control_point_count(_f: *const NmbFunction) -> i64 {
+    -1
+}
+
+/// What the texture's memory takes: texels of every level and slice (an estimate: the a6xx's tiling and UBWC metadata
+/// add some).
+#[no_mangle]
+pub unsafe extern "C" fn nmb_texture_allocated_size(t: *const NmbTexture) -> u64 {
+    let Some(t) = (unsafe { t.as_ref() }) else { return 0 };
+    let d = t.tex.descriptor();
+    let mut total = 0u64;
+    for l in 0..d.mipmap_level_count.max(1) {
+        let s = t.tex.level_size(l);
+        total += s[0] as u64 * s[1] as u64 * s[2] as u64;
+    }
+    total * t.tex.bytes_per_pixel() as u64 * d.array_length.max(1) as u64 * d.sample_count.max(1) as u64
+}
+
+/// The frontend asks this before committing a command buffer that presents (draws into a surface the display
+/// shows): false refuses the commit. relish-metal submits at commit and its completion follows the GPU's own fence,
+/// which is all the frontend's display fence snapshots need.
+#[no_mangle]
+pub unsafe extern "C" fn nmb_command_buffer_native_presentation(_c: *const NmbCommandBuffer) -> bool {
+    true
+}
+
+/// Nothing is purgeable yet
+#[no_mangle]
+pub unsafe extern "C" fn nmb_device_purge_pending(_d: *const NmbDevice) -> u64 {
+    0
+}
+
+/// The texture's identity: the frontend keys its attachment memo by it, so no two live textures may share one.
+#[no_mangle]
+pub unsafe extern "C" fn nmb_texture_native_image_id(t: *const NmbTexture) -> u64 {
+    unsafe { t.as_ref() }.map_or(0, |t| t.tex.id())
+}
+
+/// No target family rows are waived (none are claimed yet).
+#[no_mangle]
+pub unsafe extern "C" fn nmb_device_family_waivers(_d: *const NmbDevice, out: *mut c_char, size: usize) -> usize {
+    copy_out("", out, size)
+}
+
+/// No private selectors answered by the driver yet: the frontend answers them itself.
+#[no_mangle]
+pub unsafe extern "C" fn nmb_device_answer_selector(_index: usize, _kind: *mut u32) -> *const c_char {
+    std::ptr::null()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_device_answer(_d: *const NmbDevice, _selector: *const c_char, _arg: u64, _out: *mut u64) -> bool {
+    set_error("relish-metal answers no device queries yet");
+    false
+}
+
+/// A texture over an IOSurface plane: one-plane surfaces (and plane 0 without chroma) as a linear texture over the
+/// surface's no-copy buffer; YCbCr two-plane surfaces are not handled yet.
+#[no_mangle]
+pub unsafe extern "C" fn nmb_texture_new_on_surface(
+    _d: *mut NmbDevice,
+    b: *mut NmbBuffer,
+    desc: *const NmbTextureDescriptor,
+    offset: u64,
+    bytes_per_row: u64,
+    _pixel_format: u32,
+    plane: u64,
+    _width: u64,
+    _height: u64,
+    chroma_offset: u64,
+    _chroma_bytes_per_row: u64,
+    _ycbcr_matrix: u32,
+    _seed: *const c_void,
+    _seed_context: *const c_void,
+) -> *mut NmbTexture {
+    entry(std::ptr::null_mut(), || {
+        if chroma_offset != 0 {
+            return Err(format!("a YCbCr surface (plane {plane}, chroma at {chroma_offset}) is not supported yet").into());
+        }
+        let desc = texture_desc(unsafe { obj(desc, "descriptor") }?)?;
+        let buf = &unsafe { obj(b, "buffer") }?.buf;
+        let tex = buf.new_texture(&desc, offset, bytes_per_row as u32)?;
+        if debug() {
+            eprintln!("relish-nmb: texture {:#x} on surface buffer {:p}+{offset} rows {bytes_per_row} plane {plane}: format {} {}x{} usage {}",
+                      tex.id(), buf.contents(), desc.pixel_format, desc.width, desc.height, desc.usage);
+        }
+        Ok(boxed(NmbTexture { tex }))
     })
 }
 

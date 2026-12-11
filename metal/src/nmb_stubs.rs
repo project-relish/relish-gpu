@@ -142,12 +142,6 @@ pub unsafe extern "C" fn nmb_device_purge(_a0: *mut c_void, _a1: u32, _a2: u64) 
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn nmb_device_purge_pending(_a0: *mut c_void) -> u64 {
-    missing("nmb_device_purge_pending");
-    0
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn nmb_purge_age_ms() -> u64 {
     missing("nmb_purge_age_ms");
     0
@@ -175,24 +169,6 @@ pub unsafe extern "C" fn nmb_no_copy_remaps(_a0: *mut c_void) -> bool {
 pub unsafe extern "C" fn nmb_device_shader_cache_stats(_a0: *mut c_void, _a1: *mut c_void) -> bool {
     missing("nmb_device_shader_cache_stats");
     false
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn nmb_device_answer_selector(_a0: usize, _a1: *mut c_void) -> *mut c_void {
-    missing("nmb_device_answer_selector");
-    std::ptr::null_mut()
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn nmb_device_answer(_a0: *mut c_void, _a1: *mut c_void, _a2: u64, _a3: *mut c_void) -> bool {
-    missing("nmb_device_answer");
-    false
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn nmb_device_family_waivers(_a0: *mut c_void, _a1: *mut c_void, _a2: usize) -> usize {
-    missing("nmb_device_family_waivers");
-    0
 }
 
 #[no_mangle]
@@ -302,18 +278,6 @@ pub unsafe extern "C" fn nmb_device_heap_buffer_size_and_align(_a0: *mut c_void,
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn nmb_buffer_set_surface_seed_source(_a0: *mut c_void, _a1: *mut c_void, _a2: *mut c_void) -> bool {
-    missing("nmb_buffer_set_surface_seed_source");
-    false
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn nmb_texture_new_on_surface(_a0: *mut c_void, _a1: *mut c_void, _a2: *mut c_void, _a3: u64, _a4: u64, _a5: u32, _a6: u64, _a7: u64, _a8: u64, _a9: u64, _a10: u64, _a11: u32, _a12: *mut c_void, _a13: *mut c_void) -> *mut c_void {
-    missing("nmb_texture_new_on_surface");
-    std::ptr::null_mut()
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn nmb_ycbcr_surface_counts(_a0: *mut c_void, _a1: *mut c_void) -> bool {
     missing("nmb_ycbcr_surface_counts");
     false
@@ -340,18 +304,6 @@ pub unsafe extern "C" fn nmb_texture_set_purgeable_state(_a0: *mut c_void, _a1: 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_buffer_set_purgeable_state(_a0: *mut c_void, _a1: u64) -> u64 {
     missing("nmb_buffer_set_purgeable_state");
-    0
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn nmb_texture_allocated_size(_a0: *mut c_void) -> u64 {
-    missing("nmb_texture_allocated_size");
-    0
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn nmb_texture_native_image_id(_a0: *mut c_void) -> u64 {
-    missing("nmb_texture_native_image_id");
     0
 }
 
@@ -422,11 +374,6 @@ pub unsafe extern "C" fn nmb_function_attribute_at(_a0: *mut c_void, _a1: u32, _
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn nmb_texture_set_surface_seed(_a0: *mut c_void, _a1: u32) {
-    missing("nmb_texture_set_surface_seed");
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn nmb_function_new_zero_constants(_a0: *mut c_void, _a1: *mut c_void) -> *mut c_void {
     missing("nmb_function_new_zero_constants");
     std::ptr::null_mut()
@@ -448,18 +395,6 @@ pub unsafe extern "C" fn nmb_function_new_specialized_zero_rest(_a0: *mut c_void
 pub unsafe extern "C" fn nmb_function_set_specialized_name(_a0: *mut c_void, _a1: *mut c_void) -> bool {
     missing("nmb_function_set_specialized_name");
     false
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn nmb_function_patch_type(_a0: *mut c_void) -> u64 {
-    missing("nmb_function_patch_type");
-    0
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn nmb_function_patch_control_point_count(_a0: *mut c_void) -> i64 {
-    missing("nmb_function_patch_control_point_count");
-    0
 }
 
 #[no_mangle]
@@ -501,12 +436,6 @@ pub unsafe extern "C" fn nmb_reflection_json(_a0: *mut c_void) -> *mut c_void {
 #[no_mangle]
 pub unsafe extern "C" fn nmb_reflection_release(_a0: *mut c_void) {
     missing("nmb_reflection_release");
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn nmb_command_buffer_native_presentation(_a0: *mut c_void) -> bool {
-    missing("nmb_command_buffer_native_presentation");
-    false
 }
 
 #[no_mangle]
@@ -808,10 +737,4 @@ pub unsafe extern "C" fn nmb_device_phase1_im_top16(_a0: *mut c_void, _a1: *mut 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_command_buffer_set_obs5_context(_a0: *mut c_void, _a1: u32, _a2: u32) {
     missing("nmb_command_buffer_set_obs5_context");
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn nmb_command_buffer_keep(_a0: *mut c_void, _a1: *mut c_void, _a2: u32) -> bool {
-    missing("nmb_command_buffer_keep");
-    false
 }

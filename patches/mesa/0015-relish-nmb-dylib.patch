@@ -1,0 +1,34 @@
+diff -ru a/src/gallium/targets/relish/meson.build b/src/gallium/targets/relish/meson.build
+--- a/src/gallium/targets/relish/meson.build	2026-12-11 20:05:09.176000832 +0000
++++ b/src/gallium/targets/relish/meson.build	2026-12-11 20:05:17.450000836 +0000
+@@ -36,7 +36,7 @@
+ if relish_fs.exists('librelish_metal.a')
+   relish_metalbench = executable(
+     'relish-metalbench',
+-    ['relish_metalbench.c', 'relish_gallium.c', 'relish_renderonly.c'],
++    ['relish_metalbench.c', 'relish_surface.c', 'relish_gallium.c', 'relish_renderonly.c'],
+     include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_gallium_drivers, inc_freedreno],
+     link_with : [libgallium],
+     link_args : [meson.current_source_dir() / 'librelish_metal.a', '-liconv', '-framework', 'IOSurface',
+@@ -45,4 +45,21 @@
+     dependencies : [driver_freedreno, idep_nir, idep_vtn, idep_mesautil, dep_thread],
+     install : false,
+   )
++
++  # M5: the same library behind the nmb_* interface (metal/src/nmb.rs) as a dylib for the Metal plugin, which loads it
++  # in the processes it gives the native driver (build-m5-plugin.sh): only nmb_* is exported, so its Rust and Mesa
++  # stay out of the way of the plugin's own. librelish_metal_pac.a: the Rust archive with its callback-taking imports
++  # renamed to relish_pac.c's wrappers (build-m4.sh); the map is for tools/m5/pac-rewrite.py, run by build-m4.sh
++  relish_nmb = shared_library(
++    'relish_nmb',
++    ['relish_surface.c', 'relish_pac.c', 'relish_gallium.c', 'relish_renderonly.c'],
++    include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_gallium_drivers, inc_freedreno],
++    link_with : [libgallium],
++    link_args : ['-Wl,-force_load,' + (meson.current_source_dir() / 'librelish_metal_pac.a'), '-liconv',
++                 '-Wl,-exported_symbol,_nmb_*', '-Wl,-dead_strip', '-Wl,-map,' + (meson.current_build_dir() / 'relish_nmb.map'),
++                 '-framework', 'IOSurface', '-framework', 'CoreFoundation'],
++    link_depends : files('librelish_metal_pac.a'),
++    dependencies : [driver_freedreno, idep_nir, idep_vtn, idep_mesautil, dep_thread],
++    install : false,
++  )
+ endif

@@ -58,11 +58,14 @@ mkdir -p "$TREE/src/freedreno/drm/darwin/compat" "$TREE/src/gallium/targets/reli
 cp "$here"/src/freedreno/drm/darwin/*.c "$here"/src/freedreno/drm/darwin/*.h "$TREE/src/freedreno/drm/darwin/"
 cp "$here"/src/freedreno/drm/darwin/compat/*.h "$TREE/src/freedreno/drm/darwin/compat/"
 cp "$here/tools/m2test.c" "$here/tools/m3run.c" "$here/tools/m4/galliumbench.c" "$here/tools/relish_renderonly.c" "$TREE/src/gallium/targets/relish/"
-cp "$here/src/gallium/relish_gallium.c" "$here/src/gallium/relish_gallium.h" "$here/tools/m4/relish_metalbench.c" "$TREE/src/gallium/targets/relish/"
+cp "$here/src/gallium/relish_gallium.c" "$here/src/gallium/relish_gallium.h" "$here/tools/m4/relish_metalbench.c" \
+	"$here/tools/m4/relish_surface.c" "$here/tools/m5/relish_pac.c" "$TREE/src/gallium/targets/relish/"
 # the Rust Metal frontend (build-m4.sh puts it in out/): copied only when changed, so ninja relinks only then
-if [ -f "$OUT/librelish_metal.a" ] && ! cmp -s "$OUT/librelish_metal.a" "$TREE/src/gallium/targets/relish/librelish_metal.a"; then
-	cp "$OUT/librelish_metal.a" "$TREE/src/gallium/targets/relish/"
-fi
+for a in librelish_metal.a librelish_metal_pac.a; do
+	if [ -f "$OUT/$a" ] && ! cmp -s "$OUT/$a" "$TREE/src/gallium/targets/relish/$a"; then
+		cp "$OUT/$a" "$TREE/src/gallium/targets/relish/"
+	fi
+done
 
 # a configured build that found Apple's old bison (before TOOLS was in PATH) is set up again
 if [ -f "$BUILD/build.ninja" ] && grep -q "/usr/bin/bison " "$BUILD/build.ninja"; then
@@ -86,7 +89,8 @@ TARGETS=${TARGETS:-relish-m2test relish-m3run relish-galliumbench}
 for t in $TARGETS; do
 	echo "== ninja $t"
 	ninja -C "$BUILD" "src/gallium/targets/relish/$t"
-	cp "$BUILD/src/gallium/targets/relish/$t" "$OUT/$t$SUFFIX"
-	codesign -f -s - "$OUT/$t$SUFFIX" 2>/dev/null
-	ls -la "$OUT/$t$SUFFIX"
+	case "$t" in *.dylib) S= ;; *) S=$SUFFIX ;; esac
+	cp "$BUILD/src/gallium/targets/relish/$t" "$OUT/$t$S"
+	codesign -f -s - "$OUT/$t$S" 2>/dev/null
+	ls -la "$OUT/$t$S"
 done

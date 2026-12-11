@@ -132,7 +132,7 @@ impl Device {
         unsafe { std::ptr::write_bytes(contents, 0, length as usize) };
         let id = self.0.next_buffer.get();
         self.0.next_buffer.set(id + 1);
-        Ok(Buffer(Rc::new(BufferInner { dev: self.0.clone(), raw, contents, length, gpu_address: id << 32 })))
+        Ok(Buffer(Rc::new(BufferInner { dev: self.0.clone(), raw, contents, length, gpu_address: id << 32, imported: false })))
     }
 
     /// `newBufferWithBytesNoCopy:length:options:deallocator:` over the caller's own pages (an IOSurface's memory):
@@ -149,7 +149,7 @@ impl Device {
         }
         let id = self.0.next_buffer.get();
         self.0.next_buffer.set(id + 1);
-        Ok(Buffer(Rc::new(BufferInner { dev: self.0.clone(), raw, contents: pointer, length, gpu_address: id << 32 })))
+        Ok(Buffer(Rc::new(BufferInner { dev: self.0.clone(), raw, contents: pointer, length, gpu_address: id << 32, imported: true })))
     }
 
     /// `newComputePipelineStateWithFunction:` for `library`'s function `name`.
@@ -266,6 +266,8 @@ struct BufferInner {
     contents: *mut u8,
     length: u64,
     gpu_address: u64,
+    /// the caller's own pages (no-copy): CPU-cached while the GPU's view is not
+    imported: bool,
 }
 
 impl Drop for BufferInner {
@@ -289,6 +291,11 @@ impl Buffer {
     }
     pub fn length(&self) -> u64 {
         self.0.length
+    }
+    /// Whether this buffer is the caller's own pages (`new_buffer_no_copy`), which the CPU caches and the GPU does not:
+    /// they need [`cpu_cache_flush`] around GPU work.
+    pub fn is_imported(&self) -> bool {
+        self.0.imported
     }
     /// How many handles (and textures over it, and recorded commands) share this buffer.
     pub fn holders(&self) -> usize {
@@ -500,6 +507,14 @@ enum Source {
 }
 
 impl Texture {
+    /// The buffer a texture over a buffer was made on.
+    pub fn backing(&self) -> Option<&Buffer> {
+        self.0._backing.as_ref()
+    }
+    /// A number no other live texture has (its allocation's address).
+    pub fn id(&self) -> u64 {
+        Rc::as_ptr(&self.0) as u64
+    }
     pub fn descriptor(&self) -> &TextureDescriptor {
         &self.0.desc
     }
