@@ -132,12 +132,22 @@ pub struct rg_dsa {
 }
 
 #[repr(C)]
-pub struct rg_pass_desc {
-    pub color: *mut rg_texture,
-    pub color_level: u32,
-    pub color_slice: u32,
-    pub color_clear: u32,
+#[derive(Clone, Copy)]
+pub struct rg_pass_color {
+    pub texture: *mut rg_texture,
+    pub level: u32,
+    pub slice: u32,
+    pub clear: u32,
     pub clear_color: [f64; 4],
+    pub resolve: *mut rg_texture,
+    pub resolve_level: u32,
+    pub resolve_slice: u32,
+}
+
+#[repr(C)]
+pub struct rg_pass_desc {
+    pub ncolor: u32,
+    pub color: [rg_pass_color; 8],
     pub depth: *mut rg_texture,
     pub depth_level: u32,
     pub depth_slice: u32,
@@ -220,6 +230,7 @@ extern "C" {
         array_length: u32,
         mip_levels: u32,
         usage: u32,
+        samples: u32,
     ) -> *mut rg_texture;
     pub fn rg_texture_destroy(dev: *mut rg_device, tex: *mut rg_texture);
     pub fn rg_texture_replace(
@@ -279,6 +290,17 @@ extern "C" {
     pub fn rg_render_state_create(dev: *mut rg_device, desc: *const rg_render_desc) -> *mut rg_render_state;
     pub fn rg_render_state_destroy(dev: *mut rg_device, rs: *mut rg_render_state);
     pub fn rg_begin_render(dev: *mut rg_device, pass: *const rg_pass_desc);
+    pub fn rg_end_render(dev: *mut rg_device);
+    pub fn rg_draw_indirect(
+        dev: *mut rg_device,
+        mode: u32,
+        args: *mut rg_buffer,
+        offset: u64,
+        draw_count: u32,
+        stride: u32,
+        indices: *mut rg_buffer,
+        index_size: u32,
+    );
     pub fn rg_set_scissor(dev: *mut rg_device, x: u32, y: u32, w: u32, h: u32);
     pub fn rg_set_raster(dev: *mut rg_device, cull: u32, winding: u32, fill: u32, depth_clamp: u32);
     pub fn rg_dsa_create(dev: *mut rg_device, desc: *const rg_dsa_desc) -> *mut rg_dsa;

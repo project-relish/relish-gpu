@@ -1,0 +1,29 @@
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_emit.cc	2026-12-11 10:46:58.668005817 +0000
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_emit.cc	2026-12-11 10:46:58.679005817 +0000
+@@ -41,6 +41,26 @@
+ tex_state(struct fd_context *ctx, mesa_shader_stage type)
+    assert_dt
+ {
++   static int dbg = -1;
++   if (dbg < 0)
++      dbg = getenv("RG_DEBUG") != NULL;
++   if (unlikely(dbg)) {
++      struct fd_texture_stateobj *t = &ctx->tex[type];
++      fprintf(stderr, "fd6-tex: stage %u textures %u (valid 0x%x) samplers %u (valid 0x%x)\n", (unsigned)type,
++              t->num_textures, t->valid_textures, t->num_samplers, t->valid_samplers);
++      for (unsigned i = 0; i < t->num_textures; i++) {
++         struct fd6_pipe_sampler_view *v = fd6_pipe_sampler_view(t->textures[i]);
++         if (!v) {
++            fprintf(stderr, "fd6-tex:   t%u NULL\n", i);
++            continue;
++         }
++         struct fd_resource *r = fd_resource(v->base.texture);
++         fprintf(stderr, "fd6-tex:   t%u fmt %u target %u seqno %u rsc_seqno %u/%u desc %08x %08x %08x %08x %08x %08x %08x\n", i,
++                 (unsigned)v->base.format, (unsigned)v->base.target, v->seqno, v->rsc_seqno, r->seqno,
++                 v->descriptor[0], v->descriptor[1], v->descriptor[2], v->descriptor[3], v->descriptor[4],
++                 v->descriptor[5], v->descriptor[6]);
++      }
++   }
+    if (ctx->tex[type].num_textures == 0)
+       return NULL;
+ 

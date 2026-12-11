@@ -8,7 +8,8 @@ use std::ffi::CString;
 use std::rc::Rc;
 
 use metal2vulkan::bind::{
-    BindShape, BindState, BindingPlan, BoundBuffer, BoundSampler, BoundTexture, DrawCall, IndexBufferRef, StageTable,
+    BindShape, BindState, BindingPlan, BoundBuffer, BoundSampler, BoundTexture, DrawCall, IndexBufferRef, IndirectRef,
+    StageTable,
 };
 use metal2vulkan::cache::SpecializationKey;
 use metal2vulkan::pipeline::{
@@ -87,6 +88,8 @@ pub struct RenderPipelineDescriptor {
     pub depth_format: Option<u32>,
     pub stencil_format: Option<u32>,
     pub vertex_descriptor: Option<VertexDescriptor>,
+    /// rasterSampleCount (0 or 1: single sample)
+    pub sample_count: u32,
 }
 
 struct Shaders {
@@ -181,6 +184,7 @@ impl Device {
             }
             d.vertex_descriptor = Some(v);
         }
+        d.raster_sample_count = desc.sample_count.max(1);
         if let Some(f) = desc.depth_format {
             d.depth_format = Some(mtl::PixelFormat::try_from(f)?);
         }
@@ -406,6 +410,14 @@ pub struct ColorAttachment {
     pub slice: u32,
     pub load_action: LoadAction,
     pub clear_color: [f64; 4],
+    /// resolveTexture / resolveLevel / resolveSlice (store action MultisampleResolve)
+    pub resolve: Option<(Texture, u32, u32)>,
+}
+
+impl ColorAttachment {
+    pub fn new(texture: &Texture, load_action: LoadAction, clear_color: [f64; 4]) -> ColorAttachment {
+        ColorAttachment { texture: texture.clone(), level: 0, slice: 0, load_action, clear_color, resolve: None }
+    }
 }
 
 /// MTLRenderPassDepthAttachmentDescriptor + MTLRenderPassStencilAttachmentDescriptor, on one texture
@@ -423,7 +435,8 @@ pub struct DepthAttachment {
 /// MTLRenderPassDescriptor (one color attachment so far)
 #[derive(Clone)]
 pub struct RenderPassDescriptor {
-    pub color: Option<ColorAttachment>,
+    /// colorAttachments[0..8]
+    pub colors: Vec<Option<ColorAttachment>>,
     pub depth: Option<DepthAttachment>,
 }
 
@@ -476,25 +489,45 @@ pub struct RenderCommandEncoder<'a> {
     /// MTLCullMode, MTLWinding, MTLTriangleFillMode, MTLDepthClipMode
     raster: [u32; 4],
     dss: Option<DepthStencilState>,
+    /// the argument buffer of the indirect draw being recorded
+    pending_indirect: Option<Buffer>,
+}
+
+impl Drop for RenderCommandEncoder<'_> {
+    fn drop(&mut self) {
+        // endEncoding: multisample resolves
+        unsafe { rg_end_render(self.cb.dev.0.raw) }
+    }
 }
 
 impl CommandBuffer {
     /// `renderCommandEncoderWithDescriptor:`
     pub fn render_command_encoder(&mut self, pass: &RenderPassDescriptor) -> Result<RenderCommandEncoder<'_>> {
-        for t in pass.color.iter().map(|c| &c.texture).chain(pass.depth.iter().map(|d| &d.texture)) {
+        let colors = || pass.colors.iter().flatten();
+        for t in colors().map(|c| &c.texture).chain(pass.depth.iter().map(|d| &d.texture)) {
             if t.descriptor().usage & crate::USAGE_RENDER_TARGET == 0 {
                 return Err("an attachment's texture was not made with renderTarget usage".into());
             }
         }
-        if pass.color.is_none() && pass.depth.is_none() {
+        if colors().next().is_none() && pass.depth.is_none() {
             return Err("a render pass without attachments (not handled yet)".into());
         }
-        let mut p = rg_pass_desc {
-            color: std::ptr::null_mut(),
-            color_level: 0,
-            color_slice: 0,
-            color_clear: 0,
+        if pass.colors.len() > 8 {
+            return Err("more than 8 color attachments".into());
+        }
+        let none = rg_pass_color {
+            texture: std::ptr::null_mut(),
+            level: 0,
+            slice: 0,
+            clear: 0,
             clear_color: [0.0; 4],
+            resolve: std::ptr::null_mut(),
+            resolve_level: 0,
+            resolve_slice: 0,
+        };
+        let mut p = rg_pass_desc {
+            ncolor: pass.colors.len() as u32,
+            color: [none; 8],
             depth: std::ptr::null_mut(),
             depth_level: 0,
             depth_slice: 0,
@@ -503,12 +536,20 @@ impl CommandBuffer {
             clear_depth: 1.0,
             clear_stencil: 0,
         };
-        if let Some(c) = &pass.color {
-            p.color = c.texture.0.raw;
-            p.color_level = c.level;
-            p.color_slice = c.slice;
-            p.color_clear = (c.load_action == LoadAction::Clear) as u32;
-            p.clear_color = c.clear_color;
+        for (i, c) in pass.colors.iter().enumerate() {
+            if let Some(c) = c {
+                let pc = &mut p.color[i];
+                pc.texture = c.texture.0.raw;
+                pc.level = c.level;
+                pc.slice = c.slice;
+                pc.clear = (c.load_action == LoadAction::Clear) as u32;
+                pc.clear_color = c.clear_color;
+                if let Some((t, level, slice)) = &c.resolve {
+                    pc.resolve = t.0.raw;
+                    pc.resolve_level = *level;
+                    pc.resolve_slice = *slice;
+                }
+            }
         }
         if let Some(d) = &pass.depth {
             p.depth = d.texture.0.raw;
@@ -535,6 +576,7 @@ impl CommandBuffer {
             shape: None,
             raster: [0; 4],
             dss: None,
+            pending_indirect: None,
         })
     }
 }
@@ -707,6 +749,48 @@ impl RenderCommandEncoder<'_> {
         }
     }
 
+    /// `drawPrimitives:indirectBuffer:indirectBufferOffset:` (MTLDrawPrimitivesIndirectArguments)
+    pub fn draw_primitives_indirect(&mut self, ty: PrimitiveType, indirect: &Buffer, offset: u64) {
+        let call = DrawCall::Indirect { indirect: IndirectRef::new(0, offset), indexed: None };
+        let r = self.draw_indirect(ty, call, indirect, None);
+        self.report(r);
+    }
+
+    /// `drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:`
+    pub fn draw_indexed_primitives_indirect(
+        &mut self,
+        ty: PrimitiveType,
+        index_type: IndexType,
+        index_buffer: &Buffer,
+        index_buffer_offset: u64,
+        indirect: &Buffer,
+        offset: u64,
+    ) {
+        let size = if index_type == IndexType::UInt16 { 2 } else { 4 };
+        let r = if index_buffer_offset != 0 {
+            // gallium's indirect indexed draw reads from the index buffer's start
+            Err("an indirect indexed draw with an index buffer offset (not handled yet)".into())
+        } else {
+            let call = DrawCall::Indirect {
+                indirect: IndirectRef::new(0, offset),
+                indexed: Some((
+                    if size == 2 { vk::IndexType::UINT16 } else { vk::IndexType::UINT32 },
+                    IndexBufferRef::new(1, index_buffer.0.length),
+                    index_buffer_offset,
+                )),
+            };
+            self.draw_indirect(ty, call, indirect, Some((index_buffer, size)))
+        };
+        self.report(r);
+    }
+
+    fn draw_indirect(&mut self, ty: PrimitiveType, call: DrawCall, indirect: &Buffer, indexed: Option<(&Buffer, u32)>) -> Result<()> {
+        self.pending_indirect = Some(indirect.clone());
+        let r = self.draw(ty, call, indexed);
+        self.pending_indirect = None;
+        r
+    }
+
     pub fn end_encoding(self) {}
 
     fn draw(&mut self, ty: PrimitiveType, call: DrawCall, indexed: Option<(&Buffer, u32)>) -> Result<()> {
@@ -760,6 +844,7 @@ impl RenderCommandEncoder<'_> {
         enum Go {
             Draw(u32, u32, u32, u32),
             Indexed(u32, u32, i32, u32, u32),
+            Indirect(u64, u32, u32),
         }
         let go = match (cmds.draw, indexed) {
             (vk::DrawCommand::Draw { vertex_count, instance_count, first_vertex, first_instance, .. }, None) => {
@@ -777,7 +862,13 @@ impl RenderCommandEncoder<'_> {
                 instance_count,
                 first_instance,
             ),
-            _ => return Err("only direct draws so far (no indirect)".into()),
+            // indirect: gallium reads the arguments on the GPU (the a6xx takes a base instance, which metal2vulkan's
+            // Vulkan 1.2 floor profile cannot: `indirect_needs_arguments` asks a Vulkan consumer to read them on the CPU)
+            (vk::DrawCommand::DrawIndirect { offset, draw_count, stride, .. }, None)
+            | (vk::DrawCommand::DrawIndexedIndirect { offset, draw_count, stride, .. }, Some(_)) => {
+                Go::Indirect(offset, draw_count, stride)
+            }
+            _ => return Err("this draw form is not handled yet".into()),
         };
         let shaders = pso.shaders_for(&plan)?;
 
@@ -798,6 +889,16 @@ impl RenderCommandEncoder<'_> {
                 let end = (p.offset as usize + p.bytes.len()).min(push.len());
                 push[p.offset as usize..end].copy_from_slice(&p.bytes[..end - p.offset as usize]);
             }
+            if std::env::var_os("RG_DEBUG").is_some() {
+                let words: Vec<String> = push.chunks(4).map(|c| format!("{:08x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect();
+                eprintln!("relish-metal: draw push constants ({} bytes): {}", push.len(), words.join(" "));
+                for b in &plan.bindings {
+                    eprintln!("relish-metal:   binding set {} binding {} -> kind {} index {}", b.set, b.binding, b.kind, b.index);
+                }
+                for f in &plan.plan.push.fields {
+                    eprintln!("relish-metal:   push field {:?}", f);
+                }
+            }
             unsafe { rg_set_cbuf_bytes(dev, 0, push.as_ptr().cast(), push.len() as u32) };
         }
         unsafe {
@@ -807,6 +908,11 @@ impl RenderCommandEncoder<'_> {
                 Go::Indexed(first, count, base_vertex, instances, base) => {
                     let (ib, size) = indexed.unwrap();
                     rg_draw_indexed(dev, ty as u32, ib.0.raw, size, first, count, base_vertex, instances, base)
+                }
+                Go::Indirect(offset, count, stride) => {
+                    let args = self.pending_indirect.as_ref().ok_or("an indirect draw without its argument buffer")?;
+                    let (ib, size) = indexed.map(|(b, s)| (b.0.raw, s)).unwrap_or((std::ptr::null_mut(), 0));
+                    rg_draw_indirect(dev, ty as u32, args.0.raw, offset, count, stride, ib, size)
                 }
             }
         }

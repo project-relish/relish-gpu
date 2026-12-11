@@ -86,3 +86,64 @@ vertex RVOut attr_vs(AttrIn in [[stage_in]])
     o.color = in.color;
     return o;
 }
+
+// M5: two color attachments; the second samples a texture at the pixel (a fragment function sampling)
+struct MRTOut {
+    float4 a [[color(0)]];
+    float4 b [[color(1)]];
+};
+
+fragment MRTOut mrt_fs(RVOut in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]])
+{
+    MRTOut o;
+    o.a = in.color;
+    o.b = t.sample(s, in.pos.xy / float2(t.get_width(), t.get_height()));
+    return o;
+}
+
+// rmrt diagnostics: a constant to the second attachment; the sample and the color swapped
+fragment MRTOut mrtc_fs(RVOut in [[stage_in]])
+{
+    MRTOut o;
+    o.a = in.color;
+    o.b = float4(1.0, 0.0, 1.0, 1.0);
+    return o;
+}
+
+fragment MRTOut mrts_fs(RVOut in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]])
+{
+    MRTOut o;
+    o.a = t.sample(s, in.pos.xy / float2(t.get_width(), t.get_height()));
+    o.b = in.color;
+    return o;
+}
+
+fragment float4 tex_fs(RVOut in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]])
+{
+    return t.sample(s, in.pos.xy / float2(t.get_width(), t.get_height()));
+}
+
+fragment float4 texrd_fs(RVOut in [[stage_in]], texture2d<float, access::read> t [[texture(0)]])
+{
+    return t.read(uint2(in.pos.xy));
+}
+
+fragment float4 texl_fs(RVOut in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]])
+{
+    return t.sample(s, in.pos.xy / float2(t.get_width(), t.get_height()), level(0.0));
+}
+
+fragment float4 posc_fs(RVOut in [[stage_in]])
+{
+    return float4(in.pos.x / 64.0, in.pos.y / 48.0, fract(in.pos.x), 1.0);
+}
+
+fragment float4 texc_fs(RVOut in [[stage_in]], texture2d<float, access::read> t [[texture(0)]])
+{
+    return t.read(uint2(1, 0));
+}
+
+fragment float4 sizes_fs(RVOut in [[stage_in]], texture2d<float> t [[texture(0)]])
+{
+    return float4(float(t.get_width()) / 255.0, float(t.get_height()) / 255.0, float(t.get_num_mip_levels()) / 255.0, 1.0);
+}

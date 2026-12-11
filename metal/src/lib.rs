@@ -65,6 +65,13 @@ fn add_a6xx_formats(d: &mut DeviceDescription) {
         let p = d.formats.formats.entry(fmt).or_insert_with(FormatProperties::default);
         p.optimal_tiling |= f;
     }
+    // multisampled color attachments: the a6xx renders 1, 2 and 4 samples of every color-renderable format
+    let ms = vk::SampleCountFlags::COUNT_1 | vk::SampleCountFlags::COUNT_2 | vk::SampleCountFlags::COUNT_4;
+    for p in d.formats.formats.values_mut() {
+        if p.optimal_tiling.contains(vk::FormatFeatureFlags2::COLOR_ATTACHMENT) {
+            p.color_attachment_sample_counts |= ms;
+        }
+    }
 }
 
 struct DeviceInner {
@@ -159,6 +166,7 @@ impl Device {
                 desc.array_length,
                 desc.mipmap_level_count,
                 desc.usage,
+                desc.sample_count.max(1),
             )
         };
         if raw.is_null() {
@@ -169,12 +177,14 @@ impl Device {
                 TextureType::D2 => mtl::TextureType::Type2D,
                 TextureType::D2Array => mtl::TextureType::Type2DArray,
                 TextureType::D3 => mtl::TextureType::Type3D,
+                TextureType::D2Multisample => mtl::TextureType::Type2DMultisample,
             },
             mtl::PixelFormat::try_from(desc.pixel_format)?,
         );
         facts.usage = mtl::TextureUsage::try_from(desc.usage)?;
         facts.array_length = desc.array_length.max(1);
         facts.mipmap_level_count = desc.mipmap_level_count.max(1);
+        facts.sample_count = desc.sample_count.max(1);
         Ok(Texture(Rc::new(TextureInner { dev: self.0.clone(), raw, desc: desc.clone(), bytes_per_pixel: bpp, facts })))
     }
 
@@ -235,6 +245,7 @@ pub enum TextureType {
     D2 = 0,
     D2Array = 1,
     D3 = 2,
+    D2Multisample = 3,
 }
 
 /// MTLTextureUsage bits
@@ -278,6 +289,8 @@ pub struct TextureDescriptor {
     pub array_length: u32,
     pub mipmap_level_count: u32,
     pub usage: u32,
+    /// 1, or 2/4 for a TextureType::D2Multisample render target
+    pub sample_count: u32,
 }
 
 impl TextureDescriptor {
@@ -293,6 +306,7 @@ impl TextureDescriptor {
             array_length: 1,
             mipmap_level_count: levels,
             usage: USAGE_SHADER_READ,
+            sample_count: 1,
         }
     }
 }

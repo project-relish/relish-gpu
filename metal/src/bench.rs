@@ -376,7 +376,7 @@ fn selftest(dev: &Device, lib: &Library) -> Result<bool> {
     d.usage = USAGE_RENDER_TARGET | USAGE_SHADER_READ;
     let target = dev.new_texture(&d)?;
     let pass = |load_action, clear_color| RenderPassDescriptor {
-        color: Some(ColorAttachment { texture: target.clone(), level: 0, slice: 0, load_action, clear_color }),
+        colors: vec![Some(ColorAttachment::new(&target, load_action, clear_color))],
         depth: None,
     };
     let read = |t: &crate::Texture| -> Result<Vec<u8>> {
@@ -516,7 +516,7 @@ fn selftest(dev: &Device, lib: &Library) -> Result<bool> {
     let less = dev.new_depth_stencil_state(&DepthStencilDescriptor { depth_compare: 1, depth_write: true, ..Default::default() });
     let mut cb = queue.command_buffer();
     let zpass = RenderPassDescriptor {
-        color: Some(ColorAttachment { texture: target.clone(), level: 0, slice: 0, load_action: LoadAction::Clear, clear_color: [0.0, 0.0, 0.0, 1.0] }),
+        colors: vec![Some(ColorAttachment::new(&target, LoadAction::Clear, [0.0, 0.0, 0.0, 1.0]))],
         depth: Some(DepthAttachment {
             texture: depth.clone(),
             level: 0,
@@ -657,6 +657,208 @@ fn selftest(dev: &Device, lib: &Library) -> Result<bool> {
     let back = read(&target)?;
     let good = check("rvertex", &back, 0, &|x, y| if (x < w / 2) == (y < h / 2) { GREEN } else { BLACK });
     report("rvertex", good, (w * h) as usize, t.elapsed().as_secs_f64() * 1e3);
+
+    // two color attachments, each its own clear color; the left-half quad writes the varying color to the first and
+    // the source texture, sampled in the fragment function at the pixel, to the second
+    let t = Instant::now();
+    let mut d2 = TextureDescriptor::new_2d(pf::RGBA8_UNORM, w, h, false);
+    d2.usage = USAGE_RENDER_TARGET | USAGE_SHADER_READ;
+    let target2 = dev.new_texture(&d2)?;
+    let srct = dev.new_texture(&TextureDescriptor::new_2d(pf::RGBA8_UNORM, w, h, false))?;
+    let sdata = texels(pf::RGBA8_UNORM, w, h, 33);
+    srct.replace_region(Region::new_2d(0, 0, w, h), 0, 0, &sdata, w * 4, 0)?;
+    let mut md = rd.clone();
+    md.fragment_function = Some("mrt_fs".into());
+    md.color_formats[1] = Some(pf::RGBA8_UNORM);
+    let mpso = dev.new_render_pipeline_state(lib, &md)?;
+    let smp = dev.new_sampler_state(SamplerDescriptor::new());
+    let mpass = RenderPassDescriptor {
+        colors: vec![
+            Some(ColorAttachment::new(&target, LoadAction::Clear, [0.0, 0.0, 0.0, 1.0])),
+            Some(ColorAttachment::new(&target2, LoadAction::Clear, [0.0, 0.0, 1.0, 1.0])),
+        ],
+        depth: None,
+    };
+    let mut cb = queue.command_buffer();
+    let mut enc = cb.render_command_encoder(&mpass)?;
+    enc.set_render_pipeline_state(&mpso);
+    enc.set_vertex_bytes(&quadz(-1.0, -1.0, 0.0, 1.0, 0.0, false), 0);
+    enc.set_vertex_bytes(&colors([0.0, 1.0, 0.0, 1.0]), 1);
+    enc.set_fragment_texture(&srct, 0);
+    enc.set_fragment_sampler_state(&smp, 0);
+    enc.draw_primitives(PrimitiveType::Triangle, 0, 6, 1, 0);
+    enc.end_encoding();
+    cb.commit();
+    cb.wait_until_completed();
+    if let Some(e) = cb.error() {
+        return Err(format!("rmrt: {e}").into());
+    }
+    let a = read(&target)?;
+    let b = read(&target2)?;
+    let mut good = check("rmrt[0]", &a, 0, &|x, _| if x < w / 2 { GREEN } else { BLACK });
+    good += check("rmrt[1]", &b, 0, &|x, y| {
+        if x < w / 2 {
+            let i = ((y * w + x) * 4) as usize;
+            [sdata[i], sdata[i + 1], sdata[i + 2], sdata[i + 3]]
+        } else {
+            BLUE
+        }
+    });
+    report("rmrt", good, 2 * (w * h) as usize, t.elapsed().as_secs_f64() * 1e3);
+    if good != 2 * (w * h) as usize {
+        // which part fails: the second output, or the sample in the fragment function
+        for f in ["mrtc_fs", "mrts_fs"] {
+            let mut dd = md.clone();
+            dd.fragment_function = Some(f.into());
+            let p2 = dev.new_render_pipeline_state(lib, &dd)?;
+            let mut cb = queue.command_buffer();
+            let mut enc = cb.render_command_encoder(&mpass)?;
+            enc.set_render_pipeline_state(&p2);
+            enc.set_vertex_bytes(&quadz(-1.0, -1.0, 0.0, 1.0, 0.0, false), 0);
+            enc.set_vertex_bytes(&colors([0.0, 1.0, 0.0, 1.0]), 1);
+            enc.set_fragment_texture(&srct, 0);
+            enc.set_fragment_sampler_state(&smp, 0);
+            enc.draw_primitives(PrimitiveType::Triangle, 0, 6, 1, 0);
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            let (a, b) = (read(&target)?, read(&target2)?);
+            let px = |v: &[u8], x: u32, y: u32| -> [u8; 4] {
+                let i = ((y * w + x) * 4) as usize;
+                [v[i], v[i + 1], v[i + 2], v[i + 3]]
+            };
+            println!(
+                "relish-metalbench:   rmrt {f}: [0] at (1,0) {:?} (3,5) {:?}; [1] at (1,0) {:?} (3,5) {:?}; source (1,0) {:?}",
+                px(&a, 1, 0), px(&a, 3, 5), px(&b, 1, 0), px(&b, 3, 5), px(&sdata, 1, 0)
+            );
+        }
+        // (a) the second attachment pre-filled grey and loaded (no clear): grey after = the draw never writes it
+        target2.replace_region(Region::new_2d(0, 0, w, h), 0, 0, &vec![128u8; (w * h * 4) as usize], w * 4, 0)?;
+        let mut dd = md.clone();
+        dd.fragment_function = Some("mrtc_fs".into());
+        let p2 = dev.new_render_pipeline_state(lib, &dd)?;
+        let lpass = RenderPassDescriptor {
+            colors: vec![
+                Some(ColorAttachment::new(&target, LoadAction::Clear, [0.0, 0.0, 0.0, 1.0])),
+                Some(ColorAttachment::new(&target2, LoadAction::Load, [0.0; 4])),
+            ],
+            depth: None,
+        };
+        let mut cb = queue.command_buffer();
+        let mut enc = cb.render_command_encoder(&lpass)?;
+        enc.set_render_pipeline_state(&p2);
+        enc.set_vertex_bytes(&quadz(-1.0, -1.0, 0.0, 1.0, 0.0, false), 0);
+        enc.set_vertex_bytes(&colors([0.0, 1.0, 0.0, 1.0]), 1);
+        enc.draw_primitives(PrimitiveType::Triangle, 0, 6, 1, 0);
+        enc.end_encoding();
+        cb.commit();
+        cb.wait_until_completed();
+        let b = read(&target2)?;
+        println!("relish-metalbench:   rmrt load: [1] at (1,0) {:?} (60,5) {:?} (want magenta left, grey right)", &b[4..8], &b[(5 * w as usize + 60) * 4..][..4]);
+        // (b) one attachment, the fragment function only samples
+        let mut dd = rd.clone();
+        dd.fragment_function = Some("tex_fs".into());
+        let p3 = dev.new_render_pipeline_state(lib, &dd)?;
+        let mut cb = queue.command_buffer();
+        let mut enc = cb.render_command_encoder(&pass(LoadAction::Clear, [0.0, 0.0, 0.0, 1.0]))?;
+        enc.set_render_pipeline_state(&p3);
+        enc.set_vertex_bytes(&quadz(-1.0, -1.0, 1.0, 1.0, 0.0, false), 0);
+        enc.set_vertex_bytes(&colors([0.0; 4]), 1);
+        enc.set_fragment_texture(&srct, 0);
+        enc.set_fragment_sampler_state(&smp, 0);
+        enc.draw_primitives(PrimitiveType::Triangle, 0, 6, 1, 0);
+        enc.end_encoding();
+        cb.commit();
+        cb.wait_until_completed();
+        let a = read(&target)?;
+        let same = a.iter().zip(&sdata).filter(|(x, y)| x == y).count();
+        println!("relish-metalbench:   rmrt tex_fs alone: {same}/{} bytes equal the source; (1,0) {:?} want {:?}", a.len(), &a[4..8], &sdata[4..8]);
+    }
+
+    // indirect draws: a quad from MTLDrawPrimitivesIndirectArguments (top-left), an indexed one from
+    // MTLDrawIndexedPrimitivesIndirectArguments (bottom-right)
+    let t = Instant::now();
+    let args = dev.new_buffer(64)?;
+    write(&args, &[6u32, 1, 0, 0, 0, 0, 0, 0, 6, 1, 0, 0, 0][..]);
+    let ib = dev.new_buffer(12)?;
+    write(&ib, &[0u16, 1, 2, 2, 1, 3][..]);
+    let br: Vec<u8> = [[0.0f32, -1.0], [1.0, -1.0], [0.0, 0.0], [1.0, 0.0]]
+        .iter()
+        .flat_map(|[x, y]| [*x, *y, 0.0, 1.0])
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let mut cb = queue.command_buffer();
+    let mut enc = cb.render_command_encoder(&pass(LoadAction::Clear, [0.0, 0.0, 0.0, 1.0]))?;
+    enc.set_render_pipeline_state(&solid);
+    enc.set_vertex_bytes(&colors([0.0; 4]), 1);
+    enc.set_fragment_bytes(&f4([1.0, 0.0, 0.0, 1.0]), 0);
+    enc.set_vertex_bytes(&quadz(-1.0, 0.0, 0.0, 1.0, 0.0, false), 0);
+    enc.draw_primitives_indirect(PrimitiveType::Triangle, &args, 0);
+    enc.set_vertex_bytes(&br, 0);
+    enc.draw_indexed_primitives_indirect(PrimitiveType::Triangle, IndexType::UInt16, &ib, 0, &args, 32);
+    enc.end_encoding();
+    cb.commit();
+    cb.wait_until_completed();
+    if let Some(e) = cb.error() {
+        return Err(format!("rindirect: {e}").into());
+    }
+    let back = read(&target)?;
+    let good = check("rindirect", &back, 0, &|x, y| if (x < w / 2) == (y < h / 2) { RED } else { BLACK });
+    report("rindirect", good, (w * h) as usize, t.elapsed().as_secs_f64() * 1e3);
+
+    // MSAA: 4 samples, resolved into the target. A triangle over the lower-left half: pixels clear of its diagonal
+    // are exact, and pixels on it get in-between coverage (what a single-sample target never has)
+    let t = Instant::now();
+    let mut msd = TextureDescriptor::new_2d(pf::RGBA8_UNORM, w, h, false);
+    msd.texture_type = TextureType::D2Multisample;
+    msd.sample_count = 4;
+    msd.usage = USAGE_RENDER_TARGET;
+    let ms = dev.new_texture(&msd)?;
+    let mut sd = rd.clone();
+    sd.fragment_function = Some("solid_fs".into());
+    sd.sample_count = 4;
+    let mspso = dev.new_render_pipeline_state(lib, &sd)?;
+    let mut ca = ColorAttachment::new(&ms, LoadAction::Clear, [0.0, 0.0, 0.0, 1.0]);
+    ca.resolve = Some((target.clone(), 0, 0));
+    let mut cb = queue.command_buffer();
+    let mut enc = cb.render_command_encoder(&RenderPassDescriptor { colors: vec![Some(ca)], depth: None })?;
+    enc.set_render_pipeline_state(&mspso);
+    let tri: Vec<u8> = [[-1.0f32, -1.0], [1.0, -1.0], [-1.0, 1.0]]
+        .iter()
+        .flat_map(|[x, y]| [*x, *y, 0.0, 1.0])
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    enc.set_vertex_bytes(&tri, 0);
+    enc.set_vertex_bytes(&colors([0.0; 4]), 1);
+    enc.set_fragment_bytes(&f4([1.0, 0.0, 0.0, 1.0]), 0);
+    enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0);
+    enc.end_encoding();
+    cb.commit();
+    cb.wait_until_completed();
+    if let Some(e) = cb.error() {
+        return Err(format!("rmsaa: {e}").into());
+    }
+    let back = read(&target)?;
+    let (mut good, mut partial) = (0usize, 0usize);
+    for y in 0..h {
+        for x in 0..w {
+            let p = &back[((y * w + x) * 4) as usize..][..4];
+            let d = (y as f32 + 0.5) / h as f32 - (x as f32 + 0.5) / w as f32;
+            if d > 0.04 {
+                good += (p == RED) as usize;
+            } else if d < -0.04 {
+                good += (p == BLACK) as usize;
+            } else {
+                good += 1;
+                partial += (p[0] > 0 && p[0] < 255) as usize;
+            }
+        }
+    }
+    println!("relish-metalbench:   rmsaa: {partial} edge pixels with partial coverage");
+    if partial == 0 {
+        good = 0;
+    }
+    report("rmsaa", good, (w * h) as usize, t.elapsed().as_secs_f64() * 1e3);
     Ok(all)
 }
 
@@ -710,6 +912,70 @@ fn bench(dev: &Device, lib: &Library, total: u32, per_cb: u32) -> Result<bool> {
     Ok(good == N as usize)
 }
 
+/// rmrt on a new device (a fresh gallium context): two color attachments, the second sampled from a texture
+fn mrt_fresh(air: &[u8]) -> Result<()> {
+    let dev = Device::system_default()?;
+    let lib = dev.new_library_with_data(air)?;
+    let (w, h) = (64u32, 48u32);
+    let mut d = TextureDescriptor::new_2d(pf::RGBA8_UNORM, w, h, false);
+    d.usage = USAGE_RENDER_TARGET | USAGE_SHADER_READ;
+    let (a, b) = (dev.new_texture(&d)?, dev.new_texture(&d)?);
+    let src = dev.new_texture(&TextureDescriptor::new_2d(pf::RGBA8_UNORM, w, h, false))?;
+    let sdata = texels(pf::RGBA8_UNORM, w, h, 33);
+    src.replace_region(Region::new_2d(0, 0, w, h), 0, 0, &sdata, w * 4, 0)?;
+    {
+        let mut back = vec![0u8; sdata.len()];
+        src.get_bytes(&mut back, w * 4, 0, Region::new_2d(0, 0, w, h), 0, 0)?;
+        let same = back.iter().zip(&sdata).filter(|(x, y)| x == y).count();
+        println!("relish-metalbench:   rmrt-fresh src readback: (1,0) {:?} expect {:?} equal {}/{}", &back[4..8], &sdata[4..8], same, sdata.len());
+    }
+    let only = std::env::var("RG_MRT_ONLY").ok();
+    let queue = dev.new_command_queue();
+    let smp = dev.new_sampler_state(SamplerDescriptor::new());
+    let quad: Vec<u8> = [[-1.0f32, -1.0], [1.0, -1.0], [-1.0, 1.0], [-1.0, 1.0], [1.0, -1.0], [1.0, 1.0]]
+        .iter()
+        .flat_map(|[x, y]| [*x, *y, 0.0, 1.0])
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let col: Vec<u8> = (0..6).flat_map(|_| [0.0f32, 1.0, 0.0, 1.0]).flat_map(|v| v.to_le_bytes()).collect();
+    for (f, two) in [("mrtc_fs", true), ("mrt_fs", true), ("tex_fs", false), ("texrd_fs", false), ("texl_fs", false), ("posc_fs", false), ("texc_fs", false), ("sizes_fs", false)] {
+        if only.as_deref().is_some_and(|o| o != f) {
+            continue;
+        }
+        let mut rd = RenderPipelineDescriptor { vertex_function: "quad_vs".into(), fragment_function: Some(f.into()), ..Default::default() };
+        rd.color_formats[0] = Some(pf::RGBA8_UNORM);
+        if two {
+            rd.color_formats[1] = Some(pf::RGBA8_UNORM);
+        }
+        let pso = dev.new_render_pipeline_state(&lib, &rd)?;
+        let mut colors = vec![Some(ColorAttachment::new(&a, LoadAction::Clear, [0.0, 0.0, 0.0, 1.0]))];
+        if two {
+            colors.push(Some(ColorAttachment::new(&b, LoadAction::Clear, [0.0, 0.0, 1.0, 1.0])));
+        }
+        let mut cb = queue.command_buffer();
+        let mut enc = cb.render_command_encoder(&RenderPassDescriptor { colors, depth: None })?;
+        enc.set_render_pipeline_state(&pso);
+        enc.set_vertex_bytes(&quad, 0);
+        enc.set_vertex_bytes(&col, 1);
+        enc.set_fragment_texture(&src, 0);
+        enc.set_fragment_sampler_state(&smp, 0);
+        enc.draw_primitives(PrimitiveType::Triangle, 0, 6, 1, 0);
+        enc.end_encoding();
+        cb.commit();
+        cb.wait_until_completed();
+        let mut ra = vec![0u8; (w * h * 4) as usize];
+        let mut rb = ra.clone();
+        a.get_bytes(&mut ra, w * 4, 0, Region::new_2d(0, 0, w, h), 0, 0)?;
+        b.get_bytes(&mut rb, w * 4, 0, Region::new_2d(0, 0, w, h), 0, 0)?;
+        let eq = |v: &[u8]| v.iter().zip(&sdata).filter(|(x, y)| x == y).count();
+        println!(
+            "relish-metalbench:   rmrt-fresh {f}: [0] (1,0) {:?} src-equal {}/{}; [1] (1,0) {:?} src-equal {}/{}",
+            &ra[4..8], eq(&ra), ra.len(), &rb[4..8], eq(&rb), rb.len()
+        );
+    }
+    Ok(())
+}
+
 fn run(args: &[String]) -> Result<bool> {
     let air = args.get(1).ok_or("usage: relish-metalbench KERNELS.air [dispatches] [per-command-buffer]")?;
     let total: u32 = args.get(2).map(|s| s.parse()).transpose()?.filter(|&n| n > 0).unwrap_or(2000);
@@ -717,7 +983,12 @@ fn run(args: &[String]) -> Result<bool> {
     let t = Instant::now();
     let dev = Device::system_default()?;
     println!("relish-metalbench: device {} ({:.1} ms)", dev.name(), t.elapsed().as_secs_f64() * 1e3);
-    let lib = dev.new_library_with_data(&std::fs::read(air)?)?;
+    let air_bytes = std::fs::read(air)?;
+    if std::env::var_os("RG_MRT_FRESH").is_some() {
+        mrt_fresh(&air_bytes)?;
+        return Ok(true);
+    }
+    let lib = dev.new_library_with_data(&air_bytes)?;
     let ok = selftest(&dev, &lib)?;
     let ok = bench(&dev, &lib, total, per_cb)? && ok;
     println!("relish-metalbench: {}", if ok { "PASS" } else { "FAIL" });

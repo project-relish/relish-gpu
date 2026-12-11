@@ -55,7 +55,9 @@ fine in userland, and the driver as a whole is then LGPL-3.0 if we link it. Noth
 - `build-m3.sh`: all of the above; `patches/mesa/0004-relish-m3run-target.patch` adds the m3run target
 
 **M5 started 2026-12-11**: textures, samplers, kernels on textures, and the first render passes: a cleared pass and
-two quads (constant and varying color) are pixel-exact on the a640, all 15 self-tests pass.
+two quads (constant and varying color) are pixel-exact on the a640, all 15 self-tests pass. Later the same day: all 24
+self-tests pass, render side included (blending, depth/stencil, cull, scissor, indexed and indirect draws, vertex
+descriptors, 2 color attachments with a texture sampled in the fragment function, 4x MSAA with resolve).
 
 ## M4: the Metal frontend on gallium (compute + buffer blits)
 
@@ -73,6 +75,15 @@ two quads (constant and varying color) are pixel-exact on the a640, all 15 self-
 - `patches/mesa/0011-freedreno-a6xx-sampler-views-start-index.patch`: fd6_set_sampler_views read `views[i + start]`
   where the array holds the views from `start` on: any bind at a non-zero first slot read past the array (crash).
   A Mesa bug; worth sending upstream
+- `patches/mesa/0012-freedreno-a6xx-rg-debug-tex-state.patch`: debug only. With `RG_DEBUG=1`, every draw and dispatch
+  prints each stage's texture/sampler counts and the first seven words of each texture descriptor
+- Found on the way to fragment textures (both fixed in relish_gallium.c, not Mesa):
+  - `pipe_blend_state.max_rt` has to be the last color attachment: fd6_blend configures RTs 0..max_rt only, so
+    every attachment after the first was never written
+  - `nir_shader_gather_info` does not fill `textures_used` / `samplers_used` (each frontend does: GL's linker,
+    tgsi_to_nir, turnip). ir3 sets the stage's NTEX/NSAMP from `textures_used`; empty, a fragment shader's
+    getsize/getinfo/isam/sam all return 0 (compute ignores the count, so kernels worked). compile_nir now fills them
+    from the shader's texture instructions
 - `FD_DARWIN_STATS=1`: per-method call counts and time of the darwin backend, printed at exit
 - `tools/symbolize-profile.sh`: the kernel profiler's report (`kern.sweet_profile`) symbolized with the Mac's binary
 - `metal/` (Rust, `relish-metal`): the Metal-shaped API (Device, Library, ComputePipelineState, Buffer, CommandQueue,
@@ -95,13 +106,16 @@ two quads (constant and varying color) are pixel-exact on the a640, all 15 self-
   front-face winding, triangle fill mode, depth clamp, scissor, blend color, stencil reference, indexed draws.
   Vertex descriptors: fixed-function vertex fetch (gallium vertex elements from metal2vulkan's vertex input state,
   per-vertex and per-instance, strides static or per bind; buffers or setVertexBytes).
-  Next: indirect draws, more than one color attachment, then IOSurfaces and drawables
+  Up to 8 color attachments (each its own clear), textures and samplers in fragment functions, indirect draws
+  (plain and indexed; the GPU reads the arguments), MSAA (2/4-sample render targets, resolve at the end of the pass).
+  Next: IOSurface-backed textures and drawables, then the ObjC Metal frontend on relish-metal (sweetmtl=native)
 - `src/gallium/relish_gallium.{h,c}`: the C interface it drives (buffers, SPIR-V compute states, bindings, dispatch,
   buffer copy/fill, flush/fence), M3's lowering
 - `tools/m4/relish_metalbench.c` + `metal/src/bench.rs`: self-test (fill, saxpy with setBytes, reverse64, fillb, blit copy, blit fill,
   dispatch -> blit -> dispatch ordering in one command buffer, texture round trips per format and mip, array and 3D
   textures, texture copies, kernels that read(), write() and sample() textures, a cleared render pass, two quads drawn with a constant
-  and a varying color, blending, depth testing, culling, an indexed draw, a scissor, a vertex descriptor with instancing) and
+  and a varying color, blending, depth testing, culling, an indexed draw, a scissor, a vertex descriptor with instancing, two color
+  attachments with a sampled texture, indirect draws, 4x MSAA with resolve) and
   the metalbench loop; `patches/mesa/0007-relish-metalbench-target.patch` adds the target
 - `build-m4.sh`: kernels.air, the Rust library for arm64e (cargo +1.98.0 -Z build-std), and
   `out/relish-metalbench-release`

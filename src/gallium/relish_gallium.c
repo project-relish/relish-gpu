@@ -51,8 +51,25 @@ struct rg_device {
     * rasterizer states by their Metal settings (rg_set_raster) */
    void *velems;
    void *dsa_off;
-   void *rast[32];
+   void *rast[64];
+   /* the current render pass: its sample count (the rasterizer's multisample bit) and its resolves */
+   uint32_t pass_samples;
+   struct {
+      struct pipe_resource *src, *dst;
+      uint32_t src_level, src_slice, dst_level, dst_slice;
+   } resolve[8];
+   uint32_t nresolve;
 };
+
+/* RG_DEBUG, read once (several of its prints sit on per-draw paths) */
+static bool
+rg_debug(void)
+{
+   static int on = -1;
+   if (on < 0)
+      on = getenv("RG_DEBUG") != NULL;
+   return on;
+}
 
 static const mesa_shader_stage rg_stages[3] = {MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT, MESA_SHADER_COMPUTE};
 /* each gallium stage in dev->stages: st its mesa_shader_stage, si its index in rg_stages (and its RG_STAGE_x bit) */
@@ -426,6 +443,26 @@ compile_nir(rg_device *dev, mesa_shader_stage stage, const uint32_t *words, uint
       nir_assign_io_var_locations(nir, nir_var_shader_out);
    }
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+   /* gather_info leaves textures_used/samplers_used to the frontend (GL's linker, tgsi_to_nir, turnip). ir3 sizes
+    * the stage's texture/sampler count (SP_xS_CONFIG NTEX/NSAMP) from textures_used: left empty, a fragment
+    * shader's getsize/getinfo/isam/sam all read nothing (compute happened to work without it) */
+   BITSET_ZERO(nir->info.textures_used);
+   BITSET_ZERO(nir->info.textures_used_by_txf);
+   BITSET_ZERO(nir->info.samplers_used);
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            nir_tex_instr *t = nir_instr_as_tex(instr);
+            BITSET_SET(nir->info.textures_used, t->texture_index);
+            if (t->op == nir_texop_txf || t->op == nir_texop_txf_ms)
+               BITSET_SET(nir->info.textures_used_by_txf, t->texture_index);
+            if (nir_tex_instr_need_sampler(t))
+               BITSET_SET(nir->info.samplers_used, t->sampler_index);
+         }
+      }
+   }
    if (getenv("RG_PRINT_NIR"))
       nir_print_shader(nir, stdout);
    return nir;
@@ -590,7 +627,7 @@ rg_format_bytes(uint32_t f)
 
 rg_texture *
 rg_texture_create(rg_device *dev, uint32_t mtl_pixel_format, uint32_t type, uint32_t width, uint32_t height,
-                  uint32_t depth, uint32_t array_length, uint32_t mip_levels, uint32_t usage)
+                  uint32_t depth, uint32_t array_length, uint32_t mip_levels, uint32_t usage, uint32_t samples)
 {
    enum pipe_format pf = mtl_format(mtl_pixel_format);
    if (pf == PIPE_FORMAT_NONE || !width || !height)
@@ -604,12 +641,18 @@ rg_texture_create(rg_device *dev, uint32_t mtl_pixel_format, uint32_t type, uint
    templ.last_level = mip_levels ? mip_levels - 1 : 0;
    templ.target = type == RG_TEX_3D ? PIPE_TEXTURE_3D : type == RG_TEX_2D_ARRAY ? PIPE_TEXTURE_2D_ARRAY : PIPE_TEXTURE_2D;
    templ.usage = PIPE_USAGE_DEFAULT;
+   if (samples > 1) {
+      templ.nr_samples = samples;
+      templ.nr_storage_samples = samples;
+      templ.last_level = 0;
+   }
    templ.bind = PIPE_BIND_SAMPLER_VIEW;
    if (usage & RG_USAGE_SHADER_WRITE)
       templ.bind |= PIPE_BIND_SHADER_IMAGE;
    if (usage & RG_USAGE_RENDER_TARGET)
       templ.bind |= util_format_is_depth_or_stencil(pf) ? PIPE_BIND_DEPTH_STENCIL : PIPE_BIND_RENDER_TARGET;
-   if (!dev->screen->is_format_supported(dev->screen, pf, templ.target, 0, 0, templ.bind))
+   if (!dev->screen->is_format_supported(dev->screen, pf, templ.target, templ.nr_samples, templ.nr_storage_samples,
+                                         templ.bind))
       return NULL;
    rg_texture *tex = calloc(1, sizeof(*tex));
    tex->res = dev->screen->resource_create(dev->screen, &templ);
@@ -770,6 +813,10 @@ void
 rg_set_texture(rg_device *dev, uint32_t index, rg_texture *tex, int32_t level)
 {
    struct pipe_sampler_view *view = tex ? texture_view(dev, tex, level) : NULL;
+   if (rg_debug())
+      fprintf(stderr, "rg: set_texture stages 0x%x index %u view %p res %p fmt %u target %u level %d\n", dev->stages, index,
+              (void *)view, tex ? (void *)tex->res : NULL, view ? (unsigned)view->format : 0,
+              view ? (unsigned)view->target : 0, level);
    FOREACH_STAGE (dev, st, si)
       dev->ctx->set_sampler_views(dev->ctx, st, index, 1, 0, &view);
 }
@@ -778,6 +825,8 @@ void
 rg_set_sampler(rg_device *dev, uint32_t index, rg_sampler *smp)
 {
    void *cso = smp ? smp->cso : NULL;
+   if (rg_debug())
+      fprintf(stderr, "rg: set_sampler stages 0x%x index %u cso %p\n", dev->stages, index, cso);
    FOREACH_STAGE (dev, st, si)
       dev->ctx->bind_sampler_states(dev->ctx, st, index, 1, &cso);
 }
@@ -876,6 +925,8 @@ rg_render_state_create(rg_device *dev, const rg_render_desc *desc)
 {
    struct pipe_blend_state bs = {0};
    bs.independent_blend_enable = 1;
+   /* the last render target index: drivers (freedreno's fd6_blend) set up render targets 0..max_rt only */
+   bs.max_rt = desc->ncolor ? MIN2(desc->ncolor, 8) - 1 : 0;
    for (unsigned i = 0; i < MIN2(desc->ncolor, 8); i++) {
       const rg_blend_rt *rt = &desc->rt[i];
       bs.rt[i].colormask = rt->write_mask & 0xf; /* VK_COLOR_COMPONENT_R/G/B/A = 1/2/4/8, as PIPE_MASK_RGBA */
@@ -886,6 +937,12 @@ rg_render_state_create(rg_device *dev, const rg_render_desc *desc)
       bs.rt[i].alpha_func = pipe_blendop(rt->alpha_op);
       bs.rt[i].alpha_src_factor = pipe_blendfactor(rt->src_alpha);
       bs.rt[i].alpha_dst_factor = pipe_blendfactor(rt->dst_alpha);
+   }
+   if (rg_debug()) {
+      fprintf(stderr, "relish_gallium: blend state, %u color attachments:", desc->ncolor);
+      for (unsigned i = 0; i < MIN2(desc->ncolor, 8); i++)
+         fprintf(stderr, " [%u mask %x blend %u]", i, bs.rt[i].colormask, bs.rt[i].blend_enable);
+      fprintf(stderr, "\n");
    }
    rg_render_state *r = calloc(1, sizeof(*r));
    r->blend = dev->ctx->create_blend_state(dev->ctx, &bs);
@@ -991,7 +1048,8 @@ rg_set_blend_color(rg_device *dev, const float rgba[4])
 void
 rg_set_raster(rg_device *dev, uint32_t cull, uint32_t winding, uint32_t fill, uint32_t depth_clamp)
 {
-   unsigned key = (cull & 3) | (winding & 1) << 2 | (fill & 1) << 3 | (depth_clamp & 1) << 4;
+   unsigned ms = dev->pass_samples > 1;
+   unsigned key = (cull & 3) | (winding & 1) << 2 | (fill & 1) << 3 | (depth_clamp & 1) << 4 | ms << 5;
    if (!dev->rast[key]) {
       struct pipe_rasterizer_state rs = {0};
       /* Vulkan's conventions, which metal2vulkan's shaders follow: depth 0..1, upper-left origin, pixel centers at
@@ -1012,6 +1070,7 @@ rg_set_raster(rg_device *dev, uint32_t cull, uint32_t winding, uint32_t fill, ui
       rs.line_width = 1.0f;
       rs.point_quad_rasterization = 1;
       rs.scissor = 1; /* Metal always scissors (to the whole pass by default) */
+      rs.multisample = ms;
       dev->rast[key] = dev->ctx->create_rasterizer_state(dev->ctx, &rs);
    }
    dev->ctx->bind_rasterizer_state(dev->ctx, dev->rast[key]);
@@ -1057,20 +1116,47 @@ void
 rg_begin_render(rg_device *dev, const rg_pass_desc *p)
 {
    struct pipe_framebuffer_state fb = {0};
-   rg_texture *any = p->color ? p->color : p->depth;
-   uint32_t level = p->color ? p->color_level : p->depth_level;
+   rg_texture *any = p->depth;
+   uint32_t level = p->depth_level;
+   for (uint32_t i = 0; i < MIN2(p->ncolor, 8); i++) {
+      if (p->color[i].texture) {
+         any = p->color[i].texture;
+         level = p->color[i].level;
+         break;
+      }
+   }
    if (!any)
       return;
    fb.width = u_minify(any->res->width0, level);
    fb.height = u_minify(any->res->height0, level);
    fb.layers = 1;
-   fb.samples = 1;
-   if (p->color) {
-      fb.nr_cbufs = 1;
-      fill_surface(&fb.cbufs[0], p->color, p->color_level, p->color_slice);
+   fb.samples = MAX2(any->res->nr_samples, 1);
+   dev->pass_samples = fb.samples;
+   dev->nresolve = 0;
+   fb.nr_cbufs = MIN2(p->ncolor, 8);
+   for (uint32_t i = 0; i < fb.nr_cbufs; i++) {
+      const rg_pass_color *c = &p->color[i];
+      if (!c->texture)
+         continue;
+      fill_surface(&fb.cbufs[i], c->texture, c->level, c->slice);
+      if (c->resolve) {
+         unsigned n = dev->nresolve++;
+         dev->resolve[n].src = c->texture->res;
+         dev->resolve[n].dst = c->resolve->res;
+         dev->resolve[n].src_level = c->level;
+         dev->resolve[n].src_slice = c->slice;
+         dev->resolve[n].dst_level = c->resolve_level;
+         dev->resolve[n].dst_slice = c->resolve_slice;
+      }
    }
    if (p->depth)
       fill_surface(&fb.zsbuf, p->depth, p->depth_level, p->depth_slice);
+   if (rg_debug()) {
+      fprintf(stderr, "relish_gallium: pass %ux%u, %u samples, %u color:", fb.width, fb.height, fb.samples, fb.nr_cbufs);
+      for (unsigned i = 0; i < fb.nr_cbufs; i++)
+         fprintf(stderr, " [%u %s]", i, fb.cbufs[i].texture ? util_format_short_name(fb.cbufs[i].format) : "none");
+      fprintf(stderr, "%s\n", p->depth ? " +depth" : "");
+   }
    dev->ctx->set_framebuffer_state(dev->ctx, &fb);
    dev->ctx->set_sample_mask(dev->ctx, ~0u);
    dev->ctx->set_min_samples(dev->ctx, 1);
@@ -1081,19 +1167,50 @@ rg_begin_render(rg_device *dev, const rg_pass_desc *p)
    rg_set_scissor(dev, 0, 0, fb.width, fb.height);
    rg_set_raster(dev, 0, 0, 0, 0);
    rg_bind_dsa(dev, NULL);
-   unsigned buffers = 0;
-   union pipe_color_union c = {0};
-   if (p->color && p->color_clear) {
-      buffers |= PIPE_CLEAR_COLOR0;
-      for (unsigned i = 0; i < 4; i++)
-         c.f[i] = (float)p->clear_color[i];
+   /* each color attachment its own clear color: one clear per attachment */
+   for (uint32_t i = 0; i < fb.nr_cbufs; i++) {
+      const rg_pass_color *c = &p->color[i];
+      if (!c->texture || !c->clear)
+         continue;
+      union pipe_color_union col;
+      for (unsigned k = 0; k < 4; k++)
+         col.f[k] = (float)c->clear_color[k];
+      dev->ctx->clear(dev->ctx, PIPE_CLEAR_COLOR0 << i, 0xf, 0, NULL, &col, 0.0, 0);
    }
+   unsigned buffers = 0;
    if (p->depth && p->depth_clear && util_format_has_depth(util_format_description(p->depth->res->format)))
       buffers |= PIPE_CLEAR_DEPTH;
    if (p->depth && p->stencil_clear && util_format_has_stencil(util_format_description(p->depth->res->format)))
       buffers |= PIPE_CLEAR_STENCIL;
-   if (buffers)
-      dev->ctx->clear(dev->ctx, buffers, 0xf, 0xff, NULL, &c, p->clear_depth, p->clear_stencil & 0xff);
+   if (buffers) {
+      union pipe_color_union none = {0};
+      dev->ctx->clear(dev->ctx, buffers, 0, 0xff, NULL, &none, p->clear_depth, p->clear_stencil & 0xff);
+   }
+}
+
+void
+rg_end_render(rg_device *dev)
+{
+   for (uint32_t i = 0; i < dev->nresolve; i++) {
+      struct pipe_blit_info b;
+      memset(&b, 0, sizeof(b));
+      struct pipe_resource *src = dev->resolve[i].src, *dst = dev->resolve[i].dst;
+      b.src.resource = src;
+      b.src.level = dev->resolve[i].src_level;
+      b.src.format = src->format;
+      u_box_3d(0, 0, dev->resolve[i].src_slice, u_minify(src->width0, b.src.level), u_minify(src->height0, b.src.level),
+               1, &b.src.box);
+      b.dst.resource = dst;
+      b.dst.level = dev->resolve[i].dst_level;
+      b.dst.format = dst->format;
+      u_box_3d(0, 0, dev->resolve[i].dst_slice, u_minify(dst->width0, b.dst.level), u_minify(dst->height0, b.dst.level),
+               1, &b.dst.box);
+      b.mask = PIPE_MASK_RGBA;
+      b.filter = PIPE_TEX_FILTER_NEAREST;
+      dev->ctx->blit(dev->ctx, &b);
+   }
+   dev->nresolve = 0;
+   dev->pass_samples = 1;
 }
 
 /* VkFormat -> pipe_format, for vertex attributes */
@@ -1248,7 +1365,32 @@ rg_draw(rg_device *dev, uint32_t mode, uint32_t first_vertex, uint32_t vertex_co
    info.instance_count = instance_count;
    info.start_instance = base_instance;
    struct pipe_draw_start_count_bias draw = {.start = first_vertex, .count = vertex_count, .index_bias = 0};
+   if (rg_debug())
+      fprintf(stderr, "rg: draw mode %u first %u count %u instances %u stages 0x%x\n", mode, first_vertex, vertex_count,
+              instance_count, dev->stages);
    dev->ctx->draw_vbo(dev->ctx, &info, 0, NULL, &draw, 1);
+}
+
+void
+rg_draw_indirect(rg_device *dev, uint32_t mode, rg_buffer *args, uint64_t offset, uint32_t draw_count, uint32_t stride,
+                 rg_buffer *indices, uint32_t index_size)
+{
+   if (mode >= ARRAY_SIZE(rg_prims) || !draw_count || (indices && index_size != 2 && index_size != 4))
+      return;
+   struct pipe_draw_info info = {0};
+   info.mode = rg_prims[mode];
+   if (indices) {
+      info.index_size = index_size;
+      info.index.resource = indices->res;
+      info.max_index = ~0u;
+   }
+   struct pipe_draw_indirect_info ind = {0};
+   ind.buffer = args->res;
+   ind.offset = (unsigned)offset;
+   ind.stride = stride;
+   ind.draw_count = draw_count;
+   struct pipe_draw_start_count_bias draw = {0};
+   dev->ctx->draw_vbo(dev->ctx, &info, 0, &ind, &draw, 1);
 }
 
 void

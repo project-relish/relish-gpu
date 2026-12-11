@@ -31,7 +31,7 @@
       DONE 2026-12-11 (fill, saxpy, reverse64: PASS).
 - M4  [compute + buffer blits running 2026-12-11; textures with M5] Metal state tracker, compute + blit: MTLDevice/queue/command buffer/compute + blit encoders/buffers/textures
       on pipe_context. Test tool runs Metal compute programs on it.
-- M5  Render: render pipelines (vertex/fragment AIR -> NIR), render encoders, IOSurface textures, drawables.
+- M5  [render encoder passing 2026-12-11: pipelines, blending, depth/stencil, MRT, FS textures, indirect, MSAA; IOSurface + drawables next] Render: render pipelines (vertex/fragment AIR -> NIR), render encoders, IOSurface textures, drawables.
       Plug into NativeAdrenoMetal's frontend behind a switch (sweetmtl=native) so WindowServer can try it.
 - M6  Argument buffers, heaps, events/fences, indirect commands, tessellation as needed; iOS apps and games.
 

@@ -19,7 +19,7 @@ typedef struct rg_fence rg_fence;
 typedef struct rg_texture rg_texture;
 
 /* Texture types (MTLTextureType subset) */
-enum rg_texture_type { RG_TEX_2D = 0, RG_TEX_2D_ARRAY = 1, RG_TEX_3D = 2 };
+enum rg_texture_type { RG_TEX_2D = 0, RG_TEX_2D_ARRAY = 1, RG_TEX_3D = 2, RG_TEX_2D_MS = 3 };
 /* Usage bits (MTLTextureUsage) */
 enum { RG_USAGE_SHADER_READ = 1, RG_USAGE_SHADER_WRITE = 2, RG_USAGE_RENDER_TARGET = 4 };
 
@@ -89,7 +89,8 @@ void rg_dispatch(rg_device *dev, const uint32_t groups[3], const uint32_t block[
  * pixel). Contents go in and out through gallium transfers, which wait for the GPU work that uses the texture. */
 uint32_t rg_format_bytes(uint32_t mtl_pixel_format); /* 0: not supported */
 rg_texture *rg_texture_create(rg_device *dev, uint32_t mtl_pixel_format, uint32_t type, uint32_t width, uint32_t height,
-                              uint32_t depth, uint32_t array_length, uint32_t mip_levels, uint32_t usage);
+                              uint32_t depth, uint32_t array_length, uint32_t mip_levels, uint32_t usage,
+                              uint32_t samples);
 void rg_texture_destroy(rg_device *dev, rg_texture *tex);
 void rg_texture_replace(rg_device *dev, rg_texture *tex, uint32_t level, uint32_t slice, const uint32_t origin[3],
                         const uint32_t size[3], const void *bytes, uint32_t bytes_per_row, uint32_t bytes_per_image);
@@ -162,16 +163,24 @@ void rg_set_raster(rg_device *dev, uint32_t cull, uint32_t winding, uint32_t fil
 
 /* A render pass: one color attachment (may be NULL), an optional depth/stencil attachment; each cleared or not.
  * Sets the viewport and scissor to the whole pass and the default rasterizer and depth/stencil state. */
-typedef struct rg_pass_desc {
-   rg_texture *color;
-   uint32_t color_level, color_slice, color_clear;
+typedef struct rg_pass_color {
+   rg_texture *texture; /* NULL: no attachment at this index */
+   uint32_t level, slice, clear;
    double clear_color[4];
+   rg_texture *resolve; /* multisample resolve target (MTLStoreActionMultisampleResolve), or NULL */
+   uint32_t resolve_level, resolve_slice;
+} rg_pass_color;
+typedef struct rg_pass_desc {
+   uint32_t ncolor;
+   rg_pass_color color[8];
    rg_texture *depth;
    uint32_t depth_level, depth_slice, depth_clear, stencil_clear;
    double clear_depth;
    uint32_t clear_stencil;
 } rg_pass_desc;
 void rg_begin_render(rg_device *dev, const rg_pass_desc *pass);
+/* the end of the pass: multisample resolves */
+void rg_end_render(rg_device *dev);
 /* MTLViewport (origin top-left, y down; Metal's clip space is y up, which this flips) */
 void rg_set_viewport(rg_device *dev, double x, double y, double w, double h, double znear, double zfar);
 /* MTLScissorRect */
@@ -201,6 +210,10 @@ void rg_bind_render(rg_device *dev, rg_shader *vs, rg_shader *fs, rg_render_stat
 /* mode: VkPrimitiveTopology */
 void rg_draw(rg_device *dev, uint32_t mode, uint32_t first_vertex, uint32_t vertex_count, uint32_t instance_count,
              uint32_t base_instance);
+/* draws whose arguments the GPU reads (MTLDrawPrimitivesIndirectArguments / MTLDrawIndexedPrimitivesIndirectArguments
+ * layouts); indices NULL for the non-indexed form */
+void rg_draw_indirect(rg_device *dev, uint32_t mode, rg_buffer *args, uint64_t offset, uint32_t draw_count, uint32_t stride,
+                      rg_buffer *indices, uint32_t index_size);
 /* index_size 2 or 4; first_index counts indices from the buffer's start */
 void rg_draw_indexed(rg_device *dev, uint32_t mode, rg_buffer *indices, uint32_t index_size, uint32_t first_index,
                      uint32_t index_count, int32_t base_vertex, uint32_t instance_count, uint32_t base_instance);
