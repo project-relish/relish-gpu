@@ -1,0 +1,71 @@
+//! The C side: src/gallium/relish_gallium.h, linked into the final executable from the Mesa build.
+#![allow(non_camel_case_types)]
+use std::ffi::c_char;
+use std::ffi::c_void;
+
+#[repr(C)]
+pub struct rg_device {
+    _p: [u8; 0],
+}
+#[repr(C)]
+pub struct rg_buffer {
+    _p: [u8; 0],
+}
+#[repr(C)]
+pub struct rg_compute {
+    _p: [u8; 0],
+}
+#[repr(C)]
+pub struct rg_fence {
+    _p: [u8; 0],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct rg_binding {
+    pub set: u32,
+    pub binding: u32,
+    pub index: u32,
+    pub uniform: bool,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct rg_spec {
+    pub id: u32,
+    pub size: u32,
+    pub value: u64,
+}
+
+extern "C" {
+    pub fn rg_device_create() -> *mut rg_device;
+    pub fn rg_device_destroy(dev: *mut rg_device);
+    pub fn rg_device_name(dev: *mut rg_device) -> *const c_char;
+
+    pub fn rg_buffer_create(dev: *mut rg_device, size: u64) -> *mut rg_buffer;
+    pub fn rg_buffer_contents(buf: *mut rg_buffer) -> *mut c_void;
+    pub fn rg_buffer_destroy(dev: *mut rg_device, buf: *mut rg_buffer);
+
+    pub fn rg_compute_create(
+        dev: *mut rg_device,
+        words: *const u32,
+        nwords: u32,
+        entry: *const c_char,
+        spec: *const rg_spec,
+        nspec: u32,
+        bindings: *const rg_binding,
+        nbindings: u32,
+    ) -> *mut rg_compute;
+    pub fn rg_compute_block(cs: *mut rg_compute, block: *mut u32);
+    pub fn rg_compute_destroy(dev: *mut rg_device, cs: *mut rg_compute);
+
+    pub fn rg_bind_compute(dev: *mut rg_device, cs: *mut rg_compute);
+    pub fn rg_set_ssbo(dev: *mut rg_device, index: u32, buf: *mut rg_buffer, offset: u64, size: u64, writable: bool);
+    pub fn rg_set_cbuf(dev: *mut rg_device, index: u32, buf: *mut rg_buffer, offset: u64, size: u64);
+    pub fn rg_set_cbuf_bytes(dev: *mut rg_device, index: u32, bytes: *const c_void, size: u32);
+    pub fn rg_dispatch(dev: *mut rg_device, groups: *const u32, block: *const u32);
+
+    pub fn rg_flush(dev: *mut rg_device) -> *mut rg_fence;
+    pub fn rg_fence_wait(dev: *mut rg_device, fence: *mut rg_fence, timeout_ns: u64) -> bool;
+    pub fn rg_fence_destroy(dev: *mut rg_device, fence: *mut rg_fence);
+}

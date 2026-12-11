@@ -21,3 +21,9 @@ kernel void reverse64(device uint *data [[buffer(0)]], uint lid [[thread_positio
     threadgroup_barrier(mem_flags::mem_threadgroup);
     data[gid * 64 + lid] = tmp[63 - lid];
 }
+
+// M4: metalbench's kernel (a setBytes constant), for relish-metalbench parity
+kernel void fillb(device uint *out [[buffer(0)]], constant uint &base [[buffer(1)]], uint id [[thread_position_in_grid]])
+{
+    out[id] = base + id;
+}

@@ -1,0 +1,23 @@
+diff -ruN a/src/gallium/targets/relish/meson.build b/src/gallium/targets/relish/meson.build
+--- a/src/gallium/targets/relish/meson.build	2026-12-11 09:22:44.104003407 +0000
++++ b/src/gallium/targets/relish/meson.build	2026-12-11 09:22:44.106003407 +0000
+@@ -29,3 +29,19 @@
+   dependencies : [driver_freedreno, idep_nir, idep_vtn, idep_mesautil, dep_thread],
+   install : false,
+ )
++
++# M4: the Metal frontend (relish-gpu/metal, Rust, built for arm64e by build-m4.sh into librelish_metal.a here) on
++# src/gallium/relish_gallium.c: its self-test and the metalbench loop
++relish_fs = import('fs')
++if relish_fs.exists('librelish_metal.a')
++  relish_metalbench = executable(
++    'relish-metalbench',
++    ['relish_metalbench.c', 'relish_gallium.c', 'relish_renderonly.c'],
++    include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_gallium_drivers, inc_freedreno],
++    link_with : [libgallium],
++    link_args : [meson.current_source_dir() / 'librelish_metal.a', '-liconv'],
++    link_depends : files('librelish_metal.a'),
++    dependencies : [driver_freedreno, idep_nir, idep_vtn, idep_mesautil, dep_thread],
++    install : false,
++  )
++endif

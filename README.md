@@ -14,7 +14,11 @@ NativeAdreno (ABI 2), allocates/maps/places BOs and submits; the CP wrote 16/16 
 **M2 passed 2026-12-11**: gallium freedreno (FD640) on the darwin backend; a NIR compute shader compiled by ir3 wrote
 4096/4096 values (15.4 ms including the first compile).
 **M3 passed 2026-12-11**: real Metal kernels (fill, saxpy with a `constant` argument, reverse64 with threadgroup memory and
-a barrier) translated by metal2vulkan, through spirv_to_nir and gallium freedreno: 4096/4096 each. Next: M4.
+a barrier) translated by metal2vulkan, through spirv_to_nir and gallium freedreno: 4096/4096 each.
+**M4 compute frontend running 2026-12-11**: `relish-metal` (Rust) on gallium passes its self-test, and against today's stack
+(metalbench) on the same loop: 100 dispatches per command buffer 17.8 µs encode / 46 µs commit / 39,833 dispatches/s
+(was 60.7 / 637 / 12,449, 3.2×); 1 per command buffer 82.6 µs encode / 46 µs commit / 39 µs wait / 5,782/s (was
+158 / 288 / 268 / 1,175, 4.9×). Next: blit encoder, then freedreno's per-batch cost (most of the 1-per-buffer encode).
 
 ## M1: freedreno's drm layer on Darwin
 
@@ -48,3 +52,22 @@ fine in userland, and the driver as a whole is then LGPL-3.0 if we link it. Noth
 - `tools/m3run.c` (on the phone): spirv_to_nir, Vulkan set/binding -> gallium SSBO/constant-buffer slots, push constants
   -> constant buffer 0, ir3, launch_grid, checks every expected buffer
 - `build-m3.sh`: all of the above; `patches/mesa/0004-relish-m3run-target.patch` adds the m3run target
+
+## M4: the Metal frontend on gallium (compute running; blit next)
+
+- `tools/m4/metalbench.m` (`build-metalbench.sh`): today's stack through the system Metal API, the baseline
+- `tools/m4/galliumbench.c`: the same loop straight on gallium, the floor (`GB_DEDUPE=1`: state bound once)
+- `patches/mesa/0006-util-futex-darwin-os_sync.patch`: futexes on Darwin (os_sync_wait_on_address), so Mesa's
+  mutexes and fences stop going through pthread
+- `FD_DARWIN_STATS=1`: per-method call counts and time of the darwin backend, printed at exit
+- `tools/symbolize-profile.sh`: the kernel profiler's report (`kern.sweet_profile`) symbolized with the Mac's binary
+- `metal/` (Rust, `relish-metal`): the Metal-shaped API (Device, Library, ComputePipelineState, Buffer, CommandQueue,
+  CommandBuffer, ComputeCommandEncoder) on metal2vulkan's translator and binder. Plans memoized per binding shape,
+  one gallium compute state per specialization, the last instantiation reused while nothing it reads changed, only
+  changed bindings sent to gallium
+- `src/gallium/relish_gallium.{h,c}`: the C interface it drives (buffers, SPIR-V compute states, bindings, dispatch,
+  flush/fence), M3's lowering
+- `tools/m4/relish_metalbench.c` + `metal/src/bench.rs`: self-test (fill, saxpy with setBytes, reverse64, fillb) and
+  the metalbench loop; `patches/mesa/0007-relish-metalbench-target.patch` adds the target
+- `build-m4.sh`: kernels.air, the Rust library for arm64e (cargo +1.98.0 -Z build-std), and
+  `out/relish-metalbench-release`

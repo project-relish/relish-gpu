@@ -58,10 +58,19 @@ mkdir -p "$TREE/src/freedreno/drm/darwin/compat" "$TREE/src/gallium/targets/reli
 cp "$here"/src/freedreno/drm/darwin/*.c "$here"/src/freedreno/drm/darwin/*.h "$TREE/src/freedreno/drm/darwin/"
 cp "$here"/src/freedreno/drm/darwin/compat/*.h "$TREE/src/freedreno/drm/darwin/compat/"
 cp "$here/tools/m2test.c" "$here/tools/m3run.c" "$here/tools/m4/galliumbench.c" "$here/tools/relish_renderonly.c" "$TREE/src/gallium/targets/relish/"
+cp "$here/src/gallium/relish_gallium.c" "$here/src/gallium/relish_gallium.h" "$here/tools/m4/relish_metalbench.c" "$TREE/src/gallium/targets/relish/"
+# the Rust Metal frontend (build-m4.sh puts it in out/): copied only when changed, so ninja relinks only then
+if [ -f "$OUT/librelish_metal.a" ] && ! cmp -s "$OUT/librelish_metal.a" "$TREE/src/gallium/targets/relish/librelish_metal.a"; then
+	cp "$OUT/librelish_metal.a" "$TREE/src/gallium/targets/relish/"
+fi
 
 # a configured build that found Apple's old bison (before TOOLS was in PATH) is set up again
 if [ -f "$BUILD/build.ninja" ] && grep -q "/usr/bin/bison " "$BUILD/build.ninja"; then
 	rm -f "$BUILD/build.ninja"
+fi
+if [ -f "$BUILD/build.ninja" ] && [ -f "$TREE/src/gallium/targets/relish/librelish_metal.a" ] && ! grep -q relish-metalbench "$BUILD/build.ninja"; then
+	echo "== meson reconfigure (relish-metal library is new)"
+	"$MESON" setup --reconfigure "$BUILD" "$TREE" >/dev/null
 fi
 if [ ! -f "$BUILD/build.ninja" ]; then
 	echo "== meson setup $BUILD"
