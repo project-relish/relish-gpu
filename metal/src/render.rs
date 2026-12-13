@@ -11,7 +11,7 @@ use metal2vulkan::bind::{
     BindShape, BindState, BindingPlan, BoundBuffer, BoundSampler, BoundTexture, DrawCall, IndexBufferRef, IndirectRef,
     StageTable,
 };
-use metal2vulkan::cache::SpecializationKey;
+use metal2vulkan::cache::{SpecializationKey, VariantKey};
 use metal2vulkan::pipeline::{
     ColorAttachmentDescriptor, FunctionDescriptor, RenderPipeline as M2vRenderPipeline,
     RenderPipelineDescriptor as M2vRenderPipelineDescriptor, Stage, StageSource, VertexAttributeDescriptor,
@@ -96,8 +96,12 @@ pub struct RenderPipelineDescriptor {
     pub sample_count: u32,
 }
 
-struct Shaders {
-    dev: Rc<DeviceInner>,
+/// A render pipeline's compiled gallium shaders. Shared device-wide (DeviceInner::shaders) by every pipeline with the
+/// same SPIR-V, entry points, specialization and bindings: WindowServer makes a new pipeline object for the same
+/// functions again and again, and one fragment shader (395443 words of SPIR-V) cost ~2.6 s to create and ~12 s of
+/// ir3 at its first draw each time (2026-12-11: a stall of 12-64 s every ~15 s for minutes after boot).
+pub(crate) struct Shaders {
+    dev: *mut rg_device,
     vs: *mut rg_shader,
     fs: *mut rg_shader,
 }
@@ -105,10 +109,33 @@ struct Shaders {
 impl Drop for Shaders {
     fn drop(&mut self) {
         unsafe {
-            rg_shader_destroy(self.dev.raw, self.vs);
-            rg_shader_destroy(self.dev.raw, self.fs);
+            rg_shader_destroy(self.dev, self.vs);
+            rg_shader_destroy(self.dev, self.fs);
         }
     }
+}
+
+/// The device-wide key of a set of shaders: everything rg_shader_create is given.
+fn shaders_key(vertex: &StageCode, fragment: Option<&StageCode>, values: &[rg_spec], bindings: &[rg_binding]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for code in std::iter::once(Some(vertex)).chain(std::iter::once(fragment)) {
+        match code {
+            Some(c) => {
+                c.spirv.len().hash(&mut h);
+                c.spirv.hash(&mut h);
+                c.entry.hash(&mut h);
+            }
+            None => 0usize.hash(&mut h),
+        }
+    }
+    for v in values {
+        (v.id, v.size, v.value).hash(&mut h);
+    }
+    for b in bindings {
+        (b.set, b.binding, b.index, b.uniform, b.kind).hash(&mut h);
+    }
+    h.finish()
 }
 
 struct RenderPlan {
@@ -133,11 +160,21 @@ struct RenderInner {
     plans: RefCell<HashMap<BindShape, Rc<RenderPlan>>>,
     /// vertex element states by the bindings' strides (a per-bind stride makes one per stride set)
     velems: RefCell<HashMap<Vec<u32>, *mut rg_velems>>,
+    /// metal2vulkan's description of the pipeline, for compiling its variants
+    desc: M2vRenderPipelineDescriptor,
+    /// the variant this pipeline was compiled under (empty: the pipeline as created)
+    variant: VariantKey,
+    /// the variants a binding shape asked for (BindingPlan::variant), compiled on first need
+    variants: RefCell<Vec<(VariantKey, RenderPipelineState)>>,
+    /// per binding shape: the variant to draw with, or none (this pipeline)
+    variant_of: RefCell<HashMap<BindShape, Option<RenderPipelineState>>>,
 }
 
 impl Drop for RenderInner {
     fn drop(&mut self) {
         self.plans.borrow_mut().clear();
+        self.variant_of.borrow_mut().clear();
+        self.variants.borrow_mut().clear();
         for (_, v) in self.velems.borrow_mut().drain() {
             unsafe { rg_velems_destroy(self.dev.raw, v) };
         }
@@ -148,6 +185,13 @@ impl Drop for RenderInner {
 /// MTLRenderPipelineState
 #[derive(Clone)]
 pub struct RenderPipelineState(Rc<RenderInner>);
+
+impl RenderPipelineState {
+    /// The address that names this pipeline in the debug log.
+    pub fn id(&self) -> u64 {
+        Rc::as_ptr(&self.0) as u64
+    }
+}
 
 impl Device {
     /// `newRenderPipelineStateWithDescriptor:`
@@ -200,7 +244,17 @@ impl Device {
         if let Some(f) = desc.stencil_format {
             d.stencil_format = Some(mtl::PixelFormat::try_from(f)?);
         }
-        let pipeline = self.0.m2v.compile_render_pipeline(&d, &Budget::standard())?;
+        self.build_render(d, VariantKey::new())
+    }
+
+    /// A render pipeline from metal2vulkan's description, as created (an empty variant) or under the variant a binding
+    /// shape asked for.
+    fn build_render(&self, d: M2vRenderPipelineDescriptor, variant: VariantKey) -> Result<RenderPipelineState> {
+        let pipeline = if variant.is_empty() {
+            self.0.m2v.compile_render_pipeline(&d, &Budget::standard())?
+        } else {
+            self.0.m2v.compile_render_variant(&d, &variant, &Budget::standard())?
+        };
         let code = |stage: vk::ShaderStage| -> Result<Option<StageCode>> {
             match pipeline.stages.iter().find(|s| s.stage == stage) {
                 Some(s) => Ok(Some(StageCode { spirv: s.spirv.to_vec(), entry: CString::new(s.entry_point.to_string())? })),
@@ -242,6 +296,10 @@ impl Device {
             state,
             plans: RefCell::new(HashMap::new()),
             velems: RefCell::new(HashMap::new()),
+            desc: d,
+            variant,
+            variants: RefCell::new(Vec::new()),
+            variant_of: RefCell::new(HashMap::new()),
         })))
     }
 }
@@ -282,15 +340,65 @@ impl RenderPipelineState {
         Ok(v)
     }
 
+    /// The variant of this pipeline a binding shape needs (`BindingPlan::variant`; a swizzled storage texture, a
+    /// pixel-coordinate sampler, a vertex buffer the shader must pull, ...), compiled on first need; None when the
+    /// pipeline as created serves it. Refused before, and the command buffer with it (com.apple.dock.extra, 2026-12-12).
+    fn variant_for(&self, shape: &BindShape) -> Result<Option<RenderPipelineState>> {
+        if let Some(v) = self.0.variant_of.borrow().get(shape) {
+            return Ok(v.clone());
+        }
+        let plan = self.0.pipeline.plan(&self.0.dev.m2v, shape)?;
+        let out = if plan.variant.is_empty() || plan.variant == self.0.variant {
+            None
+        } else {
+            let found = self.0.variants.borrow().iter().find(|(k, _)| *k == plan.variant).map(|(_, p)| p.clone());
+            Some(match found {
+                Some(p) => p,
+                None => {
+                    let t = crate::nmb::debug_clock();
+                    let p = Device(self.0.dev.clone()).build_render(self.0.desc.clone(), plan.variant.clone())?;
+                    crate::nmb::slow_note(&format!(
+                        "render pipeline variant compiled in {:.0} ms: {:?}",
+                        crate::nmb::ms_since(t),
+                        plan.variant
+                    ));
+                    self.0.variants.borrow_mut().push((plan.variant.clone(), p.clone()));
+                    p
+                }
+            })
+        };
+        self.0.variant_of.borrow_mut().insert(shape.clone(), out.clone());
+        Ok(out)
+    }
+
     fn plan_for(&self, shape: &BindShape) -> Result<Rc<RenderPlan>> {
         if let Some(p) = self.0.plans.borrow().get(shape) {
             return Ok(p.clone());
         }
+        let t = crate::nmb::debug_clock();
         let plan = self.0.pipeline.plan(&self.0.dev.m2v, shape)?;
-        if !plan.variant.is_empty() {
-            return Err("this binding shape needs a render pipeline variant (not handled yet)".into());
+        let ms = crate::nmb::ms_since(t);
+        if ms > 20.0 {
+            crate::nmb::slow_note(&format!("binding plan (metal2vulkan) {ms:.0} ms"));
         }
-        let (bindings, sources) = plan_bindings(&plan)?;
+        if !plan.variant.is_empty() && plan.variant != self.0.variant {
+            return Err("this binding shape needs another render pipeline variant than the one it was given".into());
+        }
+        let (dev, sets) = (&self.0.dev, &self.0.pipeline.layout.sets);
+        let (bindings, sources) = plan_bindings(
+            &plan,
+            &|set, binding| crate::layout_fixed_sampler(dev, sets, set, binding),
+            &|n| crate::neutral_texture(dev, n),
+        )?;
+        // RELISH_NMB_BINDINGS=1 (relish-replay): the plan's gallium slots, one line each
+        if bindings_trace() {
+            for (b, (stage, src)) in bindings.iter().zip(sources.iter()) {
+                crate::nmb::note(&format!(
+                    "binding set {} binding {}: {stage:?} {src:?} -> kind {} uniform {} index {}",
+                    b.set, b.binding, b.kind, b.uniform, b.index
+                ));
+            }
+        }
         let entry = Rc::new(RenderPlan { plan, bindings, sources, shaders: RefCell::new(HashMap::new()) });
         self.0.plans.borrow_mut().insert(shape.clone(), entry.clone());
         Ok(entry)
@@ -309,6 +417,11 @@ impl RenderPipelineState {
             values.push(rg_spec { id: e.constant_id, size: e.size, value: u64::from_le_bytes(v) });
         }
         let dev = &self.0.dev;
+        let key = shaders_key(&self.0.vertex, self.0.fragment.as_ref(), &values, &plan.bindings);
+        if let Some(s) = dev.shaders.borrow().get(&key) {
+            plan.shaders.borrow_mut().insert(spec.clone(), s.clone());
+            return Ok(s.clone());
+        }
         let make = |stage: u32, code: &StageCode| unsafe {
             rg_shader_create(
                 dev.raw,
@@ -322,16 +435,74 @@ impl RenderPipelineState {
                 plan.bindings.len() as u32,
             )
         };
-        let vs = make(0, &self.0.vertex);
-        let fs = match &self.0.fragment {
-            Some(f) => make(1, f),
-            None => std::ptr::null_mut(),
+        // a shader this large is worth looking at (debug): its SPIR-V to /tmp/relish-spirv-WORDS-{vs,fs}.spv once
+        if crate::nmb::debug_clock().is_some() {
+            if let Some(f) = self.0.fragment.as_ref().filter(|f| f.spirv.len() > 100_000) {
+                let base = format!("/tmp/relish-spirv-{}", f.spirv.len());
+                if !std::path::Path::new(&format!("{base}-fs.spv")).exists() {
+                    let list: Vec<String> = plan
+                        .bindings
+                        .iter()
+                        .map(|b| format!("{}.{}->{}{}{}", b.set, b.binding, ["buf", "tex", "smp", "img"].get(b.kind as usize).unwrap_or(&"?"), b.index, if b.uniform { "u" } else { "" }))
+                        .collect();
+                    crate::nmb::slow_note(&format!("big shader {} words: bindings {}", f.spirv.len(), list.join(" ")));
+                    let bytes = |w: &[u32]| w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+                    let _ = std::fs::write(format!("{base}-fs.spv"), bytes(&f.spirv));
+                    let _ = std::fs::write(format!("{base}-vs.spv"), bytes(&self.0.vertex.spirv));
+                }
+            }
+        }
+        let t = crate::nmb::debug_clock();
+        // with a fragment shader the two are compiled together and linked (rg_shaders_create_linked): compiled alone,
+        // a fragment input the vertex shader leaves undefined read stale varying slots, a different picture each draw
+        let (vs, fs) = match &self.0.fragment {
+            Some(f) => {
+                let (mut vs, mut fs) = (std::ptr::null_mut(), std::ptr::null_mut());
+                let v = &self.0.vertex;
+                unsafe {
+                    rg_shaders_create_linked(
+                        dev.raw,
+                        v.spirv.as_ptr(),
+                        v.spirv.len() as u32,
+                        v.entry.as_ptr(),
+                        f.spirv.as_ptr(),
+                        f.spirv.len() as u32,
+                        f.entry.as_ptr(),
+                        values.as_ptr(),
+                        values.len() as u32,
+                        plan.bindings.as_ptr(),
+                        plan.bindings.len() as u32,
+                        &mut vs,
+                        &mut fs,
+                    )
+                };
+                (vs, fs)
+            }
+            None => (make(0, &self.0.vertex), std::ptr::null_mut()),
         };
-        let shaders = Rc::new(Shaders { dev: dev.clone(), vs, fs });
+        let ms = crate::nmb::ms_since(t);
+        if ms > 20.0 {
+            crate::nmb::slow_note(&format!(
+                "shader compile (spirv_to_nir + ir3) {ms:.0} ms: {} + {} words of SPIR-V ({} / {})",
+                self.0.vertex.spirv.len(),
+                self.0.fragment.as_ref().map_or(0, |f| f.spirv.len()),
+                self.0.vertex.entry.to_string_lossy(),
+                self.0.fragment.as_ref().map_or("-".into(), |f| f.entry.to_string_lossy())
+            ));
+        }
+        let shaders = Rc::new(Shaders { dev: dev.raw, vs, fs });
         if vs.is_null() || (self.0.fragment.is_some() && fs.is_null()) {
             return Err("gallium could not compile the render pipeline's shaders (spirv_to_nir / ir3)".into());
         }
         plan.shaders.borrow_mut().insert(spec.clone(), shaders.clone());
+        {
+            let mut cache = dev.shaders.borrow_mut();
+            if cache.len() >= 512 {
+                // the ones no pipeline holds any more go first
+                cache.retain(|_, s| Rc::strong_count(s) > 1);
+            }
+            cache.insert(key, shaders.clone());
+        }
         Ok(shaders)
     }
 }
@@ -489,8 +660,8 @@ enum RBound {
 pub struct RenderCommandEncoder<'a> {
     cb: &'a mut CommandBuffer,
     pso: Option<RenderPipelineState>,
-    vertex: StageTable,
-    fragment: StageTable,
+    /// both stages' binding tables, as the binder reads them (kept here, so a draw neither copies nor moves them)
+    bind: BindState,
     buffers: BTreeMap<(Stage, u32), RBound>,
     textures: BTreeMap<(Stage, u32), Texture>,
     samplers: BTreeMap<(Stage, u32), SamplerState>,
@@ -500,12 +671,61 @@ pub struct RenderCommandEncoder<'a> {
     dss: Option<DepthStencilState>,
     /// the argument buffer of the indirect draw being recorded
     pending_indirect: Option<Buffer>,
+    /// what this encoder last gave gallium, so a draw sends only what changed (each set makes freedreno rebuild and
+    /// re-emit that state: relish-mtlnative 2026-12-11, 50 draws a command buffer, 190 us a draw before this)
+    applied: RefCell<HashMap<(u32, u32), Applied>>,
+    last_render: Option<(usize, usize, usize, usize)>,
+    last_vbs: Option<Vec<(usize, u64, Vec<u8>)>>,
+    last_push: Option<Vec<u8>>,
+    /// the objects `applied` names by address, kept alive so a new object can't reuse an address this encoder compares against
+    held: RefCell<(Vec<Buffer>, Vec<Texture>, Vec<SamplerState>)>,
+    /// a draw was made in this pass (a later framebuffer fetch needs its writes made visible: rg_fb_fetch_barrier)
+    drew: bool,
+}
+
+/// a draw's own steps, summed in microseconds while RELISH_NMB_TIMING is set (nmb prints and clears them)
+pub(crate) const DRAW_PHASE_NAMES: [&str; 8] =
+    ["binder", "vertex layout", "vertex buffers", "shaders", "bindings", "push constants", "bind render", "gallium draw"];
+pub(crate) static DRAW_PHASES: std::sync::Mutex<[f64; 8]> = std::sync::Mutex::new([0.0; 8]);
+
+fn draw_timing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RELISH_NMB_TIMING").is_some())
+}
+
+/// `since` is None while timing is off: a clock read is a kernel call on the phone (no EL0 timer access), ~0.4 us
+fn draw_phase(on: bool, i: usize, since: &mut Option<std::time::Instant>) {
+    if let (true, Some(then)) = (on, *since) {
+        let now = std::time::Instant::now();
+        DRAW_PHASES.lock().unwrap_or_else(|e| e.into_inner())[i] += now.duration_since(then).as_secs_f64() * 1e6;
+        *since = Some(now);
+    }
+}
+
+/// one gallium slot's last contents (a binding kind and index)
+#[derive(PartialEq)]
+enum Applied {
+    SsboBytes(Vec<u8>),
+    /// the bytes as set, and the length they were padded to
+    CbufBytes(Vec<u8>, usize),
+    Buffer(usize, u64, u64, bool),
+    Texture(usize, i32),
+    Image(usize, u32),
+    Sampler(usize),
 }
 
 impl Drop for RenderCommandEncoder<'_> {
     fn drop(&mut self) {
         // endEncoding: multisample resolves
         unsafe { rg_end_render(self.cb.dev.0.raw) }
+        // diagnostic (/var/local/relish-nmb-flush-passes): each render pass sent to the GPU on its own, so a pass that
+        // samples what an earlier one in the same command buffer drew cannot see it unfinished
+        if crate::nmb::runtime_flag("flush-passes") || crate::nmb::pass_mode().is_some() {
+            unsafe {
+                let f = rg_flush(self.cb.dev.0.raw);
+                rg_fence_destroy(self.cb.dev.0.raw, f);
+            }
+        }
     }
 }
 
@@ -570,6 +790,28 @@ impl CommandBuffer {
             p.clear_stencil = d.clear_stencil;
         }
         let raw = self.dev.0.raw;
+        // a test (crate::nmb::sysmem_where): this pass in sysmem or GMEM by what it is; the pass is flushed on its own at
+        // its end, so the choice applies to it alone
+        if let Some(mode) = crate::nmb::pass_mode() {
+            let c0 = pass.colors.iter().flatten().next();
+            let (w, h) = c0.map(|c| { let d = c.texture.descriptor(); (d.width >> c.level, d.height >> c.level) }).unwrap_or((0, 0));
+            let load = c0.is_some_and(|c| c.load_action == LoadAction::Load);
+            let buffer = c0.is_some_and(|c| c.texture.backing().is_some());
+            let fb = w >= 1920 && h >= 1080;
+            let on = match mode.as_str() {
+                "all" => true,
+                "fb" => fb,
+                "notfb" => !fb,
+                "load" => load,
+                "noload" => !load,
+                "buffer" => buffer,
+                "nobuffer" => !buffer,
+                "odd" => h % 4 != 0,
+                "even" => h % 4 == 0,
+                _ => false,
+            };
+            unsafe { rg_set_force_sysmem(on) };
+        }
         unsafe {
             rg_bind_stages(raw, RG_STAGE_VS | RG_STAGE_FS);
             rg_begin_render(raw, &p);
@@ -577,8 +819,12 @@ impl CommandBuffer {
         Ok(RenderCommandEncoder {
             cb: self,
             pso: None,
-            vertex: StageTable::default(),
-            fragment: StageTable::default(),
+            bind: {
+                let mut bind = BindState::default();
+                bind.stages.insert(Stage::Vertex, StageTable::default());
+                bind.stages.insert(Stage::Fragment, StageTable::default());
+                bind
+            },
             buffers: BTreeMap::new(),
             textures: BTreeMap::new(),
             samplers: BTreeMap::new(),
@@ -586,6 +832,12 @@ impl CommandBuffer {
             raster: [0; 4],
             dss: None,
             pending_indirect: None,
+            applied: RefCell::new(HashMap::new()),
+            last_render: None,
+            last_vbs: None,
+            last_push: None,
+            held: RefCell::new(Default::default()),
+            drew: false,
         })
     }
 }
@@ -593,11 +845,8 @@ impl CommandBuffer {
 impl RenderCommandEncoder<'_> {
     fn table(&mut self, stage: Stage) -> &mut StageTable {
         self.shape = None;
-        if stage == Stage::Vertex {
-            &mut self.vertex
-        } else {
-            &mut self.fragment
-        }
+        let stage = if stage == Stage::Vertex { Stage::Vertex } else { Stage::Fragment };
+        self.bind.stages.get_mut(&stage).expect("both stages' tables are made with the encoder")
     }
 
     pub fn set_render_pipeline_state(&mut self, pso: &RenderPipelineState) {
@@ -706,6 +955,17 @@ impl RenderCommandEncoder<'_> {
         unsafe { rg_set_scissor(self.cb.dev.0.raw, x, y, width, height) }
     }
 
+    /// one of `setScissorRects:count:`'s rectangles
+    pub fn set_scissor_rect_at(&mut self, index: u32, x: u32, y: u32, width: u32, height: u32) {
+        unsafe { rg_set_scissor_index(self.cb.dev.0.raw, index, x, y, width, height) }
+    }
+
+    /// one of `setViewports:count:`'s viewports
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_viewport_at(&mut self, index: u32, x: f64, y: f64, width: f64, height: f64, znear: f64, zfar: f64) {
+        unsafe { rg_set_viewport_index(self.cb.dev.0.raw, index, x, y, width, height, znear, zfar) }
+    }
+
     /// `setViewport:` (origin top-left, y down, as Metal's)
     pub fn set_viewport(&mut self, x: f64, y: f64, width: f64, height: f64, znear: f64, zfar: f64) {
         unsafe { rg_set_viewport(self.cb.dev.0.raw, x, y, width, height, znear, zfar) }
@@ -751,6 +1011,8 @@ impl RenderCommandEncoder<'_> {
 
     fn report(&mut self, r: Result<()>) {
         if let Err(e) = r {
+            // every distinct reason, not only a command buffer's first (the nmb log; nothing without the log file)
+            crate::nmb::note_refusal(&format!("draw failed: {e}"));
             if self.cb.error.is_none() {
                 eprintln!("relish-metal: draw failed: {e}");
                 self.cb.error = Some(e.to_string());
@@ -803,16 +1065,28 @@ impl RenderCommandEncoder<'_> {
     pub fn end_encoding(self) {}
 
     fn draw(&mut self, ty: PrimitiveType, call: DrawCall, indexed: Option<(&Buffer, u32)>) -> Result<()> {
-        let pso = self.pso.clone().ok_or("draw without a render pipeline state")?;
-        let dev = self.cb.dev.0.raw;
-        let mut state = BindState::default();
-        state.stages.insert(Stage::Vertex, self.vertex.clone());
-        state.stages.insert(Stage::Fragment, self.fragment.clone());
-        if self.shape.is_none() {
-            self.shape = Some(state.shape());
+        // RELISH_NO_DEDUPE=1 sends every binding on every draw again (to rule the dedupe out when something looks wrong)
+        static NO_DEDUPE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *NO_DEDUPE.get_or_init(|| std::env::var_os("RELISH_NO_DEDUPE").is_some()) || crate::nmb::runtime_flag("no-dedupe") {
+            self.applied.borrow_mut().clear();
+            (self.last_render, self.last_vbs, self.last_push) = (None, None, None);
         }
+        let pso = self.pso.clone().ok_or("draw without a render pipeline state")?;
+        let on = draw_timing();
+        let mut t = on.then(std::time::Instant::now);
+        let dev = self.cb.dev.0.raw;
+        // the binder reads the encoder's own tables (a clone of each table's maps on every draw, and dropping them, was
+        // a sixth of a draw: relish-mtlnative profile 2026-12-11)
+        if self.shape.is_none() {
+            self.shape = Some(self.bind.shape());
+        }
+        let pso = match pso.variant_for(self.shape.as_ref().unwrap())? {
+            Some(v) => v,
+            None => pso,
+        };
         let plan = pso.plan_for(self.shape.as_ref().unwrap())?;
-        let cmds = plan.plan.instantiate_draw(&state, &call)?;
+        let cmds = plan.plan.instantiate_draw(&self.bind, &call)?;
+        draw_phase(on, 0, &mut t);
         if cmds.index_overrun.is_some() {
             return Err("the draw reads indices past its index buffer (not handled yet)".into());
         }
@@ -830,6 +1104,7 @@ impl RenderCommandEncoder<'_> {
             })
             .collect();
         let velems = pso.velems_for(strides)?;
+        draw_phase(on, 1, &mut t);
         if !plan.plan.vertex_buffers.is_empty() {
             let count = plan.plan.vertex_buffers.iter().map(|v| v.binding + 1).max().unwrap_or(0) as usize;
             let mut vbs = vec![rg_vb { buffer: std::ptr::null_mut(), offset: 0, bytes: std::ptr::null(), size: 0 }; count];
@@ -848,8 +1123,25 @@ impl RenderCommandEncoder<'_> {
                     None => return Err(format!("the vertex descriptor reads buffer {}, which is unbound", v.buffer_index).into()),
                 }
             }
-            unsafe { rg_set_vertex_buffers(dev, count as u32, vbs.as_ptr()) };
+            let key: Vec<(usize, u64, Vec<u8>)> = vbs
+                .iter()
+                .map(|v| {
+                    let bytes = if v.bytes.is_null() { Vec::new() } else { unsafe { std::slice::from_raw_parts(v.bytes as *const u8, v.size as usize) }.to_vec() };
+                    (v.buffer as usize, v.offset, bytes)
+                })
+                .collect();
+            if self.last_vbs.as_ref() != Some(&key) {
+                unsafe { rg_set_vertex_buffers(dev, count as u32, vbs.as_ptr()) };
+                self.last_vbs = Some(key);
+                let mut held = self.held.borrow_mut();
+                for v in &plan.plan.vertex_buffers {
+                    if let Some(RBound::Buffer(buf, _)) = self.buffers.get(&(Stage::Vertex, v.buffer_index)) {
+                        held.0.push(buf.clone());
+                    }
+                }
+            }
         }
+        draw_phase(on, 2, &mut t);
         enum Go {
             Draw(u32, u32, u32, u32),
             Indexed(u32, u32, i32, u32, u32),
@@ -880,6 +1172,7 @@ impl RenderCommandEncoder<'_> {
             _ => return Err("this draw form is not handled yet".into()),
         };
         let shaders = pso.shaders_for(&plan)?;
+        draw_phase(on, 3, &mut t);
 
         // bindings (both stages' gallium slots: a binding's index is the same in either shader)
         for (i, b) in plan.bindings.iter().enumerate() {
@@ -892,13 +1185,15 @@ impl RenderCommandEncoder<'_> {
                 .unwrap_or((0, 0));
             self.apply(dev, *stage, b, source, range)?;
         }
+        draw_phase(on, 4, &mut t);
         if pso.0.push_size > 0 {
             let mut push = vec![0u8; pso.0.push_size as usize];
             for p in &cmds.push_constants {
                 let end = (p.offset as usize + p.bytes.len()).min(push.len());
                 push[p.offset as usize..end].copy_from_slice(&p.bytes[..end - p.offset as usize]);
             }
-            if std::env::var_os("RG_DEBUG").is_some() {
+            static RG_DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *RG_DEBUG.get_or_init(|| std::env::var_os("RG_DEBUG").is_some()) {
                 let words: Vec<String> = push.chunks(4).map(|c| format!("{:08x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect();
                 eprintln!("relish-metal: draw push constants ({} bytes): {}", push.len(), words.join(" "));
                 for b in &plan.bindings {
@@ -908,10 +1203,25 @@ impl RenderCommandEncoder<'_> {
                     eprintln!("relish-metal:   push field {:?}", f);
                 }
             }
-            unsafe { rg_set_cbuf_bytes(dev, 0, push.as_ptr().cast(), push.len() as u32) };
+            if self.last_push.as_ref() != Some(&push) {
+                unsafe { rg_set_cbuf_bytes(dev, 0, push.as_ptr().cast(), push.len() as u32) };
+                self.last_push = Some(push);
+            }
         }
+        draw_phase(on, 5, &mut t);
+        let render = (shaders.vs as usize, shaders.fs as usize, pso.0.state as usize, velems as usize);
+        if self.last_render != Some(render) {
+            unsafe { rg_bind_render(dev, shaders.vs, shaders.fs, pso.0.state, velems) };
+            self.last_render = Some(render);
+        }
+        draw_phase(on, 6, &mut t);
+        // framebuffer fetch after an earlier draw of this pass: that draw's writes visible to the fetch first
+        // (/var/local/relish-nmb-no-fb-barrier: without, a diagnostic)
+        if self.drew && plan.sources.iter().any(|(_, s)| matches!(s, Source::Attachment)) && !crate::nmb::runtime_flag("no-fb-barrier") {
+            unsafe { crate::ffi::rg_fb_fetch_barrier(dev) };
+        }
+        self.drew = true;
         unsafe {
-            rg_bind_render(dev, shaders.vs, shaders.fs, pso.0.state, velems);
             match go {
                 Go::Draw(first, count, instances, base) => rg_draw(dev, ty as u32, first, count, instances, base),
                 Go::Indexed(first, count, base_vertex, instances, base) => {
@@ -925,7 +1235,19 @@ impl RenderCommandEncoder<'_> {
                 }
             }
         }
+        draw_phase(on, 7, &mut t);
         Ok(())
+    }
+
+    /// Sends `what` for slot (kind, index) unless gallium has it already; `send` makes the call.
+    fn once(&self, kind: u32, index: u32, what: Applied, send: impl FnOnce()) -> bool {
+        let mut applied = self.applied.borrow_mut();
+        if applied.get(&(kind, index)) == Some(&what) {
+            return false;
+        }
+        send();
+        applied.insert((kind, index), what);
+        true
     }
 
     fn apply(&self, dev: *mut rg_device, stage: Stage, b: &rg_binding, source: &Source, (offset, range): (u64, u64)) -> Result<()> {
@@ -934,38 +1256,113 @@ impl RenderCommandEncoder<'_> {
         let sampler = |slot: u32| self.samplers.get(&(stage, slot)).ok_or_else(|| unbound("sampler", slot));
         match source {
             Source::Buffer { slot, inline } => match (self.buffers.get(&(stage, *slot)), *inline) {
-                (Some(RBound::Bytes(bytes)), true) if !b.uniform => unsafe {
-                    rg_set_ssbo_bytes(dev, b.index, bytes.as_ptr().cast(), bytes.len() as u32);
-                },
-                (Some(RBound::Bytes(bytes)), true) => {
-                    let mut padded = bytes.clone();
-                    padded.resize(range.max(bytes.len() as u64) as usize, 0);
-                    unsafe { rg_set_cbuf_bytes(dev, b.index, padded.as_ptr().cast(), padded.len() as u32) };
-                }
-                (Some(RBound::Buffer(buf, _)), false) => unsafe {
-                    if b.uniform {
-                        rg_set_cbuf(dev, b.index, buf.0.raw, offset, range);
-                    } else {
-                        rg_set_ssbo(dev, b.index, buf.0.raw, offset, range, true);
+                // inline bytes: compared in place first, so a draw that changes nothing allocates nothing
+                (Some(RBound::Bytes(bytes)), true) if !b.uniform => {
+                    let same = matches!(self.applied.borrow().get(&(b.kind, b.index)), Some(Applied::SsboBytes(v)) if v[..] == bytes[..]);
+                    if !same {
+                        unsafe { rg_set_ssbo_bytes(dev, b.index, bytes.as_ptr().cast(), bytes.len() as u32) };
+                        self.applied.borrow_mut().insert((b.kind, b.index), Applied::SsboBytes(bytes.clone()));
                     }
-                },
+                }
+                (Some(RBound::Bytes(bytes)), true) => {
+                    let len = range.max(bytes.len() as u64) as usize;
+                    let key = (b.kind, b.index + 1000);
+                    let same = matches!(self.applied.borrow().get(&key), Some(Applied::CbufBytes(v, l)) if *l == len && v[..] == bytes[..]);
+                    if !same {
+                        let mut padded = bytes.clone();
+                        padded.resize(len, 0);
+                        unsafe { rg_set_cbuf_bytes(dev, b.index, padded.as_ptr().cast(), padded.len() as u32) };
+                        self.applied.borrow_mut().insert(key, Applied::CbufBytes(bytes.clone(), len));
+                    }
+                }
+                (Some(RBound::Buffer(buf, _)), false) => {
+                    let raw = buf.0.raw;
+                    // no range from the binder (none for this set/binding): the rest of the buffer, not zero bytes
+                    let range = if range == 0 { buf.length().saturating_sub(offset) } else { range };
+                    if bindings_trace() {
+                        crate::nmb::note(&format!(
+                            "apply {stage:?} slot {slot}: {} index {} offset {offset} range {range} (buffer {} bytes)",
+                            if b.uniform { "cbuf" } else { "ssbo" }, b.index, buf.length()
+                        ));
+                    }
+                    let key = if b.uniform { b.index + 1000 } else { b.index };
+                    if self.once(b.kind, key, Applied::Buffer(raw as usize, offset, range, b.uniform), || unsafe {
+                        if b.uniform {
+                            rg_set_cbuf(dev, b.index, raw, offset, range);
+                        } else {
+                            rg_set_ssbo(dev, b.index, raw, offset, range, true);
+                        }
+                    }) {
+                        self.held.borrow_mut().0.push(buf.clone());
+                    }
+                }
                 (None, _) => return Err(unbound("buffer", *slot)),
                 _ => return Err(format!("{stage:?} slot {slot}: the plan and the binding disagree on setBytes").into()),
             },
-            Source::Texture { slot, level } => unsafe { rg_set_texture(dev, b.index, texture(*slot)?.0.raw, *level) },
-            Source::Image { slot, level } => unsafe { rg_set_image(dev, b.index, texture(*slot)?.0.raw, *level) },
+            Source::Texture { slot, level } => {
+                let t = texture(*slot)?;
+                let raw = t.0.raw;
+                if self.once(RG_BIND_TEXTURE, b.index, Applied::Texture(raw as usize, *level), || unsafe { rg_set_texture(dev, b.index, raw, *level) }) {
+                    self.held.borrow_mut().1.push(t.clone());
+                }
+            }
+            // framebuffer fetch: the shader reads the color attachment itself (lower_input_attachments)
+            Source::Attachment => {}
+            // a slot the shader declares and nothing is bound at: the device's zero 1x1 texture (crate::neutral_texture)
+            Source::Neutral { tex, fixed, smp } => {
+                let (tex, fixed) = (*tex, *fixed);
+                self.once(RG_BIND_TEXTURE, b.index, Applied::Texture(tex as usize, -1), || unsafe { rg_set_texture(dev, b.index, tex, -1) });
+                if let Some(s) = fixed {
+                    self.once(RG_BIND_SAMPLER, b.index, Applied::Sampler(s as usize), || unsafe { rg_set_sampler(dev, b.index, s) });
+                } else if let Some((slot, key)) = smp {
+                    let s = sampler(*slot)?;
+                    let raw = s.cso(*key)?.raw;
+                    if self.once(RG_BIND_SAMPLER, b.index, Applied::Sampler(raw as usize), || unsafe { rg_set_sampler(dev, b.index, raw) }) {
+                        self.held.borrow_mut().2.push(s.clone());
+                    }
+                }
+            }
+            Source::Image { slot, level } => {
+                let t = texture(*slot)?;
+                let raw = t.0.raw;
+                if self.once(RG_BIND_IMAGE, b.index, Applied::Image(raw as usize, *level), || unsafe { rg_set_image(dev, b.index, raw, *level) }) {
+                    self.held.borrow_mut().1.push(t.clone());
+                }
+            }
             Source::Sampler { slot, key } => {
-                let c = sampler(*slot)?.cso(*key)?;
-                unsafe { rg_set_sampler(dev, b.index, c.raw) };
+                let s = sampler(*slot)?;
+                let raw = s.cso(*key)?.raw;
+                if self.once(RG_BIND_SAMPLER, b.index, Applied::Sampler(raw as usize), || unsafe { rg_set_sampler(dev, b.index, raw) }) {
+                    self.held.borrow_mut().2.push(s.clone());
+                }
+            }
+            Source::CombinedFixed { tex, level, smp } => {
+                let t = texture(*tex)?;
+                let (traw, sraw) = (t.0.raw, *smp);
+                if self.once(RG_BIND_TEXTURE, b.index, Applied::Texture(traw as usize, *level), || unsafe { rg_set_texture(dev, b.index, traw, *level) }) {
+                    self.held.borrow_mut().1.push(t.clone());
+                }
+                // the device keeps this sampler state while it lives: no hold needed
+                self.once(RG_BIND_SAMPLER, b.index, Applied::Sampler(sraw as usize), || unsafe { rg_set_sampler(dev, b.index, sraw) });
             }
             Source::Combined { tex, level, smp, key } => {
-                let c = sampler(*smp)?.cso(*key)?;
-                unsafe {
-                    rg_set_texture(dev, b.index, texture(*tex)?.0.raw, *level);
-                    rg_set_sampler(dev, b.index, c.raw);
+                let (t, s) = (texture(*tex)?, sampler(*smp)?);
+                let (traw, sraw) = (t.0.raw, s.cso(*key)?.raw);
+                // texture and sampler slots share their index space with the plain texture/sampler bindings
+                if self.once(RG_BIND_TEXTURE, b.index, Applied::Texture(traw as usize, *level), || unsafe { rg_set_texture(dev, b.index, traw, *level) }) {
+                    self.held.borrow_mut().1.push(t.clone());
+                }
+                if self.once(RG_BIND_SAMPLER, b.index, Applied::Sampler(sraw as usize), || unsafe { rg_set_sampler(dev, b.index, sraw) }) {
+                    self.held.borrow_mut().2.push(s.clone());
                 }
             }
         }
         Ok(())
     }
+}
+
+/// RELISH_NMB_BINDINGS set: each render plan's gallium slots and each buffer applied go to the log (relish-replay)
+fn bindings_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RELISH_NMB_BINDINGS").is_some())
 }

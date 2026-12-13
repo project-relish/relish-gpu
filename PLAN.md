@@ -68,3 +68,14 @@ relish-metal compiles for metal2vulkan's Vulkan 1.2 floor profile (vk12-floor.js
 depth/stencil attachment formats; `add_a6xx_formats` adds the depth/stencil formats freedreno supports. To do: an
 Adreno 640 profile of its own (the real format table and limits, from gallium's is_format_supported / caps, or a
 Turnip vulkaninfo profile captured once), so metal2vulkan plans for what the a640 actually has.
+
+## Draw cost (relish-mtlnative, 2026-12-11)
+
+Before: native 190 us a draw at 50 draws a command buffer, Turnip 20.7. Three steps, each measured:
+1. render encoder dedupe (only changed state to gallium): 209.5 -> 101.4 us a draw
+2. no per-draw copy of the binding tables, no getenv per draw: 101.4 -> 95.0
+3. RELISH_NMB_TIMING showed every step of a draw costing microseconds, even a 4-number compare; relish-ubench showed
+   every libsystem call from our binaries costing ~0.75 us: they were never PAC-lowered (the plugin and Turnip were),
+   so each stub branch and return trapped into the kernel's emulation. Lowered in build-m4/m5: 95.0 -> 11.7 us a
+   draw (Turnip 18.7); 1 draw a command buffer 231 us (Turnip 375); relish-metalbench 3.7x faster.
+Still a kernel call: clock reads (mach_absolute_time ~0.45 us; EL0 has no timer access with the 24 MHz timebase).

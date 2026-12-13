@@ -1,0 +1,16 @@
+--- a/src/util/disk_cache_os.c
++++ b/src/util/disk_cache_os.c
+@@ -1002,8 +1002,11 @@
+ bool
+ disk_cache_enabled()
+ {
+-   /* If running as a users other than the real user disable cache */
+-   if (!__normal_user())
++   /* If running as a users other than the real user disable cache.
++    * relish-gpu: WindowServer runs with uid 0 and euid 88 (_windowserver); relish_gallium.c sets
++    * RELISH_SHADER_CACHE_TRUSTED when it points the cache at its own shared, sticky folder, which that
++    * process may use like any other. */
++   if (!__normal_user() && !getenv("RELISH_SHADER_CACHE_TRUSTED"))
+       return false;
+ 
+    /* At user request, disable shader cache entirely.

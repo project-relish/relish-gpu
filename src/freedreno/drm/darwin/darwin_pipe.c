@@ -77,6 +77,7 @@ darwin_pipe_wait(struct fd_pipe *pipe, const struct fd_fence *fence, uint64_t ti
 {
    if (!fence->kfence)
       return 0;
+   darwin_wait_why("fence wait (pipe)");
    return darwin_wait_kfence(pipe->dev, fence->kfence, timeout);
 }
 
@@ -95,6 +96,7 @@ note_fence(struct darwin_device *d, uint32_t fence)
       d->inflight_count = 7;
    }
    d->inflight[d->inflight_count++] = fence;
+   d->last_fence = fence;
 }
 
 /* One kernel submission; when all eight kernel job slots are taken, waits for the oldest job and tries again. */
@@ -106,7 +108,9 @@ submit_chunk(struct fd_device *dev, const struct NativeAdrenoAbiSubmitBuffer *bu
    memcpy(req.buffers, buffers, count * sizeof(buffers[0]));
    for (unsigned attempt = 0; attempt < 64; attempt++) {
       struct NativeAdrenoAbiSubmitReply reply = {0};
+      uint64_t t0 = os_time_get_nano();
       kern_return_t kr = darwin_call(dev, NativeAdrenoMethodSubmit, &req, sizeof(req), &reply, sizeof(reply));
+      darwin_note_slow("kernel submit", t0, count);
       if (kr == KERN_SUCCESS) {
          *fence = (uint32_t)reply.fence;
          note_fence(d, *fence);
@@ -119,7 +123,7 @@ submit_chunk(struct fd_device *dev, const struct NativeAdrenoAbiSubmitBuffer *bu
       uint32_t oldest = d->inflight_count ? d->inflight[0] : 0;
       if (!oldest)
          usleep(100);
-      else if (darwin_wait_kfence(dev, oldest, 5000000000ull))
+      else if ((darwin_wait_why("submit: all 8 kernel job slots taken, waiting for the oldest"), darwin_wait_kfence(dev, oldest, 5000000000ull)))
          return -ETIME;
    }
    return -EBUSY;
@@ -175,6 +179,7 @@ flush_submit_list(struct list_head *submit_list)
       ret = submit_chunk(dev, &cmds[at], count, &fence);
    }
    simple_mtx_unlock(&d->submit_lock);
+   darwin_reap(dev, false);
 
    if (!ret) {
       fd_submit->out_fence->kfence = fence;

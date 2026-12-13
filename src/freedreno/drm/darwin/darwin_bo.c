@@ -20,8 +20,8 @@ alloc_iova(struct fd_device *dev, uint32_t size)
    return iova;
 }
 
-static void
-free_iova(struct fd_device *dev, uint64_t iova, uint32_t size)
+void
+darwin_free_iova(struct fd_device *dev, uint64_t iova, uint32_t size)
 {
    struct darwin_device *d = to_darwin_device(dev);
    simple_mtx_lock(&d->address_space_lock);
@@ -92,6 +92,8 @@ darwin_bo_cpu_prep(struct fd_bo *bo, struct fd_pipe *pipe, uint32_t op)
    simple_mtx_unlock(&d->submit_lock);
    if (!last)
       return 0;
+   darwin_wait_why((op & FD_BO_PREP_WRITE) ? "CPU access (write) to a shared BO: waits for all this client's GPU work"
+                                           : "CPU access (read) to a shared BO: waits for all this client's GPU work");
    return darwin_wait_kfence(bo->dev, last, (op & FD_BO_PREP_NOSYNC) ? 0 : UINT64_MAX) ? -EBUSY : 0;
 }
 
@@ -136,24 +138,25 @@ static const struct fd_bo_funcs funcs = {
    .destroy = darwin_bo_destroy,
 };
 
-/* called by fd_bo_fini_common under table_lock: the kernel object and our GPU address go */
+/* called by fd_bo_fini_common under table_lock: the kernel object and our GPU address go, once no submitted GPU work
+ * can still use them (darwin_free_later) */
 void
 darwin_bo_close_handle(struct fd_bo *bo)
 {
    struct darwin_bo *db = to_darwin_bo(bo);
-   struct NativeAdrenoAbiBoFree req = {.handle = db->kernel_handle};
-   kern_return_t kr = darwin_call(bo->dev, NativeAdrenoMethodBoFree, &req, sizeof(req), NULL, 0);
-   if (kr != KERN_SUCCESS)
-      ERROR_MSG("BoFree(%llu) failed: 0x%x", (unsigned long long)db->kernel_handle, kr);
-   if (bo->iova)
-      free_iova(bo->dev, bo->iova, bo->size);
+   darwin_free_later(bo->dev, db->kernel_handle, bo->iova, bo->size);
 }
 
 struct fd_bo *
 darwin_bo_new(struct fd_device *dev, uint32_t size, uint32_t flags)
 {
    size = align(size, 4096);
+   darwin_reap(dev, false);
    uint64_t iova = alloc_iova(dev, size);
+   if (!iova) {
+      darwin_reap(dev, true);
+      iova = alloc_iova(dev, size);
+   }
    if (!iova)
       return NULL;
 
@@ -161,8 +164,13 @@ darwin_bo_new(struct fd_device *dev, uint32_t size, uint32_t flags)
    struct NativeAdrenoAbiBoAllocReply reply = {0};
    kern_return_t kr = darwin_call(dev, NativeAdrenoMethodBoAlloc, &alloc, sizeof(alloc), &reply, sizeof(reply));
    if (kr != KERN_SUCCESS) {
+      /* the pool or the slots may be held by deferred frees: wait for them and try once more */
+      darwin_reap(dev, true);
+      kr = darwin_call(dev, NativeAdrenoMethodBoAlloc, &alloc, sizeof(alloc), &reply, sizeof(reply));
+   }
+   if (kr != KERN_SUCCESS) {
       ERROR_MSG("BoAlloc(%u) failed: 0x%x", size, kr);
-      free_iova(dev, iova, size);
+      darwin_free_iova(dev, iova, size);
       return NULL;
    }
    struct NativeAdrenoAbiBoMap map = {
@@ -178,7 +186,7 @@ darwin_bo_new(struct fd_device *dev, uint32_t size, uint32_t flags)
       ERROR_MSG("BoMap(%u at 0x%llx) failed: 0x%x", size, (unsigned long long)iova, kr);
       struct NativeAdrenoAbiBoFree undo = {.handle = reply.handle};
       darwin_call(dev, NativeAdrenoMethodBoFree, &undo, sizeof(undo), NULL, 0);
-      free_iova(dev, iova, size);
+      darwin_free_iova(dev, iova, size);
       return NULL;
    }
 
@@ -186,7 +194,7 @@ darwin_bo_new(struct fd_device *dev, uint32_t size, uint32_t flags)
    if (!db) {
       struct NativeAdrenoAbiBoFree undo = {.handle = reply.handle};
       darwin_call(dev, NativeAdrenoMethodBoFree, &undo, sizeof(undo), NULL, 0);
-      free_iova(dev, iova, size);
+      darwin_free_iova(dev, iova, size);
       return NULL;
    }
    struct fd_bo *bo = &db->base;
@@ -217,7 +225,12 @@ darwin_bo_from_user_memory(struct fd_device *dev, void *ptr, uint32_t size)
       ERROR_MSG("BoImport: %p, %u bytes: not 4K aligned", ptr, size);
       return NULL;
    }
+   darwin_reap(dev, false);
    uint64_t iova = alloc_iova(dev, size);
+   if (!iova) {
+      darwin_reap(dev, true);
+      iova = alloc_iova(dev, size);
+   }
    if (!iova)
       return NULL;
 
@@ -225,8 +238,12 @@ darwin_bo_from_user_memory(struct fd_device *dev, void *ptr, uint32_t size)
    struct NativeAdrenoAbiBoAllocReply reply = {0};
    kern_return_t kr = darwin_call(dev, NativeAdrenoMethodBoImport, &import, sizeof(import), &reply, sizeof(reply));
    if (kr != KERN_SUCCESS) {
+      darwin_reap(dev, true);
+      kr = darwin_call(dev, NativeAdrenoMethodBoImport, &import, sizeof(import), &reply, sizeof(reply));
+   }
+   if (kr != KERN_SUCCESS) {
       ERROR_MSG("BoImport(%p, %u) failed: 0x%x", ptr, size, kr);
-      free_iova(dev, iova, size);
+      darwin_free_iova(dev, iova, size);
       return NULL;
    }
    struct NativeAdrenoAbiBoMap map = {
@@ -243,7 +260,7 @@ darwin_bo_from_user_memory(struct fd_device *dev, void *ptr, uint32_t size)
       ERROR_MSG("BoMap of an import (%u at 0x%llx) failed: 0x%x", size, (unsigned long long)iova, kr);
       struct NativeAdrenoAbiBoFree undo = {.handle = reply.handle};
       darwin_call(dev, NativeAdrenoMethodBoFree, &undo, sizeof(undo), NULL, 0);
-      free_iova(dev, iova, size);
+      darwin_free_iova(dev, iova, size);
       return NULL;
    }
    struct fd_bo *bo = &db->base;

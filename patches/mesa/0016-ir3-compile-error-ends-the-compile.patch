@@ -1,0 +1,77 @@
+--- a/src/freedreno/ir3/ir3_context.h	2026-12-11 22:35:02.342005120 +0000
++++ b/src/freedreno/ir3/ir3_context.h	2026-12-11 22:35:02.354005120 +0000
+@@ -212,6 +212,12 @@
+ NORETURN void ir3_context_error(struct ir3_context *ctx, const char *format,
+                                 ...);
+ 
++/* relish-gpu: a compile error ends the compile (longjmp to ir3_compile_shader_nir, which fails the variant) instead
++ * of UNREACHABLE, which a release build turns into an endless loop: one unsupported shader hung WindowServer on the
++ * native Metal driver. The reason goes to relish_note_c when a program defines it (librelish_nmb.dylib's log). */
++#include <setjmp.h>
++extern __thread jmp_buf *ir3_relish_error_jmp;
++
+ #define compile_assert(ctx, cond)                                              \
+    do {                                                                        \
+       if (!(cond))                                                             \
+--- a/src/freedreno/ir3/ir3_context.c	2026-12-11 22:35:02.340005120 +0000
++++ b/src/freedreno/ir3/ir3_context.c	2026-12-11 22:35:12.334005125 +0000
+@@ -330,11 +330,27 @@
+    ctx->last_dst_n = 0;
+ }
+ 
+-NORETURN void
++#include <stdio.h>
++#include <string.h>
++
++__thread jmp_buf *ir3_relish_error_jmp;
++extern void relish_note_c(const char *line) __attribute__((weak));
++
++NORETURN void
+ ir3_context_error(struct ir3_context *ctx, const char *format, ...)
+ {
+    struct hash_table *errors = NULL;
+    va_list ap;
++   if (relish_note_c) {
++      char line[300];
++      va_list copy;
++      va_start(copy, format);
++      int n = snprintf(line, sizeof line, "ir3 compile error (stage %d): ", ctx->so ? (int)ctx->so->type : -1);
++      vsnprintf(line + n, sizeof line - n, format, copy);
++      va_end(copy);
++      line[strcspn(line, "\n")] = 0;
++      relish_note_c(line);
++   }
+    va_start(ap, format);
+    if (ctx->cur_instr) {
+       errors = _mesa_hash_table_create(NULL, _mesa_hash_pointer,
+@@ -348,6 +364,8 @@
+    nir_log_shader_annotated(ctx->s, errors);
+    ralloc_free(errors);
+    ctx->error = true;
++   if (ir3_relish_error_jmp)
++      longjmp(*ir3_relish_error_jmp, 1);
+    UNREACHABLE("");
+ }
+ 
+--- a/src/freedreno/ir3/ir3_compiler_nir.c	2026-12-11 22:35:02.345005120 +0000
++++ b/src/freedreno/ir3/ir3_compiler_nir.c	2026-12-11 22:35:02.356005120 +0000
+@@ -5799,7 +5799,18 @@
+       goto out;
+    }
+ 
+-   emit_instructions(ctx);
++   {
++      /* relish-gpu: ir3_context_error ends up here (ir3_context.h) */
++      jmp_buf error_jmp;
++      jmp_buf *outer = ir3_relish_error_jmp;
++      if (setjmp(error_jmp) == 0) {
++         ir3_relish_error_jmp = &error_jmp;
++         emit_instructions(ctx);
++      } else {
++         ctx->error = true;
++      }
++      ir3_relish_error_jmp = outer;
++   }
+ 
+    if (ctx->error) {
+       DBG("EMIT failed!");

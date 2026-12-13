@@ -7,6 +7,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#endif
 
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir.h"
@@ -14,6 +20,8 @@
 #include "compiler/spirv/nir_spirv.h"
 #include "compiler/spirv/spirv_info.h"
 #include "pipe/p_context.h"
+#include "util/u_upload_mgr.h"
+#include "util/u_gen_mipmap.h"
 #include "pipe/p_screen.h"
 #include "pipe/p_state.h"
 #include "util/driconf.h"
@@ -25,6 +33,13 @@
 #include "util/xmlconfig.h"
 
 #include "relish_gallium.h"
+#include "util/disk_cache.h"
+#include "util/disk_cache_os.h"
+/* relish-metal's log (librelish_nmb.dylib defines it) */
+extern void relish_note_c(const char *line) __attribute__((weak));
+#define rg_note_c relish_note_c
+#include "freedreno/freedreno_screen.h"
+#include "ir3/ir3_nir.h"
 
 struct renderonly;
 struct pipe_screen *fd_screen_create(int fd, const struct pipe_screen_config *config, struct renderonly *ro);
@@ -82,6 +97,9 @@ struct rg_buffer {
    struct pipe_transfer *transfer;
    void *map;
    uint64_t size;
+   /* a texture shares its BO (rg_texture_over_buffer): freedreno tracks work per resource, so neither sees the
+    * other's pending writes (rg_alias_flush) */
+   bool aliased;
 };
 
 struct rg_compute {
@@ -98,6 +116,14 @@ struct rg_fence {
 struct rg_texture {
    struct pipe_resource *res;
    uint32_t type;
+   /* a view (rg_texture_view) or a swizzled texture: what its sampled views read; is_view false = the whole
+    * resource as it is */
+   bool is_view;
+   enum pipe_format view_format;
+   unsigned first_level, last_level, first_layer, last_layer;
+   unsigned char swizzle[4];
+   /* made over a buffer's BO (rg_texture_over_buffer): see rg_buffer.aliased */
+   bool over_buffer;
    /* sampled views, made on first use: [0] every level, [1 + i] level i alone */
    struct pipe_sampler_view *views[1 + RG_MAX_VIEW_LEVELS];
 };
@@ -115,9 +141,51 @@ rg_device_create(void)
    glsl_type_singleton_init_or_ref();
    driParseOptionInfo(&dev->driconf_info, relish_driconf, ARRAY_SIZE(relish_driconf));
    struct pipe_screen_config config = {.options = &dev->driconf, .options_info = &dev->driconf_info};
+   /* Draws and blits in the order they were recorded (freedreno's "inorder"). With reordering, freedreno orders its
+    * batches by the resources it sees them use, and relish-metal makes a new gallium resource for every texture over
+    * the same IOSurface or buffer (WindowServer: one over the framebuffer each frame): a blit or a pass that read the
+    * framebuffer through one resource ran before the pass that wrote it through another. WindowServer then composed
+    * from stale or never-drawn framebuffers: black areas and trails wherever a window moved (2026-12-11).
+    * RELISH_REORDER=1 keeps freedreno's reordering; FD_MESA_DEBUG set by the caller is left as it is. */
+   if (!getenv("FD_MESA_DEBUG") && !getenv("RELISH_REORDER"))
+      setenv("FD_MESA_DEBUG", "inorder", 0);
+   /* ir3's disk cache of compiled shaders, shared by every process (WindowServer, Safari's GPU process, ...): Core
+    * Animation's glass shader (Xghfc, 395k words of SPIR-V) took ~13 s to compile in each process that drew it, and
+    * Safari's GPU process, unresponsive that long, was killed every time and the page reloaded (2026-12-12). The
+    * directory is world-writable (sticky); tools/m5/install-plugin.sh makes it, and so does this if it can.
+    * MESA_SHADER_CACHE_DIR set by the caller wins; RELISH_NO_SHADER_CACHE=1 turns the cache off (a test). */
+   if (getenv("RELISH_NO_SHADER_CACHE")) {
+      setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
+   } else {
+      /* The plugin's front end points MESA_SHADER_CACHE_DIR at the process's own ~/Library/Caches/org.unixnu.metal/ir3
+       * (Turnip's): one cache per user and per sandbox container, so Safari's GPU process, killed mid-compile, never
+       * stored the glass shader and never found WindowServer's. The shared folder replaces it where this process may
+       * write there; RELISH_SHADER_CACHE_DIR names another. */
+      const char *dir = getenv("RELISH_SHADER_CACHE_DIR") ?: "/var/local/relish-shader-cache";
+      if (mkdir(dir, 01777) == 0)
+         chmod(dir, 01777);
+      if (access(dir, W_OK | X_OK) == 0) {
+         setenv("MESA_SHADER_CACHE_DIR", dir, 1);
+         /* WindowServer runs with uid 0 and euid 88: Mesa turns its cache off for such a process unless told
+          * (patches/mesa/0019); the folder is ours and sticky */
+         setenv("RELISH_SHADER_CACHE_TRUSTED", "1", 1);
+      }
+      setenv("MESA_SHADER_CACHE_MAX_SIZE", "1G", 0);
+   }
    dev->screen = fd_screen_create(-1, &config, NULL);
    dev->ctx = dev->screen ? dev->screen->context_create(dev->screen, NULL, 0) : NULL;
    dev->stages = RG_STAGE_CS;
+   if (dev->ctx) {
+      /* whether ir3's disk cache came up (empty folder, 2026-12-12: say why) */
+      struct disk_cache *dc = dev->screen->get_disk_shader_cache ? dev->screen->get_disk_shader_cache(dev->screen) : NULL;
+      if (rg_note_c) {
+         char line[256];
+         snprintf(line, sizeof(line), "shader cache: %s (enabled %d, MESA_SHADER_CACHE_DIR %s, uid %d euid %d)",
+                  dc ? "on" : "off", disk_cache_enabled(), getenv("MESA_SHADER_CACHE_DIR") ?: "unset", (int)getuid(),
+                  (int)geteuid());
+         rg_note_c(line);
+      }
+   }
    if (!dev->ctx) {
       fprintf(stderr, "relish_gallium: no gallium screen/context (is sweetmtl=3 booted?)\n");
       if (dev->screen)
@@ -221,6 +289,70 @@ rg_cpu_cache_flush(const void *ptr, uint64_t size)
    __asm__ volatile("dsb sy" ::: "memory");
 }
 
+/* rg_cpu_cache_flush over only the pages of [ptr, ptr+size) still mapped readable in this process; the bytes it
+ * skipped. dc civac on an unmapped page is a SIGSEGV at EL0: WindowServer's completion thread flushed a surface's
+ * pages after they were unmapped (relish-nmb-completion, KERN_INVALID_ADDRESS, 2026-12-11). */
+uint64_t
+rg_cpu_cache_flush_mapped(const void *ptr, uint64_t size)
+{
+#ifdef __APPLE__
+   mach_vm_address_t at = (mach_vm_address_t)(uintptr_t)ptr;
+   const mach_vm_address_t end = at + size;
+   uint64_t skipped = 0;
+   while (at < end) {
+      mach_vm_address_t addr = at;
+      mach_vm_size_t len = 0;
+      vm_region_basic_info_data_64_t info;
+      mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+      mach_port_t object = MACH_PORT_NULL;
+      kern_return_t kr = mach_vm_region(mach_task_self(), &addr, &len, VM_REGION_BASIC_INFO_64,
+                                        (vm_region_info_t)&info, &count, &object);
+      if (kr != KERN_SUCCESS || addr >= end) {
+         skipped += end - at;
+         break;
+      }
+      if (addr > at) {
+         skipped += addr - at;
+         at = addr;
+      }
+      mach_vm_address_t stop = MIN2(addr + len, end);
+      if (info.protection & VM_PROT_READ)
+         rg_cpu_cache_flush((const void *)(uintptr_t)at, stop - at);
+      else
+         skipped += stop - at;
+      at = stop;
+   }
+   return skipped;
+#else
+   rg_cpu_cache_flush(ptr, size);
+   return 0;
+#endif
+}
+
+extern bool relish_force_sysmem; /* freedreno_gmem.c, patch 0018 */
+extern bool fd_binning_enabled;   /* freedreno_screen.c */
+
+void
+rg_set_force_sysmem(bool on)
+{
+   relish_force_sysmem = on;
+}
+
+/* freedreno's hardware binning (the visibility pass that lets GMEM skip bins without geometry), on or off from now on
+ * (a test: /var/local/relish-nmb-nobin, relish-metal nmb.rs) */
+static bool rg_alias_sample_flush;
+void
+rg_set_alias_sample_flush(bool on)
+{
+   rg_alias_sample_flush = on;
+}
+
+void
+rg_set_binning(bool on)
+{
+   fd_binning_enabled = on;
+}
+
 void *
 rg_buffer_contents(rg_buffer *buf)
 {
@@ -244,6 +376,72 @@ rg_buffer_destroy(rg_device *dev, rg_buffer *buf)
    free(buf);
 }
 
+/* relish-metal's log (librelish_nmb.dylib defines it) */
+extern void relish_note_c(const char *line) __attribute__((weak));
+
+/* Framebuffer fetch (Metal programmable blending, [[color(n)]] read in a fragment function): metal2vulkan reads it
+ * from an input attachment (SubpassData) under rasterization-order attachment access. Each such read becomes a read
+ * of the fragment output at FRAG_RESULT_DATA0 + n marked fb_fetch_output, which gallium freedreno implements itself
+ * (nir_lower_fb_read in ir3, the fb_read GMEM/sysmem patches in fd6). The attachment is the plan's RG_BIND_ATTACHMENT
+ * index for the variable's set and binding, else its InputAttachmentIndex. */
+static bool
+lower_input_attachments(nir_shader *nir, const rg_binding *bindings, uint32_t n)
+{
+   bool progress = false;
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_create(impl);
+   nir_foreach_block_safe (blk, impl) {
+      nir_foreach_instr_safe (instr, blk) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+         if (in->intrinsic != nir_intrinsic_image_deref_load)
+            continue;
+         enum glsl_sampler_dim dim = nir_intrinsic_image_dim(in);
+         if (dim != GLSL_SAMPLER_DIM_SUBPASS && dim != GLSL_SAMPLER_DIM_SUBPASS_MS)
+            continue;
+         nir_variable *img = nir_deref_instr_get_variable(nir_src_as_deref(in->src[0]));
+         unsigned color = img ? img->data.index : 0;
+         for (uint32_t i = 0; img && i < n; i++)
+            if (bindings[i].kind == RG_BIND_ATTACHMENT && bindings[i].set == img->data.descriptor_set &&
+                bindings[i].binding == img->data.binding)
+               color = bindings[i].index;
+         nir_variable *out = nir_find_variable_with_location(nir, nir_var_shader_out, FRAG_RESULT_DATA0 + color);
+         if (out && !glsl_type_is_vector_or_scalar(out->type))
+            continue;
+         if (!out) {
+            out = nir_variable_create(nir, nir_var_shader_out, glsl_vec4_type(), "relish_fbfetch");
+            out->data.location = FRAG_RESULT_DATA0 + color;
+         }
+         out->data.fb_fetch_output = true;
+         b.cursor = nir_before_instr(instr);
+         nir_def *v = nir_load_var(&b, out);
+         unsigned bits = in->def.bit_size, comps = in->def.num_components;
+         if (v->bit_size != bits) {
+            enum glsl_base_type bt = glsl_get_base_type(out->type);
+            if (bt == GLSL_TYPE_FLOAT || bt == GLSL_TYPE_FLOAT16)
+               v = nir_f2fN(&b, v, bits);
+            else if (bt == GLSL_TYPE_INT || bt == GLSL_TYPE_INT16 || bt == GLSL_TYPE_INT8)
+               v = nir_i2iN(&b, v, bits);
+            else
+               v = nir_u2uN(&b, v, bits);
+         }
+         if (v->num_components > comps)
+            v = nir_trim_vector(&b, v, comps);
+         else if (v->num_components < comps)
+            v = nir_pad_vector_imm_int(&b, v, 0, comps);
+         nir_def_rewrite_uses(&in->def, v);
+         nir_instr_remove(instr);
+         progress = true;
+      }
+   }
+   if (progress) {
+      nir->info.fs.uses_fbfetch_output = true;
+      nir->info.fs.fbfetch_coherent = true; /* rasterization order: each fragment sees the ones drawn before it */
+   }
+   return nir_progress(progress, impl, nir_metadata_none);
+}
+
 struct lower_data {
    const rg_binding *bindings;
    uint32_t n;
@@ -260,10 +458,22 @@ lower_vk_resources(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    switch (intr->intrinsic) {
    case nir_intrinsic_vulkan_resource_index: {
       unsigned set = nir_intrinsic_desc_set(intr), binding = nir_intrinsic_binding(intr), index = 0;
+      bool found = false;
       for (unsigned i = 0; i < ld->n; i++) {
          if (ld->bindings[i].set == set && ld->bindings[i].binding == binding) {
             index = ld->bindings[i].index;
+            found = true;
             break;
+         }
+      }
+      /* a buffer the binding plan does not name read slot 0 without a word: say so (relish-metal's log) */
+      if (!found && relish_note_c) {
+         static int told;
+         if (told++ < 50) {
+            char line[160];
+            snprintf(line, sizeof(line), "shader buffer at set %u binding %u is not in the binding plan (%u entries): slot 0 instead",
+                     set, binding, ld->n);
+            relish_note_c(line);
          }
       }
       nir_def *idx = nir_iadd_imm(b, intr->src[0].ssa, index);
@@ -390,6 +600,23 @@ shared_var_info(const struct glsl_type *type, unsigned *size, unsigned *align)
    *align = comp_size;
 }
 
+/* SSBO loads narrower than 32 bits, as 32-bit loads (the bytes shifted out). ir3 reads a 16-bit SSBO element with a
+ * U16 ldib, whose offset is in 16-bit units of a 16-bit (R16_UINT) descriptor: Turnip makes one, gallium freedreno makes
+ * only R32_UINT buffer descriptors, through which a 16-bit load reads the wrong address. Core Animation's general
+ * shader (VfxXgh / Xghc) reads its storage buffers as u16[] too, and drew black (WindowServer, 2026-12-11). Stores and
+ * every other access are left as they are. */
+static nir_mem_access_size_align
+ssbo_loads_32(nir_intrinsic_op intrin, uint8_t bytes, uint8_t bit_size, uint32_t align_mul, uint32_t align_offset,
+              bool offset_is_const, enum gl_access_qualifier access, const void *data)
+{
+   uint32_t align = nir_combined_align(align_mul, align_offset);
+   if (intrin == nir_intrinsic_load_ssbo && (bit_size < 32 || align < 4))
+      return (nir_mem_access_size_align){.num_components = 1, .bit_size = 32, .align = 4,
+                                          .shift = nir_mem_access_shift_method_scalar};
+   return (nir_mem_access_size_align){.num_components = bytes / (bit_size / 8), .bit_size = bit_size, .align = 1,
+                                       .shift = nir_mem_access_shift_method_scalar};
+}
+
 /* metal2vulkan SPIR-V of one stage -> NIR in gallium's model (Vulkan set/binding -> gallium slots), not yet finalized */
 static nir_shader *
 compile_nir(rg_device *dev, mesa_shader_stage stage, const uint32_t *words, uint32_t nwords, const char *entry,
@@ -432,6 +659,8 @@ compile_nir(rg_device *dev, mesa_shader_stage stage, const uint32_t *words, uint
    NIR_PASS(_, nir, nir_lower_var_copies);
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
    NIR_PASS(_, nir, nir_lower_memcpy);
+   if (stage == MESA_SHADER_FRAGMENT)
+      NIR_PASS(_, nir, lower_input_attachments, bindings, nbindings);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_vk_resources, nir_metadata_control_flow, &ld);
    NIR_PASS(_, nir, nir_shader_instructions_pass, lower_textures, nir_metadata_control_flow, &ld);
    if (ld.failed) {
@@ -442,6 +671,12 @@ compile_nir(rg_device *dev, mesa_shader_stage stage, const uint32_t *words, uint
    }
    NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_uniform | nir_var_image, NULL);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ubo | nir_var_mem_ssbo, nir_address_format_32bit_index_offset);
+   /* off by default: on, WindowServer drew only black (2026-12-11, boot 23); /var/local/relish-nmb-ssbo32 turns it on for
+    * shaders compiled from then on (a test) */
+   if (access("/var/local/relish-nmb-ssbo32", F_OK) == 0) {
+      const nir_lower_mem_access_bit_sizes_options ssbo32 = {.callback = ssbo_loads_32, .modes = nir_var_mem_ssbo};
+      NIR_PASS(_, nir, nir_lower_mem_access_bit_sizes, &ssbo32);
+   }
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const, nir_address_format_32bit_offset);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_push_constants, nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_lower_vars_to_explicit_types, nir_var_mem_shared, shared_var_info);
@@ -449,6 +684,13 @@ compile_nir(rg_device *dev, mesa_shader_stage stage, const uint32_t *words, uint
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global, nir_address_format_64bit_global);
    if (stage == MESA_SHADER_COMPUTE)
       NIR_PASS(_, nir, nir_lower_compute_system_values, NULL);
+   /* [[point_coord]] (SPIR-V PointCoord) is a system value to spirv_to_nir and ir3 has no load_point_coord: as the
+    * PNTC varying it is the a6xx's sprite-coordinate replacement (the rasterizer's sprite_coord_enable bit 8). Core
+    * Animation's fragment shaders read it (WindowServer, 2026-12-11: "Unhandled intrinsic type: load_point_coord"). */
+   if (stage == MESA_SHADER_FRAGMENT) {
+      const nir_lower_sysvals_to_varyings_options sysvals = {.point_coord = true};
+      NIR_PASS(_, nir, nir_lower_sysvals_to_varyings, &sysvals);
+   }
    NIR_PASS(_, nir, nir_lower_system_values);
    NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp | nir_var_shader_temp, NULL);
    NIR_PASS(_, nir, nir_opt_dce);
@@ -464,6 +706,8 @@ compile_nir(rg_device *dev, mesa_shader_stage stage, const uint32_t *words, uint
          break;
       case RG_BIND_IMAGE:
          img = MAX2(img, bindings[i].index + 1);
+         break;
+      case RG_BIND_ATTACHMENT:
          break;
       default:
          tex = MAX2(tex, bindings[i].index + 1);
@@ -570,9 +814,34 @@ rg_set_cbuf(rg_device *dev, uint32_t index, rg_buffer *buf, uint64_t offset, uin
 void
 rg_set_cbuf_bytes(rg_device *dev, uint32_t index, const void *bytes, uint32_t size)
 {
-   if (index >= RG_MAX_CBUF || size > RG_CBUF_BYTES)
-      return;
    uint32_t padded = align(MAX2(size, 16), 16);
+   if (index >= RG_MAX_CBUF || padded > RG_CBUF_BYTES) {
+      /* past the inline blocks (a binding plan's range can be the shader's whole declared block, above 4 KB): from the
+       * context's stream uploader instead. These were dropped without a word, and the shader read whatever the slot
+       * held before (relish-metal, 2026-12-11). */
+      static int told;
+      if (told++ < 8 && relish_note_c) {
+         char line[128];
+         snprintf(line, sizeof(line), "constant bytes of %u bytes at slot %u: uploaded (past the %u-byte inline blocks)",
+                  size, index, RG_CBUF_BYTES);
+         relish_note_c(line);
+      }
+      struct pipe_resource *res = NULL;
+      unsigned offset = 0;
+      uint8_t *staging = calloc(1, padded);
+      if (!staging)
+         return;
+      memcpy(staging, bytes, size);
+      u_upload_data_ref(dev->ctx->stream_uploader, 0, padded, 256, staging, &offset, &res);
+      free(staging);
+      if (!res)
+         return;
+      struct pipe_constant_buffer cb = {.buffer = res, .buffer_offset = offset, .buffer_size = padded};
+      FOREACH_STAGE (dev, st, si)
+         dev->ctx->set_constant_buffer(dev->ctx, st, index, &cb);
+      pipe_resource_reference(&res, NULL);
+      return;
+   }
    FOREACH_STAGE (dev, st, si) {
       memcpy(dev->cbuf[si][index], bytes, size);
       memset(dev->cbuf[si][index] + size, 0, padded - size);
@@ -585,11 +854,14 @@ void
 rg_set_ssbo_bytes(rg_device *dev, uint32_t index, const void *bytes, uint32_t size)
 {
    uint32_t padded = align(MAX2(size, 16), 16);
-   struct pipe_resource *res = pipe_buffer_create(dev->screen, PIPE_BIND_SHADER_BUFFER, PIPE_USAGE_STREAM, padded);
+   /* the context's stream uploader (one mapped ring), not a new buffer each time: setBytes is per draw
+    * (relish-mtlnative profile 2026-12-11: buffer creation was ~10% of a one-draw command buffer) */
+   struct pipe_resource *res = NULL;
+   unsigned offset = 0;
+   u_upload_data_ref(dev->ctx->stream_uploader, 0, padded, 256, bytes, &offset, &res);
    if (!res)
       return;
-   dev->ctx->buffer_subdata(dev->ctx, res, PIPE_MAP_WRITE | PIPE_MAP_DISCARD_WHOLE_RESOURCE, 0, size, bytes);
-   struct pipe_shader_buffer sb = {.buffer = res, .buffer_offset = 0, .buffer_size = padded};
+   struct pipe_shader_buffer sb = {.buffer = res, .buffer_offset = offset, .buffer_size = padded};
    FOREACH_STAGE (dev, st, si)
       dev->ctx->set_shader_buffers(dev->ctx, st, index, 1, &sb, 0);
    pipe_resource_reference(&res, NULL);
@@ -605,11 +877,32 @@ rg_dispatch(rg_device *dev, const uint32_t groups[3], const uint32_t block[3])
    dev->ctx->launch_grid(dev->ctx, &info);
 }
 
+/* A texture over a buffer and the buffer are two gallium resources on one BO, and freedreno orders work by resource:
+ * a 2D-engine copy (its own batch, submitted at once) on one of them does not wait for the draw batch still being
+ * built that writes the other (a copy freedreno did as a draw, a render pass into an IOSurface texture). It ran first
+ * and read or overwrote stale memory: copies into a staging buffer for rows not 64-byte aligned came back wrong (every
+ * 426- and 574-wide WindowServer capture, replay 51), small Core Animation layers glitched. So whatever is pending is
+ * submitted before such a copy, and after a copy into a texture over a buffer. */
+static void
+rg_alias_flush(rg_device *dev, const char *why)
+{
+   static int told;
+   if (relish_note_c && told < 8) {
+      told++;
+      char line[128];
+      snprintf(line, sizeof(line), "pending work submitted before a copy on a shared BO (%s)", why);
+      relish_note_c(line);
+   }
+   dev->ctx->flush(dev->ctx, NULL, PIPE_FLUSH_ASYNC);
+}
+
 void
 rg_copy_buffer(rg_device *dev, rg_buffer *src, uint64_t src_offset, rg_buffer *dst, uint64_t dst_offset, uint64_t size)
 {
    if (!size)
       return;
+   if (src->aliased || dst->aliased)
+      rg_alias_flush(dev, "buffer copy");
    struct pipe_box box;
    u_box_1d((int)src_offset, (int)size, &box);
    dev->ctx->resource_copy_region(dev->ctx, dst->res, 0, (unsigned)dst_offset, 0, 0, src->res, 0, &box);
@@ -621,31 +914,68 @@ rg_fill_buffer(rg_device *dev, rg_buffer *buf, uint64_t offset, uint64_t size, u
    if (!size)
       return;
    /* the widest element the range allows: the 2D engine clears R32 a texel per 4 bytes */
+   if (buf->aliased)
+      rg_alias_flush(dev, "buffer fill");
    uint32_t v = value * 0x01010101u;
    int width = (offset % 4 == 0 && size % 4 == 0) ? 4 : (offset % 2 == 0 && size % 2 == 0) ? 2 : 1;
    dev->ctx->clear_buffer(dev->ctx, buf->res, (unsigned)offset, (unsigned)size, &v, width);
 }
 
-/* MTLPixelFormat -> pipe_format (the formats this layer maps so far) */
+/* MTLPixelFormat -> pipe_format: every uncompressed Metal color format with a gallium equal, and the depth/stencil
+ * formats. Whether freedreno renders or samples one is the screen's answer when the texture is made (A8Unorm and
+ * RGBA16Unorm were refused here: Core Animation's masks and wide-color layers, WindowServer 2026-12-11). */
 static enum pipe_format
 mtl_format(uint32_t f)
 {
    switch (f) {
+   case 1: return PIPE_FORMAT_A8_UNORM;             /* A8Unorm */
    case 10: return PIPE_FORMAT_R8_UNORM;            /* R8Unorm */
+   case 11: return PIPE_FORMAT_R8_SRGB;             /* R8Unorm_sRGB */
+   case 12: return PIPE_FORMAT_R8_SNORM;            /* R8Snorm */
+   case 13: return PIPE_FORMAT_R8_UINT;             /* R8Uint */
+   case 14: return PIPE_FORMAT_R8_SINT;             /* R8Sint */
+   case 20: return PIPE_FORMAT_R16_UNORM;           /* R16Unorm */
+   case 22: return PIPE_FORMAT_R16_SNORM;           /* R16Snorm */
+   case 23: return PIPE_FORMAT_R16_UINT;            /* R16Uint */
+   case 24: return PIPE_FORMAT_R16_SINT;            /* R16Sint */
    case 25: return PIPE_FORMAT_R16_FLOAT;           /* R16Float */
    case 30: return PIPE_FORMAT_R8G8_UNORM;          /* RG8Unorm */
+   case 31: return PIPE_FORMAT_R8G8_SRGB;           /* RG8Unorm_sRGB */
+   case 32: return PIPE_FORMAT_R8G8_SNORM;          /* RG8Snorm */
+   case 33: return PIPE_FORMAT_R8G8_UINT;           /* RG8Uint */
+   case 34: return PIPE_FORMAT_R8G8_SINT;           /* RG8Sint */
+   case 40: return PIPE_FORMAT_B5G6R5_UNORM;        /* B5G6R5Unorm */
+   case 43: return PIPE_FORMAT_B5G5R5A1_UNORM;      /* BGR5A1Unorm */
    case 53: return PIPE_FORMAT_R32_UINT;            /* R32Uint */
    case 54: return PIPE_FORMAT_R32_SINT;            /* R32Sint */
    case 55: return PIPE_FORMAT_R32_FLOAT;           /* R32Float */
+   case 60: return PIPE_FORMAT_R16G16_UNORM;        /* RG16Unorm */
+   case 62: return PIPE_FORMAT_R16G16_SNORM;        /* RG16Snorm */
+   case 63: return PIPE_FORMAT_R16G16_UINT;         /* RG16Uint */
+   case 64: return PIPE_FORMAT_R16G16_SINT;         /* RG16Sint */
    case 65: return PIPE_FORMAT_R16G16_FLOAT;        /* RG16Float */
    case 70: return PIPE_FORMAT_R8G8B8A8_UNORM;      /* RGBA8Unorm */
    case 71: return PIPE_FORMAT_R8G8B8A8_SRGB;       /* RGBA8Unorm_sRGB */
+   case 72: return PIPE_FORMAT_R8G8B8A8_SNORM;      /* RGBA8Snorm */
+   case 73: return PIPE_FORMAT_R8G8B8A8_UINT;       /* RGBA8Uint */
+   case 74: return PIPE_FORMAT_R8G8B8A8_SINT;       /* RGBA8Sint */
    case 80: return PIPE_FORMAT_B8G8R8A8_UNORM;      /* BGRA8Unorm */
    case 81: return PIPE_FORMAT_B8G8R8A8_SRGB;       /* BGRA8Unorm_sRGB */
    case 90: return PIPE_FORMAT_R10G10B10A2_UNORM;   /* RGB10A2Unorm */
+   case 91: return PIPE_FORMAT_R10G10B10A2_UINT;    /* RGB10A2Uint */
+   case 92: return PIPE_FORMAT_R11G11B10_FLOAT;     /* RG11B10Float */
+   case 93: return PIPE_FORMAT_R9G9B9E5_FLOAT;      /* RGB9E5Float */
+   case 94: return PIPE_FORMAT_B10G10R10A2_UNORM;   /* BGR10A2Unorm */
+   case 103: return PIPE_FORMAT_R32G32_UINT;        /* RG32Uint */
+   case 104: return PIPE_FORMAT_R32G32_SINT;        /* RG32Sint */
    case 105: return PIPE_FORMAT_R32G32_FLOAT;       /* RG32Float */
+   case 110: return PIPE_FORMAT_R16G16B16A16_UNORM; /* RGBA16Unorm */
+   case 112: return PIPE_FORMAT_R16G16B16A16_SNORM; /* RGBA16Snorm */
+   case 113: return PIPE_FORMAT_R16G16B16A16_UINT;  /* RGBA16Uint */
+   case 114: return PIPE_FORMAT_R16G16B16A16_SINT;  /* RGBA16Sint */
    case 115: return PIPE_FORMAT_R16G16B16A16_FLOAT; /* RGBA16Float */
    case 123: return PIPE_FORMAT_R32G32B32A32_UINT;  /* RGBA32Uint */
+   case 124: return PIPE_FORMAT_R32G32B32A32_SINT;  /* RGBA32Sint */
    case 125: return PIPE_FORMAT_R32G32B32A32_FLOAT; /* RGBA32Float */
    case 250: return PIPE_FORMAT_Z16_UNORM;           /* Depth16Unorm */
    case 252: return PIPE_FORMAT_Z32_FLOAT;           /* Depth32Float */
@@ -692,6 +1022,10 @@ rg_texture_create(rg_device *dev, uint32_t mtl_pixel_format, uint32_t type, uint
    if (!dev->screen->is_format_supported(dev->screen, pf, templ.target, templ.nr_samples, templ.nr_storage_samples,
                                          templ.bind))
       return NULL;
+   /* a mipmapped colour texture can be the blitter's target (generateMipmapsForTexture: rg_generate_mipmaps) */
+   if (templ.last_level && !util_format_is_depth_or_stencil(pf) &&
+       dev->screen->is_format_supported(dev->screen, pf, templ.target, 0, 0, templ.bind | PIPE_BIND_RENDER_TARGET))
+      templ.bind |= PIPE_BIND_RENDER_TARGET;
    rg_texture *tex = calloc(1, sizeof(*tex));
    tex->res = dev->screen->resource_create(dev->screen, &templ);
    if (!tex->res) {
@@ -740,7 +1074,105 @@ rg_texture_over_buffer(rg_device *dev, rg_buffer *buf, uint32_t mtl_pixel_format
    rg_texture *tex = calloc(1, sizeof(*tex));
    tex->res = res;
    tex->type = RG_TEX_2D;
+   tex->over_buffer = true;
+   buf->aliased = true;
    return tex;
+}
+
+/* The device's limits as gallium states them, for Metal's device queries (relish-metal nmb_device_answer):
+ * [0] max 2D size, [1] array layers, [2] 3D levels, [3] render targets, [4] viewports, [5] fragment sampler views,
+ * [6] fragment samplers, [7] fragment SSBOs, [8] fragment constant buffers, [9] compute threads per block,
+ * [10] compute shared memory, [11..13] BGRA8 render targets of 2, 4, 8 samples, [14] Z24S8 depth-stencil */
+void
+rg_device_limits(rg_device *dev, uint32_t out[RG_DEVICE_LIMITS])
+{
+   struct pipe_screen *s = dev->screen;
+   const struct pipe_shader_caps *fs = &s->shader_caps[MESA_SHADER_FRAGMENT];
+   out[0] = s->caps.max_texture_2d_size;
+   out[1] = s->caps.max_texture_array_layers;
+   out[2] = s->caps.max_texture_3d_levels;
+   out[3] = s->caps.max_render_targets;
+   out[4] = s->caps.max_viewports;
+   out[5] = fs->max_sampler_views;
+   out[6] = fs->max_texture_samplers;
+   out[7] = fs->max_shader_buffers;
+   out[8] = fs->max_const_buffers;
+   out[9] = s->compute_caps.max_threads_per_block;
+   out[10] = s->compute_caps.max_local_size;
+   for (unsigned i = 0; i < 3; i++) {
+      const unsigned n = 2u << i;
+      out[11 + i] = s->is_format_supported(s, PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_TEXTURE_2D, n, n, PIPE_BIND_RENDER_TARGET);
+   }
+   out[14] = s->is_format_supported(s, PIPE_FORMAT_Z24_UNORM_S8_UINT, PIPE_TEXTURE_2D, 0, 0, PIPE_BIND_DEPTH_STENCIL);
+}
+
+/* MTLTextureSwizzle (0 zero, 1 one, 2 red, 3 green, 4 blue, 5 alpha) as a gallium swizzle */
+static unsigned char
+mtl_swizzle(uint32_t s)
+{
+   static const unsigned char map[6] = {PIPE_SWIZZLE_0, PIPE_SWIZZLE_1, PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y, PIPE_SWIZZLE_Z,
+                                        PIPE_SWIZZLE_W};
+   return s < 6 ? map[s] : PIPE_SWIZZLE_X;
+}
+
+/* newTextureViewWithPixelFormat:textureType:levels:slices:swizzle: as a texture of its own over the same resource:
+ * sampled views read the given format, levels, slices and swizzle (swizzle: R, G, B, A as MTLTextureSwizzle). The
+ * format must have the resource's texel size; NULL when it does not or is unknown. */
+rg_texture *
+rg_texture_view(rg_device *dev, rg_texture *src, uint32_t mtl_pixel_format, uint32_t type, uint32_t first_level,
+                uint32_t levels, uint32_t first_slice, uint32_t slices, const uint32_t swizzle[4])
+{
+   enum pipe_format pf = mtl_format(mtl_pixel_format);
+   if (!src || pf == PIPE_FORMAT_NONE || util_format_get_blocksize(pf) != util_format_get_blocksize(src->res->format) ||
+       !levels || !slices)
+      return NULL;
+   const unsigned base_level = src->is_view ? src->first_level : 0;
+   const unsigned base_layer = src->is_view ? src->first_layer : 0;
+   if (base_level + first_level + levels - 1 > src->res->last_level)
+      return NULL;
+   rg_texture *tex = calloc(1, sizeof(*tex));
+   pipe_resource_reference(&tex->res, src->res);
+   tex->type = type;
+   tex->is_view = true;
+   tex->view_format = pf;
+   tex->first_level = base_level + first_level;
+   tex->last_level = tex->first_level + levels - 1;
+   tex->first_layer = base_layer + first_slice;
+   tex->last_layer = tex->first_layer + slices - 1;
+   for (unsigned i = 0; i < 4; i++)
+      tex->swizzle[i] = swizzle ? mtl_swizzle(swizzle[i]) : (unsigned char)(PIPE_SWIZZLE_X + i);
+   (void)dev;
+   return tex;
+}
+
+/* A texture made with a swizzle in its descriptor: every sampled view reads through it. */
+void
+rg_texture_set_swizzle(rg_device *dev, rg_texture *tex, const uint32_t swizzle[4])
+{
+   (void)dev;
+   if (!tex->is_view) {
+      tex->is_view = true;
+      tex->view_format = tex->res->format;
+      tex->first_level = 0;
+      tex->last_level = tex->res->last_level;
+      tex->first_layer = 0;
+      tex->last_layer = tex->res->target == PIPE_TEXTURE_3D ? 0 : tex->res->array_size - 1;
+   }
+   for (unsigned i = 0; i < 4; i++)
+      tex->swizzle[i] = mtl_swizzle(swizzle[i]);
+   for (unsigned i = 0; i < ARRAY_SIZE(tex->views); i++)
+      pipe_sampler_view_release_ptr(&tex->views[i]);
+}
+
+/* generateMipmapsForTexture: every level from level 0, every slice, linear filter (gallium's blitter) */
+bool
+rg_generate_mipmaps(rg_device *dev, rg_texture *tex)
+{
+   struct pipe_resource *r = tex->res;
+   if (!r->last_level)
+      return true;
+   const unsigned last_layer = r->target == PIPE_TEXTURE_3D ? 0 : r->array_size - 1;
+   return util_gen_mipmap(dev->ctx, r, r->format, 0, r->last_level, 0, last_layer, PIPE_TEX_FILTER_LINEAR);
 }
 
 void
@@ -800,8 +1232,12 @@ rg_copy_texture(rg_device *dev, rg_texture *src, uint32_t src_slice, uint32_t sr
    struct pipe_box box;
    tex_box(src, src_slice, src_origin, size, &box);
    unsigned dz = dst->type == RG_TEX_3D ? dst_origin[2] : dst_slice;
+   if (src->over_buffer || dst->over_buffer)
+      rg_alias_flush(dev, "texture copy");
    dev->ctx->resource_copy_region(dev->ctx, dst->res, dst_level, dst_origin[0], dst_origin[1], dz, src->res, src_level,
                                   &box);
+   if (dst->over_buffer)
+      dev->ctx->flush(dev->ctx, NULL, PIPE_FLUSH_ASYNC); /* if freedreno copied with a draw: before the buffer is used */
 }
 
 rg_sampler *
@@ -878,10 +1314,22 @@ texture_view(rg_device *dev, rg_texture *tex, int32_t level)
    unsigned slot = level < 0 ? 0 : 1 + MIN2((unsigned)level, RG_MAX_VIEW_LEVELS - 1);
    if (!tex->views[slot]) {
       struct pipe_sampler_view templ;
-      u_sampler_view_default_template(&templ, tex->res, tex->res->format);
+      u_sampler_view_default_template(&templ, tex->res, tex->is_view ? tex->view_format : tex->res->format);
+      if (tex->is_view) {
+         templ.u.tex.first_level = tex->first_level;
+         templ.u.tex.last_level = tex->last_level;
+         if (tex->res->target != PIPE_TEXTURE_3D) {
+            templ.u.tex.first_layer = tex->first_layer;
+            templ.u.tex.last_layer = tex->last_layer;
+         }
+         templ.swizzle_r = tex->swizzle[0];
+         templ.swizzle_g = tex->swizzle[1];
+         templ.swizzle_b = tex->swizzle[2];
+         templ.swizzle_a = tex->swizzle[3];
+      }
       if (level >= 0) {
-         templ.u.tex.first_level = level;
-         templ.u.tex.last_level = level;
+         templ.u.tex.first_level += level;
+         templ.u.tex.last_level = templ.u.tex.first_level;
       }
       tex->views[slot] = dev->ctx->create_sampler_view(dev->ctx, tex->res, &templ);
    }
@@ -891,6 +1339,10 @@ texture_view(rg_device *dev, rg_texture *tex, int32_t level)
 void
 rg_set_texture(rg_device *dev, uint32_t index, rg_texture *tex, int32_t level)
 {
+   /* diagnostic (/var/local/relish-nmb-alias-sample-flush): pending work submitted before a texture over a buffer is
+    * sampled, in case an earlier pass wrote its BO through another gallium resource (Codex review 2026-12-13, #1) */
+   if (tex && tex->over_buffer && rg_alias_sample_flush)
+      rg_alias_flush(dev, "sample texture over buffer");
    struct pipe_sampler_view *view = tex ? texture_view(dev, tex, level) : NULL;
    if (rg_debug())
       fprintf(stderr, "rg: set_texture stages 0x%x index %u view %p res %p fmt %u target %u level %d\n", dev->stages, index,
@@ -958,6 +1410,170 @@ rg_shader_create(rg_device *dev, uint32_t stage, const uint32_t *words, uint32_t
       return NULL;
    }
    return sh;
+}
+
+/* the optimization nir_opt_varyings runs between its steps: ir3's own loop, as Turnip's tu_link_shaders does (a
+ * reduced generic set left an undefined value in Core Animation's fragment shader that read as an uninitialized
+ * register, a different picture every draw) */
+/* a runtime switch for the linked compile, read at each compile: /var/local/relish-nmb-NAME exists */
+static bool
+rg_link_switch(const char *name)
+{
+   char path[96];
+   snprintf(path, sizeof(path), "/var/local/relish-nmb-%s", name);
+   return access(path, F_OK) == 0;
+}
+
+static void
+rg_link_optimize(nir_shader *s, void *data)
+{
+   struct ir3_optimize_options options = {0};
+   ir3_optimize_loop((struct ir3_compiler *)data, &options, s);
+}
+
+static rg_shader *
+rg_shader_wrap(rg_device *dev, mesa_shader_stage st, nir_shader *nir)
+{
+   struct pipe_shader_state state = {.type = PIPE_SHADER_IR_NIR, .ir.nir = nir};
+   rg_shader *sh = calloc(1, sizeof(*sh));
+   sh->stage = st;
+   sh->cso = st == MESA_SHADER_VERTEX ? dev->ctx->create_vs_state(dev->ctx, &state)
+                                      : dev->ctx->create_fs_state(dev->ctx, &state);
+   if (!sh->cso) {
+      free(sh);
+      return NULL;
+   }
+   return sh;
+}
+
+/* A render pipeline's vertex and fragment shaders compiled together and linked the way Turnip links them
+ * (nir_opt_varyings_bulk after finalize). Compiled one at a time, a fragment shader that reads an output the vertex
+ * shader leaves undefined for its specialization (Core Animation's fixed_vert_lph_gen with fc_vertex_layout 0 stores
+ * undef to its four texture-coordinate outputs, which fixed_frag_lph_cpf still reads) interpolated whatever earlier
+ * draws left in the varying slots: a different picture every draw (the black flicker and the smeared menu-bar
+ * backdrop, WindowServer, 2026-12-12). Linked, those inputs become undefined in the fragment shader and fold to
+ * constants exactly as on the stock driver. */
+bool
+rg_shaders_create_linked(rg_device *dev, const uint32_t *vs_words, uint32_t vs_nwords, const char *vs_entry,
+                         const uint32_t *fs_words, uint32_t fs_nwords, const char *fs_entry, const rg_spec *spec,
+                         uint32_t nspec, const rg_binding *bindings, uint32_t nbindings, rg_shader **vs_out,
+                         rg_shader **fs_out)
+{
+   *vs_out = *fs_out = NULL;
+   /* switches: no-link (each stage alone, as before), no-undef-zero, no-pntc-tex7 */
+   bool nolink = rg_link_switch("no-link"), nozero = rg_link_switch("no-undef-zero"),
+        nopntc = rg_link_switch("no-pntc-tex7");
+   static int told_sw;
+   if ((nolink || nozero || nopntc) && told_sw++ < 4 && relish_note_c) {
+      char line[160];
+      snprintf(line, sizeof(line), "linked compile switches: no-link %d, no-undef-zero %d, no-pntc-tex7 %d", nolink, nozero,
+               nopntc);
+      relish_note_c(line);
+   }
+   if (nolink) {
+      *vs_out = rg_shader_create(dev, 0, vs_words, vs_nwords, vs_entry, spec, nspec, bindings, nbindings);
+      *fs_out = rg_shader_create(dev, 1, fs_words, fs_nwords, fs_entry, spec, nspec, bindings, nbindings);
+      if (!*vs_out || !*fs_out) {
+         rg_shader_destroy(dev, *vs_out);
+         rg_shader_destroy(dev, *fs_out);
+         *vs_out = *fs_out = NULL;
+         return false;
+      }
+      return true;
+   }
+   nir_shader *v = compile_nir(dev, MESA_SHADER_VERTEX, vs_words, vs_nwords, vs_entry, spec, nspec, bindings, nbindings);
+   nir_shader *f = compile_nir(dev, MESA_SHADER_FRAGMENT, fs_words, fs_nwords, fs_entry, spec, nspec, bindings, nbindings);
+   if (!v || !f) {
+      ralloc_free(v);
+      ralloc_free(f);
+      return false;
+   }
+   dev->screen->finalize_nir(dev->screen, v, true);
+   dev->screen->finalize_nir(dev->screen, f, true);
+   uint64_t before = v->info.outputs_written;
+   nir_shader *pair[2] = {v, f};
+   nir_opt_varyings_bulk(pair, 2, true, UINT32_MAX, UINT32_MAX, rg_link_optimize, fd_screen(dev->screen)->compiler);
+   static int told;
+   if (v->info.outputs_written != before && told++ < 16 && relish_note_c) {
+      char line[200];
+      snprintf(line, sizeof(line), "linked %s -> %s: vertex outputs 0x%llx -> 0x%llx", vs_entry ? vs_entry : "?",
+               fs_entry ? fs_entry : "?", (unsigned long long)before, (unsigned long long)v->info.outputs_written);
+      relish_note_c(line);
+   }
+   /* What linking leaves undefined (Core Animation's fragment shader keeps a 1-bit undef that picks a branch) gets no
+    * register write in ir3 and reads whatever the register held: still a different picture every draw. Zero it. */
+   bool vz = false, fz = false;
+   if (!nozero) {
+      NIR_PASS(vz, v, nir_lower_undef_to_zero, NULL);
+      NIR_PASS(fz, f, nir_lower_undef_to_zero, NULL);
+   }
+   static int told_undef;
+   if ((vz || fz) && told_undef++ < 16 && relish_note_c) {
+      char line[200];
+      snprintf(line, sizeof(line), "linked %s -> %s: undefined values set to zero in the%s%s shader", vs_entry ? vs_entry : "?",
+               fs_entry ? fs_entry : "?", vz ? " vertex" : "", fz ? " fragment" : "");
+      relish_note_c(line);
+   }
+   /* The point coordinate (PNTC) has no vertex-shader producer: the hardware replaces it only when points are drawn,
+    * and for anything else the fragment shader read the varying linked to r63 (nothing), a different value every draw
+    * (Core Animation's fixed_frag_lph_cpf reads it on triangles). ir3 takes no PNTC vertex output, so the fragment
+    * shader reads it from TEX7 instead, which the vertex shader writes as (0, 0) and the rasterizer's sprite
+    * replacement (sprite_coord_enable bit 7, lower-left mode: the same flipped T gallium gives PNTC) turns into the
+    * sprite coordinate for point draws. Triangles read a defined zero. */
+   if (!nopntc && (f->info.inputs_read & BITFIELD64_BIT(VARYING_SLOT_PNTC)) &&
+       !(f->info.inputs_read & BITFIELD64_BIT(VARYING_SLOT_TEX7)) &&
+       !(v->info.outputs_written & BITFIELD64_BIT(VARYING_SLOT_TEX7))) {
+      nir_foreach_function_impl (fimpl, f) {
+         nir_foreach_block (blk, fimpl) {
+            nir_foreach_instr (instr, blk) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+               if (in->intrinsic != nir_intrinsic_load_input && in->intrinsic != nir_intrinsic_load_interpolated_input)
+                  continue;
+               nir_io_semantics sem = nir_intrinsic_io_semantics(in);
+               if (sem.location != VARYING_SLOT_PNTC)
+                  continue;
+               sem.location = VARYING_SLOT_TEX7;
+               nir_intrinsic_set_io_semantics(in, sem);
+            }
+         }
+      }
+      f->info.inputs_read &= ~BITFIELD64_BIT(VARYING_SLOT_PNTC);
+      f->info.inputs_read |= BITFIELD64_BIT(VARYING_SLOT_TEX7);
+      NIR_PASS(_, f, nir_recompute_io_bases, nir_var_shader_in);
+
+      nir_function_impl *impl = nir_shader_get_entrypoint(v);
+      nir_builder b = nir_builder_at(nir_after_impl(impl));
+      nir_intrinsic_instr *st = nir_store_output(&b, nir_imm_vec2(&b, 0.0f, 0.0f), nir_imm_int(&b, 0));
+      nir_intrinsic_set_base(st, 0);
+      nir_intrinsic_set_write_mask(st, 0x3);
+      nir_intrinsic_set_component(st, 0);
+      nir_intrinsic_set_src_type(st, nir_type_float32);
+      nir_io_semantics sem = {0};
+      sem.location = VARYING_SLOT_TEX7;
+      sem.num_slots = 1;
+      nir_intrinsic_set_io_semantics(st, sem);
+      v->info.outputs_written |= BITFIELD64_BIT(VARYING_SLOT_TEX7);
+      nir_progress(true, impl, nir_metadata_control_flow);
+      NIR_PASS(_, v, nir_recompute_io_bases, nir_var_shader_out);
+      static int told_pntc;
+      if (told_pntc++ < 8 && relish_note_c) {
+         char line[160];
+         snprintf(line, sizeof(line), "linked %s -> %s: point coordinate read from TEX7, written as 0 (non-point draws)",
+                  vs_entry ? vs_entry : "?", fs_entry ? fs_entry : "?");
+         relish_note_c(line);
+      }
+   }
+   *vs_out = rg_shader_wrap(dev, MESA_SHADER_VERTEX, v);
+   *fs_out = rg_shader_wrap(dev, MESA_SHADER_FRAGMENT, f);
+   if (!*vs_out || !*fs_out) {
+      rg_shader_destroy(dev, *vs_out);
+      rg_shader_destroy(dev, *fs_out);
+      *vs_out = *fs_out = NULL;
+      return false;
+   }
+   return true;
 }
 
 void
@@ -1148,6 +1764,16 @@ rg_set_raster(rg_device *dev, uint32_t cull, uint32_t winding, uint32_t fill, ui
       rs.point_size_per_vertex = 1;
       rs.line_width = 1.0f;
       rs.point_quad_rasterization = 1;
+      /* PNTC (a fragment shader's [[point_coord]]) is the sprite coordinate, origin top left as in Metal */
+      /* bit 7: TEX7, where a linked fragment shader reads the point coordinate (rg_shaders_create_linked); lower-left
+       * mode gives TEX7 the same flipped T that gallium always gives PNTC */
+      if (rg_link_switch("no-pntc-tex7")) {
+         rs.sprite_coord_enable = 1u << 8;
+         rs.sprite_coord_mode = PIPE_SPRITE_COORD_UPPER_LEFT;
+      } else {
+         rs.sprite_coord_enable = (1u << 8) | (1u << 7);
+         rs.sprite_coord_mode = PIPE_SPRITE_COORD_LOWER_LEFT;
+      }
       rs.scissor = 1; /* Metal always scissors (to the whole pass by default) */
       rs.multisample = ms;
       dev->rast[key] = dev->ctx->create_rasterizer_state(dev->ctx, &rs);
@@ -1158,6 +1784,16 @@ rg_set_raster(rg_device *dev, uint32_t cull, uint32_t winding, uint32_t fill, ui
 void
 rg_set_viewport(rg_device *dev, double x, double y, double w, double h, double znear, double zfar)
 {
+   rg_set_viewport_index(dev, 0, x, y, w, h, znear, zfar);
+}
+
+/* one of setViewports:count:'s viewports (index < 16, the a6xx's; a shader's [[viewport_array_index]] picks it) */
+void
+rg_set_viewport_index(rg_device *dev, uint32_t index, double x, double y, double w, double h, double znear,
+                      double zfar)
+{
+   if (index >= PIPE_MAX_VIEWPORTS)
+      return;
    /* metal2vulkan's shaders are Vulkan's: y down in clip space; Metal's clip space is y up, so the viewport is
     * flipped, as a Vulkan consumer does with a negative height (y + h, -h) */
    struct pipe_viewport_state vp = {0};
@@ -1171,14 +1807,23 @@ rg_set_viewport(rg_device *dev, double x, double y, double w, double h, double z
    vp.swizzle_y = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Y;
    vp.swizzle_z = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Z;
    vp.swizzle_w = PIPE_VIEWPORT_SWIZZLE_POSITIVE_W;
-   dev->ctx->set_viewport_states(dev->ctx, 0, 1, &vp);
+   dev->ctx->set_viewport_states(dev->ctx, index, 1, &vp);
 }
 
 void
 rg_set_scissor(rg_device *dev, uint32_t x, uint32_t y, uint32_t w, uint32_t h)
 {
+   rg_set_scissor_index(dev, 0, x, y, w, h);
+}
+
+/* one of setScissorRects:count:'s rectangles (the viewport of the same index's) */
+void
+rg_set_scissor_index(rg_device *dev, uint32_t index, uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+{
+   if (index >= PIPE_MAX_VIEWPORTS)
+      return;
    struct pipe_scissor_state sc = {.minx = x, .miny = y, .maxx = x + w, .maxy = y + h};
-   dev->ctx->set_scissor_states(dev->ctx, 0, 1, &sc);
+   dev->ctx->set_scissor_states(dev->ctx, index, 1, &sc);
 }
 
 static void
@@ -1242,8 +1887,12 @@ rg_begin_render(rg_device *dev, const rg_pass_desc *p)
    rg_set_stencil_ref(dev, 0, 0);
    const float zero[4] = {0, 0, 0, 0};
    rg_set_blend_color(dev, zero);
-   rg_set_viewport(dev, 0, 0, fb.width, fb.height, 0, 1);
-   rg_set_scissor(dev, 0, 0, fb.width, fb.height);
+   /* every viewport and scissor index the whole pass: a shader's [[viewport_array_index]] above the ones the encoder
+    * sets draws as Metal's default viewport would */
+   for (uint32_t i = 0; i < PIPE_MAX_VIEWPORTS; i++) {
+      rg_set_viewport_index(dev, i, 0, 0, fb.width, fb.height, 0, 1);
+      rg_set_scissor_index(dev, i, 0, 0, fb.width, fb.height);
+   }
    rg_set_raster(dev, 0, 0, 0, 0);
    rg_bind_dsa(dev, NULL);
    /* each color attachment its own clear color: one clear per attachment */
@@ -1265,6 +1914,16 @@ rg_begin_render(rg_device *dev, const rg_pass_desc *p)
       union pipe_color_union none = {0};
       dev->ctx->clear(dev->ctx, buffers, 0, 0xff, NULL, &none, p->clear_depth, p->clear_stencil & 0xff);
    }
+}
+
+/* Before a draw whose fragment function reads the color attachment (Metal programmable blending, raster order) when
+ * an earlier draw of the pass may have written the pixels it reads: the earlier writes made visible to the texture pipe
+ * the fetch reads through (CCU clean, UCHE invalidate, WFI). freedreno's FLUSH_PER_OVERLAP alone left window edges
+ * blended with the desktop instead of the shadow drawn under them (2026-12-13). */
+void
+rg_fb_fetch_barrier(rg_device *dev)
+{
+   dev->ctx->texture_barrier(dev->ctx, PIPE_TEXTURE_BARRIER_FRAMEBUFFER);
 }
 
 void
@@ -1409,11 +2068,10 @@ rg_set_vertex_buffers(rg_device *dev, uint32_t count, const rg_vb *vbs)
          vb[i].buffer.resource = vbs[i].buffer->res;
          vb[i].buffer_offset = (unsigned)vbs[i].offset;
       } else if (vbs[i].bytes && vbs[i].size) {
-         temps[i] = pipe_buffer_create(dev->screen, PIPE_BIND_VERTEX_BUFFER, PIPE_USAGE_STREAM, vbs[i].size);
-         if (temps[i])
-            dev->ctx->buffer_subdata(dev->ctx, temps[i], PIPE_MAP_WRITE | PIPE_MAP_DISCARD_WHOLE_RESOURCE, 0,
-                                     vbs[i].size, vbs[i].bytes);
+         unsigned offset = 0;
+         u_upload_data_ref(dev->ctx->stream_uploader, 0, vbs[i].size, 16, vbs[i].bytes, &offset, &temps[i]);
          vb[i].buffer.resource = temps[i];
+         vb[i].buffer_offset = offset;
       }
    }
    dev->ctx->set_vertex_buffers(dev->ctx, count, vb); /* gallium takes its own references */

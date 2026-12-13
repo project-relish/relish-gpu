@@ -1,0 +1,51 @@
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_resource.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_resource.cc
+@@ -298,7 +298,20 @@
+       return false;
+    }
+ 
+-   if (rsc->layout.size > fd_bo_size(rsc->bo)) {
++   /* relish-gpu: the linear layout pads the last level to a multiple of 4 rows (GMEM's 16x4 resolves), but a surface
++    * imported from another process (an IOSurface, a no-copy Metal buffer) holds only its own rows: WindowServer's
++    * 1325x974 BGRA8 capture destination was 3 rows short, refused, and Core Animation aborted. Such a texture fits
++    * when its own rows do; it is then marked relish_short_rows and rendered to in sysmem only (fd_gmem_render_tiles),
++    * which writes no rows past its height. */
++   uint64_t need = rsc->layout.size;
++   if (rsc->layout.size > fd_bo_size(rsc->bo) && !rsc->layout.tile_mode && !rsc->layout.ubwc &&
++       prsc->last_level == 0 && prsc->array_size == 1 && prsc->depth0 == 1) {
++      need = rsc->layout.slices[0].offset +
++             (uint64_t)rsc->layout.pitch0 * (util_format_get_nblocksy(prsc->format, prsc->height0) - 1) +
++             (uint64_t)util_format_get_stride(prsc->format, prsc->width0);
++      rsc->relish_short_rows = need <= fd_bo_size(rsc->bo);
++   }
++   if (need > fd_bo_size(rsc->bo)) {
+       if (FD_DBG(LAYOUT))
+          mesa_loge("invalid size (%" PRIu64 " vs %u) for: %" PRSC_FMT, rsc->layout.size,
+                    fd_bo_size(rsc->bo), PRSC_ARGS(prsc));
+--- a/src/gallium/drivers/freedreno/freedreno_gmem.c
++++ b/src/gallium/drivers/freedreno/freedreno_gmem.c
+@@ -743,6 +743,12 @@
+    if (pfb->zsbuf.texture && pfb->zsbuf.first_layer < pfb->zsbuf.last_layer)
+       sysmem = true;
+ 
++   /* relish-gpu: a render target without the rows a tile resolve writes past its height (relish_short_rows) */
++   for (unsigned i = 0; i < pfb->nr_cbufs; i++) {
++      if (pfb->cbufs[i].texture && fd_resource(pfb->cbufs[i].texture)->relish_short_rows)
++         sysmem = true;
++   }
++
+    /* Tessellation doesn't seem to support tiled rendering so fall back to
+     * bypass.
+     */
+--- a/src/gallium/drivers/freedreno/freedreno_resource.h
++++ b/src/gallium/drivers/freedreno/freedreno_resource.h
+@@ -111,6 +111,9 @@
+    /* buffer range that has been initialized */
+    struct util_range valid_buffer_range;
+    bool valid;
++   /* relish-gpu: a linear surface imported from another process that holds only its own rows, not the 4-row
++    * padding GMEM's 16x4 resolves write: rendered to in sysmem (bypass) only (fd6 layout_resource_for_handle) */
++   bool relish_short_rows;
+    struct renderonly_scanout *scanout;
+ 
+    /* reference to the resource holding stencil data for a z32_s8 texture */

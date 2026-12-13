@@ -31,6 +31,7 @@ enum rg_binding_kind {
    RG_BIND_SAMPLER = 2,  /* sampler state `index` */
    RG_BIND_IMAGE = 3,    /* storage image: shader image `index` */
    RG_BIND_COMBINED = 4, /* combined image sampler: sampler view and sampler state `index` */
+   RG_BIND_ATTACHMENT = 5, /* input attachment: color attachment `index`, read by framebuffer fetch */
 };
 
 typedef struct rg_binding {
@@ -75,6 +76,15 @@ void rg_buffer_destroy(rg_device *dev, rg_buffer *buf);
 rg_buffer *rg_buffer_create_user(rg_device *dev, void *ptr, uint64_t size);
 /* clean + invalidate the CPU's data caches over [ptr, ptr + size) (dc civac; then dsb) */
 void rg_cpu_cache_flush(const void *ptr, uint64_t size);
+/* the same over only the pages still mapped readable; returns the bytes skipped */
+uint64_t rg_cpu_cache_flush_mapped(const void *ptr, uint64_t size);
+/* every render pass in sysmem (bypass), none in GMEM tiles: a test switch (patch 0018) */
+void rg_set_force_sysmem(bool on);
+void rg_set_binning(bool on);
+/* the pass's earlier writes visible to a framebuffer fetch (texture_barrier FRAMEBUFFER) */
+void rg_fb_fetch_barrier(rg_device *dev);
+/* a diagnostic: flush before sampling a texture over a buffer */
+void rg_set_alias_sample_flush(bool on);
 
 /* A compute shader from SPIR-V (metal2vulkan's), specialized, with its layout's bindings. NULL on failure. */
 rg_compute *rg_compute_create(rg_device *dev, const uint32_t *words, uint32_t nwords, const char *entry,
@@ -138,6 +148,12 @@ typedef struct rg_shader rg_shader;
 rg_shader *rg_shader_create(rg_device *dev, uint32_t stage, const uint32_t *words, uint32_t nwords, const char *entry,
                             const rg_spec *spec, uint32_t nspec, const rg_binding *bindings, uint32_t nbindings);
 void rg_shader_destroy(rg_device *dev, rg_shader *sh);
+/* a render pipeline's vertex and fragment shaders compiled together and linked (unused varyings removed, inputs the
+ * vertex shader leaves undefined folded in the fragment shader), as Turnip does; false if either fails */
+bool rg_shaders_create_linked(rg_device *dev, const uint32_t *vs_words, uint32_t vs_nwords, const char *vs_entry,
+                              const uint32_t *fs_words, uint32_t fs_nwords, const char *fs_entry, const rg_spec *spec,
+                              uint32_t nspec, const rg_binding *bindings, uint32_t nbindings, rg_shader **vs_out,
+                              rg_shader **fs_out);
 
 /* a render pipeline's fixed-function state: Vulkan values (VkBlendFactor, VkBlendOp, VkColorComponentFlags) */
 typedef struct rg_blend_rt {
@@ -197,6 +213,10 @@ void rg_end_render(rg_device *dev);
 void rg_set_viewport(rg_device *dev, double x, double y, double w, double h, double znear, double zfar);
 /* MTLScissorRect */
 void rg_set_scissor(rg_device *dev, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+/* setViewports:count: / setScissorRects:count:: the viewport or scissor of one index (below 16) */
+void rg_set_viewport_index(rg_device *dev, uint32_t index, double x, double y, double w, double h, double znear,
+                           double zfar);
+void rg_set_scissor_index(rg_device *dev, uint32_t index, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 /* Vertex fetch (a pipeline's vertex descriptor, as metal2vulkan's vertex input state). vk_format: VkFormat; the
  * attributes feed the vertex shader's inputs in location order. */
 typedef struct rg_vertex_attr {
@@ -235,6 +255,15 @@ rg_fence *rg_flush(rg_device *dev);
 bool rg_fence_wait(rg_device *dev, rg_fence *fence, uint64_t timeout_ns);
 bool rg_fence_wait_detached(rg_device *dev, rg_fence *fence, uint64_t timeout_ns);
 void rg_fence_destroy(rg_device *dev, rg_fence *fence);
+
+#define RG_DEVICE_LIMITS 15
+void rg_device_limits(rg_device *dev, uint32_t out[RG_DEVICE_LIMITS]);
+
+/* texture views, descriptor swizzles, mipmap generation (M5 batch, 2026-12-11) */
+rg_texture *rg_texture_view(rg_device *dev, rg_texture *src, uint32_t mtl_pixel_format, uint32_t type, uint32_t first_level,
+                            uint32_t levels, uint32_t first_slice, uint32_t slices, const uint32_t swizzle[4]);
+void rg_texture_set_swizzle(rg_device *dev, rg_texture *tex, const uint32_t swizzle[4]);
+bool rg_generate_mipmaps(rg_device *dev, rg_texture *tex);
 
 #ifdef __cplusplus
 }

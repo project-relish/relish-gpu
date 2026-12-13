@@ -1,7 +1,7 @@
 #!/bin/sh
 # M5: NativeAdrenoMetal.bundle (UniXNU's macOS Metal plugin) with relish-metal inside, for macOS 27 on the phone.
 #
-#   sh build-m5-plugin.sh          -> out/m5/NativeAdrenoMetal.bundle
+#   sh build-m5-plugin.sh          -> out/m5-plugin/NativeAdrenoMetal.bundle (tools/m5/install-plugin.sh puts it on the phone)
 #
 # The plugin is UniXNU's own (drivers/AdrenoMetal: NativeAdrenoMetalPlugin.mm + NativeBridgeMetalFrontend.mm), relinked:
 # its metal2vulkan bridge keeps working for every process, renamed to m2v_nmb_* (llvm-objcopy), and every nmb_* call
@@ -19,7 +19,7 @@ UB=${UNIXNU_BUILD:-$U/build/adreno-metal-plugin-macos27}
 # the frontend sources: the checkout's, or (ADRENOMETAL=, from tools/m5/find-frontend.sh) the commit the stock build was
 # made from, so the frontend and the stock build's bridge archive agree
 AM=${ADRENOMETAL:-$U/drivers/AdrenoMetal}
-OUT=$here/out/m5
+OUT=$here/out/m5-plugin
 NMB=$here/out/librelish_nmb.dylib
 [ -f "$NMB" ] || { echo "build-m5-plugin.sh: no $NMB (run build-m4.sh)"; exit 1; }
 for f in libadreno_metal_bridge_pac.a RustPacBoundary.o AdrenoPM4.o NativeAdrenoMetal.bundle/Contents/MacOS/libvulkan_freedreno.dylib; do
@@ -41,6 +41,8 @@ if [ "$SRC" != "$BUILT" ]; then
 	echo "  cd $U && python3 scripts/build-adreno-metal-plugin.py --target macos27   (a new stock build)"
 	exit 1
 fi
+LOWER=${LOWER_MACHO:-$here/../relish-shim/tools/pac/lower-macho.py}
+[ -f "$LOWER" ] || { echo "build-m5-plugin.sh: no $LOWER (set LOWER_MACHO)"; exit 1; }
 OBJCOPY=$(ls /opt/homebrew/opt/llvm/bin/llvm-objcopy 2>/dev/null || command -v llvm-objcopy || true)
 [ -n "$OBJCOPY" ] || { echo "build-m5-plugin.sh: no llvm-objcopy (brew install llvm)"; exit 1; }
 
@@ -76,6 +78,8 @@ echo "== Turnip and librelish_nmb.dylib beside it"
 cp "$UB/NativeAdrenoMetal.bundle/Contents/MacOS/libvulkan_freedreno.dylib" "$B/Contents/MacOS/"
 cp "$NMB" "$B/Contents/MacOS/librelish_nmb.dylib"
 strip -x "$B/Contents/MacOS/librelish_nmb.dylib"
+# no pointer authentication on the phone's CPU: every PAC branch/return would trap into the kernel's emulation (build-m4.sh)
+python3 "$LOWER" "$EXE" "$B/Contents/MacOS/libvulkan_freedreno.dylib" "$B/Contents/MacOS/librelish_nmb.dylib"
 codesign --force --sign - --pagesize 4096 --identifier org.project-relish.relish-nmb "$B/Contents/MacOS/librelish_nmb.dylib"
 python3 - "$UB/NativeAdrenoMetal.bundle/Contents/Resources/gpu-build.json" "$B/Contents/Resources/gpu-build.json" <<'PY'
 import json, sys, subprocess
@@ -89,10 +93,3 @@ codesign --verify --strict "$B"
 ls -la "$B/Contents/MacOS"
 echo "build-m5-plugin.sh: done ($B)"
 
-echo "== relish-mtltest (system Metal API, either driver) and kernels.metallib"
-xcrun -sdk macosx metal -c "$here/tools/m3/kernels.metal" -o "$OUT/kernels.air"
-xcrun -sdk macosx metallib "$OUT/kernels.air" -o "$OUT/kernels.metallib"
-xcrun clang -target arm64e-apple-macos27.0 -isysroot "$SDK" -O2 -fobjc-arc -Wall -o "$OUT/relish-mtltest" \
-	"$here/tools/m5/relish_mtltest.m" -framework Foundation -framework Metal -framework IOSurface
-codesign -f -s - "$OUT/relish-mtltest"
-echo "build-m5-plugin.sh: relish-mtltest done"

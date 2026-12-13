@@ -40,6 +40,7 @@ pub const RG_BIND_TEXTURE: u32 = 1;
 pub const RG_BIND_SAMPLER: u32 = 2;
 pub const RG_BIND_IMAGE: u32 = 3;
 pub const RG_BIND_COMBINED: u32 = 4;
+pub const RG_BIND_ATTACHMENT: u32 = 5;
 
 pub const RG_STAGE_VS: u32 = 1;
 pub const RG_STAGE_FS: u32 = 2;
@@ -197,6 +198,11 @@ extern "C" {
     pub fn rg_buffer_destroy(dev: *mut rg_device, buf: *mut rg_buffer);
     pub fn rg_buffer_create_user(dev: *mut rg_device, ptr: *mut c_void, size: u64) -> *mut rg_buffer;
     pub fn rg_cpu_cache_flush(ptr: *const c_void, size: u64);
+    pub fn rg_cpu_cache_flush_mapped(ptr: *const c_void, size: u64) -> u64;
+    pub fn rg_set_force_sysmem(on: bool);
+    pub fn rg_set_binning(on: bool);
+    pub fn rg_fb_fetch_barrier(dev: *mut rg_device);
+    pub fn rg_set_alias_sample_flush(on: bool);
     pub fn rg_fence_wait_detached(dev: *mut rg_device, fence: *mut rg_fence, timeout_ns: u64) -> bool;
 
     pub fn rg_compute_create(
@@ -236,6 +242,20 @@ extern "C" {
         samples: u32,
     ) -> *mut rg_texture;
     pub fn rg_texture_destroy(dev: *mut rg_device, tex: *mut rg_texture);
+    pub fn rg_texture_view(
+        dev: *mut rg_device,
+        src: *mut rg_texture,
+        mtl_pixel_format: u32,
+        ty: u32,
+        first_level: u32,
+        levels: u32,
+        first_slice: u32,
+        slices: u32,
+        swizzle: *const u32,
+    ) -> *mut rg_texture;
+    pub fn rg_texture_set_swizzle(dev: *mut rg_device, tex: *mut rg_texture, swizzle: *const u32);
+    pub fn rg_generate_mipmaps(dev: *mut rg_device, tex: *mut rg_texture) -> bool;
+    pub fn rg_device_limits(dev: *mut rg_device, out: *mut u32);
     pub fn rg_texture_over_buffer(
         dev: *mut rg_device,
         buf: *mut rg_buffer,
@@ -300,6 +320,21 @@ extern "C" {
         nbindings: u32,
     ) -> *mut rg_shader;
     pub fn rg_shader_destroy(dev: *mut rg_device, sh: *mut rg_shader);
+    pub fn rg_shaders_create_linked(
+        dev: *mut rg_device,
+        vs_words: *const u32,
+        vs_nwords: u32,
+        vs_entry: *const c_char,
+        fs_words: *const u32,
+        fs_nwords: u32,
+        fs_entry: *const c_char,
+        spec: *const rg_spec,
+        nspec: u32,
+        bindings: *const rg_binding,
+        nbindings: u32,
+        vs_out: *mut *mut rg_shader,
+        fs_out: *mut *mut rg_shader,
+    ) -> bool;
     pub fn rg_render_state_create(dev: *mut rg_device, desc: *const rg_render_desc) -> *mut rg_render_state;
     pub fn rg_render_state_destroy(dev: *mut rg_device, rs: *mut rg_render_state);
     pub fn rg_begin_render(dev: *mut rg_device, pass: *const rg_pass_desc);
@@ -333,6 +368,8 @@ extern "C" {
         base_instance: u32,
     );
     pub fn rg_set_viewport(dev: *mut rg_device, x: f64, y: f64, w: f64, h: f64, znear: f64, zfar: f64);
+    pub fn rg_set_viewport_index(dev: *mut rg_device, index: u32, x: f64, y: f64, w: f64, h: f64, znear: f64, zfar: f64);
+    pub fn rg_set_scissor_index(dev: *mut rg_device, index: u32, x: u32, y: u32, w: u32, h: u32);
     pub fn rg_bind_render(dev: *mut rg_device, vs: *mut rg_shader, fs: *mut rg_shader, rs: *mut rg_render_state, velems: *mut rg_velems);
     pub fn rg_velems_create(
         dev: *mut rg_device,

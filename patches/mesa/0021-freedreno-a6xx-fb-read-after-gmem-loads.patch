@@ -1,0 +1,37 @@
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc	2026-12-13 06:37:02.125003869 +0000
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc	2026-12-13 06:37:12.674003874 +0000
+@@ -1762,6 +1762,14 @@
+ 
+       set_blit_scissor(batch, cs);
+       emit_subpass_clears<CHIP>(batch, cs, subpass);
++
++      /* relish-gpu: fast clears are event blits too; a framebuffer fetch after them must see them (see
++       * fd6_emit_tile_renderprep) */
++      if (batch->gmem_reason & FD_GMEM_FB_READ) {
++         fd6_event_write<CHIP>(batch->ctx, cs, FD_CCU_CLEAN_BLIT_CACHE);
++         fd6_event_write<CHIP>(batch->ctx, cs, FD_CACHE_INVALIDATE);
++         fd_pkt7(cs, CP_WAIT_FOR_IDLE, 0);
++      }
+    }
+ }
+ 
+@@ -1784,6 +1792,19 @@
+       emit_conditional_ib<CHIP>(cs, batch, tile, batch->tile_loads);
+       trace_end_tile_loads(&batch->trace, cs);
+    }
++
++   /* relish-gpu: a framebuffer fetch reads GMEM through the texture pipe (UCHE), while this bin's contents arrived by
++    * event blits (the restore above, fast clears). Without a blit cache clean and a UCHE invalidate the fetch could
++    * read what an earlier bin left at the same GMEM addresses: WindowServer's plus-darker draws (Core Animation's
++    * TmuaBpld* shaders) blended with another part of the screen, slanted streaks under the menu bar that stayed
++    * (relish-nmb-gmem-check, 2026-12-13). Turnip makes the same dependency explicit (TU_ACCESS_BLIT_WRITE_GMEM ->
++    * UCHE GMEM reads). Clears are covered in emit_subpass_clears. */
++   if (batch->gmem_reason & FD_GMEM_FB_READ) {
++      fd_cs cs(batch->gmem);
++      fd6_event_write<CHIP>(batch->ctx, cs, FD_CCU_CLEAN_BLIT_CACHE);
++      fd6_event_write<CHIP>(batch->ctx, cs, FD_CACHE_INVALIDATE);
++      fd_pkt7(cs, CP_WAIT_FOR_IDLE, 0);
++   }
+ }
+ 
+ static bool

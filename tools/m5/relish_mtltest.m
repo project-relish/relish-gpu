@@ -15,6 +15,7 @@
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
 #include <IOKit/IOKitLib.h>
+#include <dlfcn.h>
 #include <sys/stat.h>
 #ifdef RELISH_NATIVE
 #include "NativeBridgeMetalFrontend.h"
@@ -70,6 +71,14 @@ int main(int argc, char **argv)
       const char *driver = "system Metal";
 #endif
       printf("relish-mtltest: device %s (%.1f ms), %s\n", dev.name.UTF8String, -t0.timeIntervalSinceNow * 1e3, driver);
+#ifdef RELISH_NATIVE
+      /* for tools/symbolize-profile.sh: the profiler knows only the executable's own address */
+      Dl_info info;
+      if (dladdr(dlsym(RTLD_DEFAULT, "nmb_device_open"), &info))
+         printf("relish-mtltest: image %s at %p\n", info.dli_fname, info.dli_fbase);
+#endif
+      const int loops = argc > 2 ? atoi(argv[2]) : 200;
+      const int per = argc > 3 ? atoi(argv[3]) : 1;   /* draws per command buffer in the timed loop */
       NSError *err = nil;
       NSData *bytes = [NSData dataWithContentsOfFile:@(argv[1])];
       dispatch_data_t data = bytes ? dispatch_data_create(bytes.bytes, bytes.length, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT) : nil;
@@ -107,7 +116,7 @@ int main(int argc, char **argv)
       NSMutableData *col = [NSMutableData dataWithLength:sizeof quadv];
       for (int i = 0; i < 24; i++)
          ((float *)col.mutableBytes)[i] = 1;
-      void (^draw)(id<MTLCommandBuffer>, id<MTLTexture>) = ^(id<MTLCommandBuffer> cb, id<MTLTexture> target) {
+      void (^draws)(id<MTLCommandBuffer>, id<MTLTexture>, int) = ^(id<MTLCommandBuffer> cb, id<MTLTexture> target, int n) {
          MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
          rp.colorAttachments[0].texture = target;
          rp.colorAttachments[0].loadAction = MTLLoadActionClear;
@@ -119,8 +128,15 @@ int main(int argc, char **argv)
          [e setVertexBytes:col.bytes length:col.length atIndex:1];
          [e setFragmentTexture:src atIndex:0];
          [e setFragmentSamplerState:smp atIndex:0];
-         [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+         for (int i = 0; i < n; i++) {
+            if (i) /* as a UI does: new vertex bytes for each draw */
+               [e setVertexBytes:quad.bytes length:quad.length atIndex:0];
+            [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+         }
          [e endEncoding];
+      };
+      void (^draw)(id<MTLCommandBuffer>, id<MTLTexture>) = ^(id<MTLCommandBuffer> cb, id<MTLTexture> target) {
+         draws(cb, target, 1);
       };
       NSUInteger (^compare)(const uint8_t *, NSUInteger) = ^NSUInteger(const uint8_t *back, NSUInteger row) {
          NSUInteger good = 0, said = 0;
@@ -187,14 +203,15 @@ int main(int argc, char **argv)
 
       // 3. a frame loop: 200 small command buffers, as a UI would commit them
       NSDate *t2 = [NSDate date];
-      for (int i = 0; i < 200; i++) {
+      for (int i = 0; i < loops; i++) {
          id<MTLCommandBuffer> c3 = [q commandBuffer];
-         draw(c3, dst);
+         draws(c3, dst, per);
          [c3 commit];
-         if (i == 199)
+         if (i == loops - 1)
             [c3 waitUntilCompleted];
       }
-      printf("relish-mtltest: 200 command buffers of one draw: %.1f us each (CPU + GPU)\n", -t2.timeIntervalSinceNow * 1e6 / 200);
+      const double us = -t2.timeIntervalSinceNow * 1e6 / loops;
+      printf("relish-mtltest: %d command buffers of %d draws: %.1f us each, %.2f us a draw (CPU + GPU)\n", loops, per, us, us / per);
       printf("relish-mtltest: %s\n", failures ? "FAIL" : "PASS");
       return failures != 0;
    }

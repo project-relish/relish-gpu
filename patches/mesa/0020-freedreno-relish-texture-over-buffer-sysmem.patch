@@ -1,0 +1,24 @@
+--- a/src/gallium/drivers/freedreno/freedreno_resource.c
++++ b/src/gallium/drivers/freedreno/freedreno_resource.c
+@@ -1866,6 +1866,21 @@
+       return NULL;
+    }
+ 
++   /* relish-gpu: the linear layout pads the last level to a multiple of 4 rows for GMEM's 16x4 resolves; over a
++    * buffer those rows are the buffer's next bytes, often another layer's texels (Core Animation packs its layers'
++    * backing stores into shared buffers). A tile resolve into such a texture wrote up to 3 rows past its height
++    * over its neighbour: streaks under the menu bar and stale bands that stayed until a window covered them, gone
++    * with every pass in sysmem (/var/local/relish-nmb-sysmem, 2026-12-12). Such a texture is rendered to in sysmem
++    * only, which writes no row past its height (relish_short_rows, fd_gmem_render_tiles). */
++   if (!rsc->layout.tile_mode && !rsc->layout.ubwc && tmpl->last_level == 0 && tmpl->array_size <= 1 &&
++       tmpl->depth0 <= 1) {
++      uint64_t own = rsc->layout.slices[0].offset +
++                     (uint64_t)rsc->layout.pitch0 * (util_format_get_nblocksy(tmpl->format, tmpl->height0) - 1) +
++                     (uint64_t)util_format_get_stride(tmpl->format, tmpl->width0);
++      if (rsc->layout.size > own)
++         rsc->relish_short_rows = true;
++   }
++
+    rsc->valid = true;
+    return &rsc->b.b;
+ }

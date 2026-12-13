@@ -75,6 +75,11 @@ if [ -f "$BUILD/build.ninja" ] && [ -f "$TREE/src/gallium/targets/relish/libreli
 	echo "== meson reconfigure (relish-metal library is new)"
 	"$MESON" setup --reconfigure "$BUILD" "$TREE" >/dev/null
 fi
+# ir3's disk shader cache (relish_gallium.c rg_device_create): a build configured before it was on is switched over
+if [ -f "$BUILD/build.ninja" ] && ! grep -q ENABLE_SHADER_CACHE "$BUILD/build.ninja"; then
+	echo "== meson configure: shader cache on"
+	"$MESON" configure "$BUILD" -Dshader-cache=enabled >/dev/null
+fi
 if [ ! -f "$BUILD/build.ninja" ]; then
 	echo "== meson setup $BUILD"
 	rm -rf "$BUILD"          # a failed setup leaves a half-configured dir behind
@@ -83,7 +88,7 @@ if [ ! -f "$BUILD/build.ninja" ]; then
 		-Dplatforms=macos -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled \
 		-Dllvm=disabled -Dxmlconfig=disabled -Dtools= -Dbuild-tests=false -Dvideo-codecs= \
 		-Dvulkan-layers= -Dlibunwind=disabled -Dlmsensors=disabled -Dvalgrind=disabled -Dexpat=disabled -Dzstd=disabled \
-		-Dshader-cache=disabled -Dperfetto=false $BTYPE -Dwrap_mode=nodownload
+		-Dshader-cache=enabled -Dperfetto=false $BTYPE -Dwrap_mode=nodownload
 fi
 TARGETS=${TARGETS:-relish-m2test relish-m3run relish-galliumbench}
 for t in $TARGETS; do

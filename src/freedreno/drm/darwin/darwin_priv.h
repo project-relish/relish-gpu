@@ -28,6 +28,21 @@ struct darwin_device {
    simple_mtx_t submit_lock;   /* the kernel has one ring per client and at most eight jobs in flight */
    uint32_t inflight[8];
    unsigned inflight_count;
+   uint32_t last_fence;        /* the newest kernel fence this client was given (under submit_lock) */
+   /* BOs freed while GPU work submitted before their free could still use them: the kernel unmaps and unwires (or
+    * hands the pages back to the pool) at BoFree, and its submits hold no BO references, so the BoFree and the
+    * address waits until that work's fence has passed (darwin_reap) */
+   simple_mtx_t zombie_lock;
+   struct darwin_zombie *zombies;
+   unsigned nr_zombies, max_zombies;
+   uint64_t zombie_count, zombie_bytes;   /* stats: frees deferred */
+};
+
+struct darwin_zombie {
+   uint64_t handle;
+   uint64_t iova;
+   uint32_t size;
+   uint32_t fence;
 };
 FD_DEFINE_CAST(fd_device, darwin_device);
 
@@ -56,9 +71,18 @@ struct fd_bo *darwin_bo_new(struct fd_device *dev, uint32_t size, uint32_t flags
 struct fd_bo *darwin_bo_from_handle(struct fd_device *dev, uint32_t size, uint32_t handle);
 struct fd_bo *darwin_bo_from_user_memory(struct fd_device *dev, void *ptr, uint32_t size);
 void darwin_bo_close_handle(struct fd_bo *bo);
+/* BoFree and the GPU address of a BO, now or (GPU work still pending) once that work is done */
+void darwin_free_later(struct fd_device *dev, uint64_t handle, uint64_t iova, uint32_t size);
+/* frees the deferred BOs whose fence has passed; wait: waits for all of them */
+void darwin_reap(struct fd_device *dev, bool wait);
+void darwin_free_iova(struct fd_device *dev, uint64_t iova, uint32_t size);
 
 struct fd_pipe *darwin_pipe_new(struct fd_device *dev, enum fd_pipe_id id, uint32_t prio);
 
 int darwin_wait_kfence(struct fd_device *dev, uint32_t fence, uint64_t timeout_ns);
+/* names the next darwin_wait_kfence on this thread in its slow-wait line */
+void darwin_wait_why(const char *why);
+/* notes a kernel call that took over 100 ms (relish-metal log) */
+void darwin_note_slow(const char *what, uint64_t start_ns, unsigned count);
 
 #endif

@@ -1,0 +1,16 @@
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_emit.cc	2026-12-13 06:44:30.034004083 +0000
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_emit.cc	2026-12-13 06:44:30.043004083 +0000
+@@ -545,8 +545,12 @@
+    uint32_t prim_mode = NO_FLUSH;
+    if (emit->fs->fs.uses_fbfetch_output) {
+       if (gmem) {
++         /* relish-gpu: AND_OVERWRITE in GMEM too. With FLUSH_PER_OVERLAP alone, Core Animation's programmable-
++          * blending draws (Metal raster order: every fragment sees the ones before it) still differed from sysmem
++          * on the antialiased edge pixels of window corners, where a fragment read the pixel before an earlier
++          * draw's write to it had landed (relish-nmb-gmem-check, 2026-12-13). */
+          prim_mode = (ctx->blend->blend_coherent || emit->fs->fs.fbfetch_coherent)
+-            ? FLUSH_PER_OVERLAP : NO_FLUSH;
++            ? FLUSH_PER_OVERLAP_AND_OVERWRITE : NO_FLUSH;
+       } else {
+          prim_mode = FLUSH_PER_OVERLAP_AND_OVERWRITE;
+       }

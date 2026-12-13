@@ -1,0 +1,22 @@
+--- a/src/gallium/drivers/freedreno/freedreno_gmem.c
++++ b/src/gallium/drivers/freedreno/freedreno_gmem.c
+@@ -693,6 +693,9 @@
+    }
+ }
+ 
++/* relish-gpu: every batch in sysmem (bypass) while set (relish_gallium rg_set_force_sysmem, a test switch) */
++bool relish_force_sysmem;
++
+ void
+ fd_gmem_render_tiles(struct fd_batch *batch)
+ {
+@@ -743,6 +746,9 @@
+    if (pfb->zsbuf.texture && pfb->zsbuf.first_layer < pfb->zsbuf.last_layer)
+       sysmem = true;
+ 
++   if (relish_force_sysmem && ctx->emit_sysmem_prep)
++      sysmem = true;
++
+    /* relish-gpu: a render target without the rows a tile resolve writes past its height (relish_short_rows) */
+    for (unsigned i = 0; i < pfb->nr_cbufs; i++) {
+       if (pfb->cbufs[i].texture && fd_resource(pfb->cbufs[i].texture)->relish_short_rows)

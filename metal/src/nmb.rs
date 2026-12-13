@@ -19,15 +19,177 @@ use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::Instant;
 
 use crate::*;
+
+/// RELISH_NMB_DEBUG=1, or /var/local/relish-nmb-debug present when the process starts (for system processes such as
+/// WindowServer, whose environment cannot be set): passes, textures, pipelines, blits, commits, every refusal.
+fn debug() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RELISH_NMB_DEBUG").is_some() || std::path::Path::new("/var/local/relish-nmb-debug").exists())
+}
+
+/// A debug line: stderr, and the log (note) for its first 20000 lines in a process.
+fn debug_line(line: &str) {
+    static LINES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    // /var/local/relish-nmb-trace: every debug line goes to the log while the file is there (past the 20000)
+    let trace = runtime_flag("trace");
+    if LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20000 || trace {
+        note(line);
+    } else {
+        eprintln!("relish-nmb: {line}");
+    }
+}
+
+macro_rules! dlog {
+    ($($t:tt)*) => { debug_line(&format!($($t)*)) };
+}
 
 // ---- the lock, errors, deferred callbacks ---------------------------------------------------------------------
 
 static BIG: Mutex<()> = Mutex::new(());
+/// The thread holding BIG and since when (debug only): who a slow lock wait waited for.
+static BIG_HOLDER: Mutex<Option<(String, Instant)>> = Mutex::new(None);
 
+/// The driver lock. With debug on, a wait over 50 ms is noted with the thread that held it.
 fn big() -> MutexGuard<'static, ()> {
-    BIG.lock().unwrap_or_else(|e| e.into_inner())
+    if !debug() {
+        return BIG.lock().unwrap_or_else(|e| e.into_inner());
+    }
+    let t = Instant::now();
+    let g = match BIG.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let holder = BIG_HOLDER.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let g = BIG.lock().unwrap_or_else(|e| e.into_inner());
+            let waited = t.elapsed().as_secs_f64() * 1000.0;
+            if waited > 50.0 {
+                let me = std::thread::current().name().unwrap_or("?").to_string();
+                let by = holder.map_or("?".to_string(), |(n, since)| format!("{n}, held {:.0} ms before", (t - since.min(t)).as_secs_f64() * 1000.0));
+                slow_note(&format!("{me} waited {waited:.0} ms for the driver lock (held by {by})"));
+            }
+            g
+        }
+    };
+    *BIG_HOLDER.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((std::thread::current().name().unwrap_or("?").to_string(), Instant::now()));
+    g
+}
+
+/// A switch flipped at run time with a file: /var/local/relish-nmb-NAME present = on. Looked at again at most once a
+/// second, so one boot can try several things (touch / rm the file and watch the screen). A change is noted.
+pub(crate) fn runtime_flag(name: &'static str) -> bool {
+    static FLAGS: Mutex<Vec<(&'static str, Instant, bool)>> = Mutex::new(Vec::new());
+    let mut flags = FLAGS.lock().unwrap_or_else(|e| e.into_inner());
+    let i = match flags.iter().position(|f| f.0 == name) {
+        Some(i) => i,
+        None => {
+            let on = std::path::Path::new(&format!("/var/local/relish-nmb-{name}")).exists();
+            if on {
+                note(&format!("switch {name}: on"));
+            }
+            flags.push((name, Instant::now(), on));
+            return on;
+        }
+    };
+    if flags[i].1.elapsed().as_millis() >= 1000 {
+        let on = std::path::Path::new(&format!("/var/local/relish-nmb-{name}")).exists();
+        if on != flags[i].2 {
+            note(&format!("switch {name}: {}", if on { "on" } else { "off" }));
+        }
+        flags[i] = (name, Instant::now(), on);
+    }
+    flags[i].2
+}
+
+/// /var/local/relish-nmb-sysmem-where (a test): which render passes go to memory directly instead of GMEM tiles, by
+/// the file's text: fb (targets 1920x1080 or larger), notfb, load (color 0 loaded), noload, buffer (color 0 a texture
+/// over a buffer), nobuffer, odd (height not a multiple of 4), even, all. Read at most once a second; None without it.
+pub(crate) fn sysmem_where() -> Option<String> {
+    static WHERE: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
+    let mut w = WHERE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((t, v)) = w.as_ref() {
+        if t.elapsed().as_millis() < 1000 {
+            return v.clone();
+        }
+    }
+    let v = std::fs::read_to_string("/var/local/relish-nmb-sysmem-where").ok().map(|s| s.trim().to_string());
+    if w.as_ref().map(|(_, old)| old != &v).unwrap_or(v.is_some()) {
+        note(&format!("switch sysmem-where: {}", v.as_deref().unwrap_or("off")));
+    }
+    *w = Some((Instant::now(), v.clone()));
+    v
+}
+
+/// Every render pipeline's "vertex / fragment" function names, by pipeline id (skip_draw).
+static RENDER_NAMES: Mutex<Option<HashMap<u64, String>>> = Mutex::new(None);
+
+/// /var/local/relish-nmb-skip-draws (a diagnostic): draws whose pipeline's "vertex / fragment" names contain any line of
+/// the file are not drawn, so what each pipeline puts on screen shows by its absence. Read at most once a second (no
+/// reboot: edit or remove the file and the next frames follow); the log says which pipelines it skipped.
+fn skip_draw(pipeline: Option<u64>) -> bool {
+    static LIST: Mutex<Option<(Instant, Vec<String>)>> = Mutex::new(None);
+    static SKIPPED: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
+    let Some(id) = pipeline else { return false };
+    let words = {
+        let mut l = LIST.lock().unwrap_or_else(|e| e.into_inner());
+        if l.as_ref().is_none_or(|(t, _)| t.elapsed().as_millis() >= 1000) {
+            let v: Vec<String> = std::fs::read_to_string("/var/local/relish-nmb-skip-draws")
+                .map(|s| s.lines().map(|w| w.trim().to_string()).filter(|w| !w.is_empty()).collect())
+                .unwrap_or_default();
+            if l.as_ref().map(|(_, old)| old != &v).unwrap_or(!v.is_empty()) {
+                note(&format!("switch skip-draws: {}", if v.is_empty() { "off".to_string() } else { v.join(" | ") }));
+                *SKIPPED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+            *l = Some((Instant::now(), v));
+        }
+        l.as_ref().map(|(_, v)| v.clone()).unwrap_or_default()
+    };
+    if words.is_empty() {
+        return false;
+    }
+    let names = RENDER_NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(name) = names.as_ref().and_then(|m| m.get(&id)) else { return false };
+    if !words.iter().any(|w| name.contains(w.as_str())) {
+        return false;
+    }
+    let mut sk = SKIPPED.lock().unwrap_or_else(|e| e.into_inner());
+    let n = sk.get_or_insert_with(HashMap::new).entry(id).or_insert(0);
+    *n += 1;
+    if n.is_power_of_two() {
+        note(&format!("skip-draws: {n} draws of {name} skipped"));
+    }
+    true
+}
+
+/// How render passes choose GMEM or sysmem: the sysmem-where file when there is one, else "buffer" (passes whose first
+/// color attachment is a texture over a buffer, WindowServer's framebuffers and layer surfaces among them, go to memory
+/// directly, every pass flushed on its own). GMEM tiles into those targets left lasting streaks and blocks in
+/// WindowServer (the desktop icon layer under the menu bar, window corners) that no single draw replay showed; this
+/// is the one configuration of the switch sweep that left the desktop clean (2026-12-13).
+/// (Earlier the default; now /var/local/relish-nmb-sysmem-buffer, see below.)
+pub(crate) fn pass_mode() -> Option<String> {
+    // 2026-12-13: back to GMEM by default (patches/mesa/0021, 0022 fixed the framebuffer fetch reads that made the
+    // streaks); /var/local/relish-nmb-sysmem-buffer: the "buffer" mode again (a diagnostic)
+    sysmem_where().or_else(|| runtime_flag("sysmem-buffer").then(|| "buffer".to_string()))
+}
+
+/// A slow-path line (debug only): always in the log (debug_line stops at 20000 lines), at most 3000 a process.
+pub(crate) fn slow_note(line: &str) {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if debug() && N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3000 {
+        note(&format!("slow: {line}"));
+    }
+}
+
+/// Elapsed milliseconds when debug is on (the clock is a kernel call on this kernel: read only then).
+pub(crate) fn debug_clock() -> Option<Instant> {
+    debug().then(Instant::now)
+}
+pub(crate) fn ms_since(t: Option<Instant>) -> f64 {
+    t.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0)
 }
 
 thread_local! {
@@ -54,6 +216,52 @@ fn run_later() {
 }
 
 /// Runs `f` under the lock; a refusal or a panic becomes `fail` and the reason. Deferred callbacks run after.
+/// One line for the person running a process on the native driver: stderr, and /var/local/relish-metal.log when it
+/// exists (install-plugin.sh makes it, 0666; never created here), so a system process's needs can be read afterwards.
+pub(crate) fn note(line: &str) {
+    use std::io::Write;
+    unsafe extern "C" {
+        fn getprogname() -> *const c_char;
+    }
+    let name = unsafe { CStr::from_ptr(getprogname()) }.to_string_lossy();
+    // UTC time of day (the phone's log show prints local time, -0800): matches a line to what the screen did
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let (secs, ms) = (t.as_secs() % 86400, t.subsec_millis());
+    let text = format!(
+        "{:02}:{:02}:{:02}.{:03}Z RELISH-NMB[{} {}]: {}\n",
+        secs / 3600,
+        secs / 60 % 60,
+        secs % 60,
+        ms,
+        std::process::id(),
+        name,
+        line
+    );
+    let _ = std::io::stderr().write_all(text.as_bytes());
+    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open("/var/local/relish-metal.log") {
+        let _ = f.write_all(text.as_bytes());
+    }
+}
+
+/// Mesa's own reasons (patch 0016: an ir3 compile error), into the same log.
+#[no_mangle]
+pub unsafe extern "C" fn relish_note_c(line: *const c_char) {
+    if !line.is_null() {
+        note(&unsafe { CStr::from_ptr(line) }.to_string_lossy());
+    }
+}
+
+/// A refusal, noted the first time each reason comes up (the first 64 reasons a process): what a real client asked
+/// for that relish-metal does not do yet. RELISH_NMB_DEBUG=1 still prints every one.
+pub(crate) fn note_refusal(reason: &str) {
+    static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() < 64 && !seen.iter().any(|s| s == reason) {
+        seen.push(reason.to_string());
+        note(&format!("refused: {reason}"));
+    }
+}
+
 fn entry<T>(fail: T, f: impl FnOnce() -> Result<T>) -> T {
     let out = {
         let _g = big();
@@ -61,14 +269,18 @@ fn entry<T>(fail: T, f: impl FnOnce() -> Result<T>) -> T {
             Ok(Ok(v)) => v,
             Ok(Err(e)) => {
                 if debug() {
-                    eprintln!("relish-nmb: refused: {e}");
+                    dlog!("refused: {e}");
+                } else {
+                    note_refusal(&e.to_string());
                 }
                 set_error(e.to_string());
                 fail
             }
             Err(p) => {
                 let what = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned());
-                set_error(format!("relish-metal panicked: {}", what.unwrap_or_default()));
+                let what = format!("relish-metal panicked: {}", what.unwrap_or_default());
+                note(&what);
+                set_error(what);
                 fail
             }
         }
@@ -144,6 +356,8 @@ pub struct NmbLibrary {
 pub struct NmbFunction {
     lib: Library,
     name: String,
+    /// setSpecializedName: what the function calls itself once specialized (the library's own name stays `name`)
+    alias: Option<String>,
     stage: FunctionStage,
     desc: FunctionDescriptor,
 }
@@ -203,6 +417,10 @@ enum RenderCmd {
     DepthStencil(Option<DepthStencilState>),
     Viewport([f64; 6]),
     Scissor([u32; 4]),
+    /// setViewports:count:'s viewport of an index above 0
+    ViewportAt(u32, [f64; 6]),
+    /// setScissorRects:count:'s rectangle of an index above 0
+    ScissorAt(u32, [u32; 4]),
     Raster(CullMode, Winding, bool),
     StencilRef(u32, u32),
     BlendColor([f32; 4]),
@@ -210,12 +428,15 @@ enum RenderCmd {
     DrawIndexed(PrimitiveType, u32, IndexType, Buffer, u64, u32, i32, u32),
     DrawIndirect(PrimitiveType, Buffer, u64),
     DrawIndexedIndirect(PrimitiveType, IndexType, Buffer, u64, Buffer, u64),
+    /// setDepthClipMode: clamp (true) or clip
+    DepthClamp(bool),
 }
 
 enum BlitCmd {
     CopyBuffer(Buffer, u64, Buffer, u64, u64),
     Fill(Buffer, u64, u64, u8),
     CopyTexture(Texture, u32, u32, [u32; 3], [u32; 3], Texture, u32, u32, [u32; 3]),
+    Mipmaps(Texture),
 }
 
 enum Recorded {
@@ -241,6 +462,9 @@ pub struct NmbCommandBuffer {
     committed: bool,
     /// encoders open on it (Metal allows one at a time)
     open: bool,
+    /// encodeSignalEvent:value: (set once the GPU is done) and encodeWaitForEvent:value: (the work starts after)
+    signals: Vec<(Arc<EventInner>, u64)>,
+    waits: Vec<(Arc<EventInner>, u64)>,
 }
 
 pub struct NmbEncoder {
@@ -266,6 +490,99 @@ struct InFlight {
     completed: Vec<Handler>,
     /// imported memory to flush from the CPU caches once the GPU is done (imported_ranges)
     ranges: Vec<(usize, u64)>,
+    /// when commit began and when its replay ended (RELISH_NMB_TIMING; None without it: a clock read is a kernel call)
+    times: Option<(Instant, Instant)>,
+    /// events the command buffer signals when the GPU is done
+    signals: Vec<(Arc<EventInner>, u64)>,
+    /// a draw to write out once the GPU is done (relish-nmb-capture)
+    capture: Locked<Option<Capture>>,
+    /// shadow textures the command buffer may have written: copied back to their buffers once the GPU is done
+    shadows: Locked<Vec<Texture>>,
+    /// mirrored no-copy buffers the command buffer uses: copied back to the caller's memory once the GPU is done
+    mirrors: Locked<Vec<Buffer>>,
+    /// GMEM checks to compare once the GPU is done (relish-nmb-gmem-check)
+    checks: Vec<Locked<GmemCheck>>,
+}
+
+fn timing() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RELISH_NMB_TIMING").is_some())
+}
+
+/// replay's own steps (RELISH_NMB_TIMING): opening a render encoder (the gallium pass), binds, pipeline sets, draws,
+/// the other render commands, ending the encoders, compute and blit encoders, and the command buffer's commit
+const PHASE_NAMES: [&str; 8] = ["render pass", "binds", "pipelines", "draws", "other", "end encoding", "compute+blit", "commit"];
+static PHASES: Mutex<[f64; 8]> = Mutex::new([0.0; 8]);
+
+/// `since` is None while timing is off (a clock read is a kernel call on the phone)
+fn phase(on: bool, i: usize, since: &mut Option<Instant>) {
+    if let (true, Some(then)) = (on, *since) {
+        let now = Instant::now();
+        PHASES.lock().unwrap_or_else(|e| e.into_inner())[i] += now.duration_since(then).as_secs_f64() * 1e6;
+        *since = Some(now);
+    }
+}
+
+/// RELISH_NMB_TIMING=1: every 200 command buffers, the average time of each step from commit to the last completed
+/// handler, in microseconds, on stderr
+fn timing_note(steps: [f64; 6]) {
+    static SUM: Mutex<([f64; 6], u32, Option<Instant>)> = Mutex::new(([0.0; 6], 0, None));
+    let mut t = SUM.lock().unwrap_or_else(|e| e.into_inner());
+    for (a, b) in t.0.iter_mut().zip(steps) {
+        *a += b;
+    }
+    t.1 += 1;
+    let start = *t.2.get_or_insert_with(Instant::now);
+    if t.1 == 200 {
+        let n = t.1 as f64;
+        let a = t.0.map(|v| v / n);
+        eprintln!(
+            "relish-nmb timing (us, average of 200): replay {:.1}, commit end to completion thread {:.1}, fence wait {:.1}, \
+             cache flush {:.1}, release under lock {:.1}, handlers {:.1}; commit to handlers done {:.1}; one per {:.1}",
+            a[0], a[1], a[2], a[3], a[4], a[5], a[1..].iter().sum::<f64>() + a[0], start.elapsed().as_secs_f64() * 1e6 / n
+        );
+        let mut p = PHASES.lock().unwrap_or_else(|e| e.into_inner());
+        let parts: Vec<String> = PHASE_NAMES.iter().zip(p.iter()).map(|(name, v)| format!("{name} {:.1}", v / n)).collect();
+        eprintln!("relish-nmb timing (us, average of 200): replay = {}", parts.join(", "));
+        *p = [0.0; 8];
+        let mut d = crate::render::DRAW_PHASES.lock().unwrap_or_else(|e| e.into_inner());
+        let parts: Vec<String> =
+            crate::render::DRAW_PHASE_NAMES.iter().zip(d.iter()).map(|(name, v)| format!("{name} {:.1}", v / n)).collect();
+        eprintln!("relish-nmb timing (us, average of 200): draws = {}", parts.join(", "));
+        *d = [0.0; 8];
+        *t = ([0.0; 6], 0, Some(Instant::now()));
+    }
+}
+
+/// The kernel gets each command buffer's work as soon as it is committed, on a thread of its own, in commit order.
+/// freedreno's drm layer holds a flushed batch until its fence is first waited on, and the completion thread waits
+/// on one command buffer at a time, so a command buffer reached the kernel only once the one before it had finished on
+/// the GPU and its handlers had run. Meanwhile another process (WindowServer) sampled the surface it draws into, its own
+/// job already ahead in the ring: half-drawn layers, blocks of stale bins, and the display taking WindowServer's frame
+/// before its drawing was queued (2026-12-13). /var/local/relish-nmb-lazy-submit: the old way (a diagnostic only).
+fn submitter() -> &'static Mutex<std::sync::mpsc::Sender<InFlight>> {
+    static TX: OnceLock<Mutex<std::sync::mpsc::Sender<InFlight>>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<InFlight>();
+        std::thread::Builder::new()
+            .name("relish-nmb-submit".into())
+            .spawn(move || {
+                for job in rx {
+                    if let Some(w) = job.words {
+                        if !runtime_flag("lazy-submit") {
+                            // timeout 1 ns: freedreno's held submits up to this fence go to the kernel, then one poll.
+                            // Not 0: fd_pipe_wait_timeout returns at once for 0 without flushing anything.
+                            let _ = fence_wait_detached(w, 1);
+                        }
+                    }
+                    if completer().lock().unwrap_or_else(|e| e.into_inner()).send(job).is_err() {
+                        note("the completion thread is gone");
+                    }
+                }
+            })
+            .expect("relish-nmb-submit thread");
+        Mutex::new(tx)
+    })
 }
 
 fn completer() -> &'static Mutex<std::sync::mpsc::Sender<InFlight>> {
@@ -276,9 +593,72 @@ fn completer() -> &'static Mutex<std::sync::mpsc::Sender<InFlight>> {
             .name("relish-nmb-completion".into())
             .spawn(move || {
                 for job in rx {
+                    let on = timing();
+                    let now = || on.then(Instant::now);
+                    let t_pick = now();
+                    if debug() {
+                        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+                        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+                        if last.is_none_or(|t| t.elapsed().as_secs() >= 10) {
+                            *last = Some(Instant::now());
+                            note(&crate::live::summary());
+                        }
+                    }
+                    let t_gpu = debug_clock();
                     let signalled = job.words.is_none_or(|w| fence_wait_detached(w, u64::MAX));
+                    let gpu_ms = ms_since(t_gpu);
+                    if gpu_ms > 200.0 {
+                        slow_note(&format!("GPU fence wait {gpu_ms:.0} ms ({} imported ranges)", job.ranges.len()));
+                    }
+                    let t_fence = now();
                     // the pages are still held (the command buffer below keeps them) until this is done
-                    flush_ranges(&job.ranges);
+                    // /var/local/relish-nmb-no-complete-flush: a test (does the completion flush write stale CPU lines back?)
+                    if !runtime_flag("no-complete-flush") {
+                        flush_ranges(&job.ranges);
+                    }
+                    // /var/local/relish-nmb-dump: the framebuffer-sized imported surfaces (1920x1080 BGRA, 8 MB) as the GPU
+                    // left them, a quarter size (480x270, every 4th pixel and row), at most one per surface per 500 ms and
+                    // 400 files, to /tmp/relish-dump-MSEC-ADDR.raw: a timeline of both framebuffers from the switch on
+                    // (a test: what is in the frame's memory, and when it went wrong). Again: make the switch file again.
+                    // Sizes: 8388608 (one 1920x1080 BGRA surface, page-rounded) and 33177600 (four of them, or one
+                    // 3840x2160: read as 1920 wide, 4320 rows). Files: /tmp/relish-dump-MSEC-ADDR-480xROWS.raw.
+                    let dumpable = |n: u64| n == 8388608 || n == 33177600;
+                    if runtime_flag("dump") && job.ranges.iter().any(|r| dumpable(r.1)) {
+                        static DUMPED: Mutex<(usize, Vec<(usize, Option<Instant>)>)> = Mutex::new((0, Vec::new()));
+                        let mut d = DUMPED.lock().unwrap_or_else(|e| e.into_inner());
+                        for &(p, n) in &job.ranges {
+                            if !dumpable(n) || d.0 >= 400 {
+                                continue;
+                            }
+                            let last = d.1.iter().position(|e| e.0 == p);
+                            if let Some(i) = last {
+                                if d.1[i].1.is_some_and(|t| t.elapsed().as_millis() < 500) {
+                                    continue;
+                                }
+                                d.1[i].1 = Some(Instant::now());
+                            } else {
+                                d.1.push((p, Some(Instant::now())));
+                            }
+                            d.0 += 1;
+                            let rows: usize = if n == 33177600 { 4320 } else { 1080 };
+                            let src = unsafe { std::slice::from_raw_parts(p as *const u8, rows * 7680) };
+                            let mut out = Vec::with_capacity(480 * (rows / 4) * 4);
+                            for y in (0..rows).step_by(4) {
+                                for x in (0..1920).step_by(4) {
+                                    let o = y * 7680 + x * 4;
+                                    out.extend_from_slice(&src[o..o + 4]);
+                                }
+                            }
+                            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+                            let ms = (t.as_secs() % 86400) * 1000 + t.subsec_millis() as u64;
+                            let path = format!("/tmp/relish-dump-{ms:08}-{p:x}-480x{}.raw", rows / 4);
+                            match std::fs::write(&path, &out) {
+                                Ok(()) => note(&format!("dump: {path}")),
+                                Err(e) => note(&format!("dump: {path}: {e}")),
+                            }
+                        }
+                    }
+                    let t_flush = now();
                     {
                         let _g = big();
                         let (mut cb, recorded) = job.cb.0;
@@ -286,6 +666,30 @@ fn completer() -> &'static Mutex<std::sync::mpsc::Sender<InFlight>> {
                             cb.set_error("the GPU did not finish (fence wait failed)".into());
                         }
                         let error = cb.error().map(str::to_string);
+                        if let Some(e) = &error {
+                            note_refusal(&format!("command buffer failed: {e}"));
+                            // every failure, with its time (note_refusal says each reason once): a frame not drawn
+                            slow_note(&format!("command buffer failed: {e}"));
+                        }
+                        if let Some(c) = job.capture.0 {
+                            capture_write(c);
+                        }
+                        // /var/local/relish-nmb-dump naming sizes ("1920x128 1920x30"): those render targets too
+                        if runtime_flag("dump") {
+                            dump_targets(&recorded);
+                        }
+                        for c in job.checks {
+                            gmem_check_compare(c.0);
+                        }
+                        // shadow textures the command buffer may have written: their texels back to the buffers' rows
+                        for t in &job.shadows.0 {
+                            t.shadow_download();
+                        }
+                        drop(job.shadows);
+                        for m in &job.mirrors.0 {
+                            m.mirror_out();
+                        }
+                        drop(job.mirrors);
                         drop(recorded);
                         drop(cb);
                         let mut st = job.shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -294,9 +698,26 @@ fn completer() -> &'static Mutex<std::sync::mpsc::Sender<InFlight>> {
                         drop(st);
                         sweep_all();
                     }
+                    let t_release = now();
+                    for (event, value) in &job.signals {
+                        event.set(*value);
+                    }
                     run_later();
                     for (f, ctx) in job.completed {
                         unsafe { f(ctx as *mut c_void) };
+                    }
+                    if let (Some((t_commit, t_replayed)), Some(t_pick), Some(t_fence), Some(t_flush), Some(t_release)) =
+                        (job.times, t_pick, t_fence, t_flush, t_release)
+                    {
+                        let us = |a: Instant, b: Instant| b.duration_since(a).as_secs_f64() * 1e6;
+                        timing_note([
+                            us(t_commit, t_replayed),
+                            us(t_replayed, t_pick),
+                            us(t_pick, t_fence),
+                            us(t_fence, t_flush),
+                            us(t_flush, t_release),
+                            us(t_release, Instant::now()),
+                        ]);
                     }
                 }
             })
@@ -390,7 +811,7 @@ pub unsafe extern "C" fn nmb_buffer_new_no_copy(d: *mut NmbDevice, pointer: *mut
     entry(std::ptr::null_mut(), || {
         let buf = unsafe { obj(d, "device")?.dev.new_buffer_no_copy(pointer as *mut u8, length)? };
         if debug() {
-            eprintln!("relish-nmb: no-copy buffer {pointer:p} +{length}");
+            dlog!("no-copy buffer {pointer:p} +{length}");
         }
         Ok(boxed(NmbBuffer { buf, dealloc: None }))
     })
@@ -409,7 +830,7 @@ pub unsafe extern "C" fn nmb_buffer_new_no_copy_releasing(
         let buf = unsafe { obj(d, "device")?.dev.new_buffer_no_copy(pointer as *mut u8, length)? };
         let dealloc = release.map(|f| (f, context as usize, pointer as usize, length));
         if debug() {
-            eprintln!("relish-nmb: no-copy buffer {pointer:p} +{length} (with a deallocator)");
+            dlog!("no-copy buffer {pointer:p} +{length} (with a deallocator)");
         }
         Ok(boxed(NmbBuffer { buf, dealloc }))
     })
@@ -475,18 +896,17 @@ pub struct NmbTextureDescriptor {
 }
 
 fn texture_desc(d: &NmbTextureDescriptor) -> Result<TextureDescriptor> {
-    // MTLTextureType: 2 2D, 3 2DArray, 4 2DMultisample, 7 3D
+    // MTLTextureType: 0 1D, 1 1DArray, 2 2D, 3 2DArray, 4 2DMultisample, 7 3D. A 1D texture is a 2D one of height 1:
+    // the a6xx has no 1D images and ir3 samples a 1D texture as 2D at y 0.5 (Core Animation's lookup tables; replayd,
+    // com.apple.dock.extra, 2026-12-12: "texture type 0 is not supported yet")
     let texture_type = match d.ty {
-        2 => TextureType::D2,
-        3 => TextureType::D2Array,
+        0 | 2 => TextureType::D2,
+        1 | 3 => TextureType::D2Array,
         4 => TextureType::D2Multisample,
         7 => TextureType::D3,
+        8 => TextureType::D2MultisampleArray,
         t => return Err(format!("texture type {t} is not supported yet").into()),
     };
-    // MTLTextureSwizzle: 0 zero, 1 one, 2 red, 3 green, 4 blue, 5 alpha; identity is R G B A = 2 3 4 5
-    if d.swizzle != 0 && d.swizzle & 0xffff_ffff != 0x0504_0302 {
-        return Err(format!("texture swizzle {:#x} is not supported yet", d.swizzle).into());
-    }
     Ok(TextureDescriptor {
         texture_type,
         pixel_format: d.format as u32,
@@ -503,13 +923,14 @@ fn texture_desc(d: &NmbTextureDescriptor) -> Result<TextureDescriptor> {
 #[no_mangle]
 pub unsafe extern "C" fn nmb_texture_new(d: *mut NmbDevice, desc: *const NmbTextureDescriptor) -> *mut NmbTexture {
     entry(std::ptr::null_mut(), || {
-        let desc = texture_desc(unsafe { obj(desc, "descriptor") }?)?;
+        let raw_desc = unsafe { obj(desc, "descriptor") }?;
+        let desc = texture_desc(raw_desc)?;
         let tex = unsafe { obj(d, "device") }?.dev.new_texture(&desc)?;
         if debug() {
-            eprintln!("relish-nmb: texture {:#x}: {:?} format {} {}x{} usage {}", tex.id(), desc.texture_type, desc.pixel_format,
+            dlog!("texture {:#x}: {:?} format {} {}x{} usage {}", tex.id(), desc.texture_type, desc.pixel_format,
                       desc.width, desc.height, desc.usage);
         }
-        Ok(boxed(NmbTexture { tex }))
+        Ok(boxed(NmbTexture { tex: swizzled(tex, raw_desc) }))
     })
 }
 
@@ -522,14 +943,15 @@ pub unsafe extern "C" fn nmb_texture_new_on_buffer(
     _iosurface: bool,
 ) -> *mut NmbTexture {
     entry(std::ptr::null_mut(), || {
-        let desc = texture_desc(unsafe { obj(desc, "descriptor") }?)?;
+        let raw_desc = unsafe { obj(desc, "descriptor") }?;
+        let desc = texture_desc(raw_desc)?;
         let buf = &unsafe { obj(b, "buffer") }?.buf;
         let tex = buf.new_texture(&desc, offset, bytes_per_row as u32)?;
         if debug() {
-            eprintln!("relish-nmb: texture {:#x} on buffer {:p}+{offset} rows {bytes_per_row}: format {} {}x{} usage {}", tex.id(),
+            dlog!("texture {:#x} on buffer {:p}+{offset} rows {bytes_per_row}: format {} {}x{} usage {}", tex.id(),
                       buf.contents(), desc.pixel_format, desc.width, desc.height, desc.usage);
         }
-        Ok(boxed(NmbTexture { tex }))
+        Ok(boxed(NmbTexture { tex: swizzled(tex, raw_desc) }))
     })
 }
 
@@ -554,6 +976,7 @@ pub unsafe extern "C" fn nmb_texture_describe(t: *const NmbTexture, out: *mut Nm
             TextureType::D2Array => 3,
             TextureType::D2Multisample => 4,
             TextureType::D3 => 7,
+            TextureType::D2MultisampleArray => 8,
         },
         format: d.pixel_format as u64,
         width: d.width as u64,
@@ -618,8 +1041,26 @@ pub unsafe extern "C" fn nmb_texture_get_bytes(
 #[no_mangle]
 pub unsafe extern "C" fn nmb_library_new(d: *mut NmbDevice, bytes: *const c_void, length: usize, _air: bool) -> *mut NmbLibrary {
     entry(std::ptr::null_mut(), || {
+        if bytes.is_null() || length == 0 {
+            return Err("a library of no bytes".into());
+        }
         let data = unsafe { std::slice::from_raw_parts(bytes as *const u8, length) };
-        Ok(boxed(NmbLibrary { lib: unsafe { obj(d, "device") }?.dev.new_library_with_data(data)? }))
+        let mut lib = unsafe { obj(d, "device") }?.dev.new_library_with_data(data)?;
+        // /var/local/relish-nmb-dump-libs: each library to /tmp/relish-lib-HASH.metallib once, with its function names
+        // in the log (for running metal2vulkan's own CLI on a function that comes out wrong; local files only)
+        if runtime_flag("dump-libs") {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            data.hash(&mut h);
+            lib.tag = h.finish();
+            let path = format!("/tmp/relish-lib-{:016x}.metallib", lib.tag);
+            if !std::path::Path::new(&path).exists() {
+                let _ = std::fs::write(&path, data);
+                let names: Vec<String> = lib.function_list().into_iter().map(|(n, _)| n).take(80).collect();
+                note(&format!("library {path}: {length} bytes, functions {}", names.join(" ")));
+            }
+        }
+        Ok(boxed(NmbLibrary { lib }))
     })
 }
 
@@ -646,7 +1087,7 @@ fn function(lib: &Library, name: *const c_char, constants: FunctionConstantValue
     let name = unsafe { CStr::from_ptr(name.as_ref().ok_or("function name is null")?) }.to_str()?.to_string();
     let stage = lib.function_list().into_iter().find(|(n, _)| *n == name).map(|(_, s)| s).ok_or_else(|| format!("no function {name}"))?;
     let desc = lib.function_descriptor(&name, constants)?;
-    Ok(NmbFunction { lib: lib.clone(), name, stage, desc })
+    Ok(NmbFunction { lib: lib.clone(), name, alias: None, stage, desc })
 }
 
 #[no_mangle]
@@ -711,7 +1152,9 @@ pub unsafe extern "C" fn nmb_function_type(f: *const NmbFunction) -> u64 {
 #[no_mangle]
 pub unsafe extern "C" fn nmb_compute_pipeline_new(d: *mut NmbDevice, f: *mut NmbFunction) -> *mut NmbComputePipeline {
     entry(std::ptr::null_mut(), || {
-        let pso = unsafe { obj(d, "device") }?.dev.new_compute_pipeline_state_with(unsafe { obj(f, "function") }?.desc.clone())?;
+        let func = unsafe { obj(f, "function") }?;
+        let pso = unsafe { obj(d, "device") }?.dev.new_compute_pipeline_state_with(func.desc.clone())?;
+        note_compute_pipeline(&pso, func.alias.as_deref().unwrap_or(&func.name));
         Ok(boxed(NmbComputePipeline { pso }))
     })
 }
@@ -755,12 +1198,26 @@ pub unsafe extern "C" fn nmb_compute_pipeline_new_with_descriptor(
 ) -> *mut NmbComputePipeline {
     entry(std::ptr::null_mut(), || {
         let desc = unsafe { obj(desc, "descriptor") }?;
+        let func = unsafe { obj(desc.function, "function") }?;
+        let fname = func.alias.clone().unwrap_or_else(|| func.name.clone());
+        let mut fdesc = func.desc.clone();
         if desc.linked_count != 0 || desc.private_linked_count != 0 {
-            return Err("linked functions are not supported yet".into());
+            fdesc = fdesc.with_linked(linked_functions(desc.linked, desc.linked_count, desc.private_linked, desc.private_linked_count)?);
         }
-        let pso = unsafe { obj(d, "device") }?.dev.new_compute_pipeline_state_with(unsafe { obj(desc.function, "function") }?.desc.clone())?;
+        let pso = unsafe { obj(d, "device") }?.dev.new_compute_pipeline_state_with(fdesc)?;
+        note_compute_pipeline(&pso, &fname);
         Ok(boxed(NmbComputePipeline { pso }))
     })
+}
+
+/// Debug only: a compute pipeline's function, by the pipeline's id, for the dispatch lines.
+static COMPUTE_NAMES: Mutex<Option<HashMap<u64, String>>> = Mutex::new(None);
+fn note_compute_pipeline(pso: &ComputePipelineState, name: &str) {
+    if !debug() {
+        return;
+    }
+    dlog!("compute pipeline {:#x} {name}", pso.id());
+    COMPUTE_NAMES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(pso.id(), name.to_string());
 }
 
 #[no_mangle]
@@ -831,19 +1288,58 @@ pub struct NmbRenderPipelineDescriptor {
     fragment_private_linked_count: u64,
 }
 
+/// A stage's MTLLinkedFunctions as metal2vulkan's: each `functions` and `privateFunctions` entry with its own constant
+/// values. The translator links every visible function a stage references by name and inlines it.
+fn linked_functions(
+    functions: *const *mut NmbFunction,
+    count: u64,
+    private: *const *mut NmbFunction,
+    private_count: u64,
+) -> Result<metal2vulkan::pipeline::LinkedFunctions> {
+    use metal2vulkan::pipeline::{LinkedFunction, LinkedFunctions};
+    let mut out = LinkedFunctions::new();
+    let one = |p: *const *mut NmbFunction, i: u64| -> Result<LinkedFunction> {
+        let f = unsafe { obj(*p.add(i as usize), "linked function") }?;
+        Ok(LinkedFunction::new(f.desc.function.clone()).with_constants(f.desc.constants.clone()))
+    };
+    for i in 0..count {
+        out = out.with_function(one(functions, i)?);
+    }
+    for i in 0..private_count {
+        out = out.with_private_function(one(private, i)?);
+    }
+    Ok(out)
+}
+
 fn render_pipeline(d: *mut NmbDevice, desc: *const NmbRenderPipelineDescriptor) -> Result<*mut NmbRenderPipeline> {
     let dev = &unsafe { obj(d, "device") }?.dev;
     let n = unsafe { obj(desc, "descriptor") }?;
     if n.tessellation.tessellates != 0 {
         return Err("tessellation is not supported yet".into());
     }
-    if n.vertex_linked_count + n.vertex_private_linked_count + n.fragment_linked_count + n.fragment_private_linked_count != 0 {
-        return Err("linked functions are not supported yet".into());
-    }
+    // linked functions (MTLLinkedFunctions): metal2vulkan links and inlines them (refused before: com.apple.dock.extra)
     let vf = unsafe { obj(n.vertex, "vertex function") }?;
-    let mut rd = RenderPipelineDescriptor { vertex: Some(vf.desc.clone()), vertex_function: vf.name.clone(), ..Default::default() };
+    let mut vdesc = vf.desc.clone();
+    if n.vertex_linked_count + n.vertex_private_linked_count != 0 {
+        vdesc = vdesc.with_linked(linked_functions(
+            n.vertex_linked,
+            n.vertex_linked_count,
+            n.vertex_private_linked,
+            n.vertex_private_linked_count,
+        )?);
+    }
+    let mut rd = RenderPipelineDescriptor { vertex: Some(vdesc), vertex_function: vf.name.clone(), ..Default::default() };
     if let Some(ff) = unsafe { n.fragment.as_ref() } {
-        rd.fragment = Some(ff.desc.clone());
+        let mut fdesc = ff.desc.clone();
+        if n.fragment_linked_count + n.fragment_private_linked_count != 0 {
+            fdesc = fdesc.with_linked(linked_functions(
+                n.fragment_linked,
+                n.fragment_linked_count,
+                n.fragment_private_linked,
+                n.fragment_private_linked_count,
+            )?);
+        }
+        rd.fragment = Some(fdesc);
         rd.fragment_function = Some(ff.name.clone());
     }
     for (i, c) in n.colors.iter().enumerate() {
@@ -890,8 +1386,33 @@ fn render_pipeline(d: *mut NmbDevice, desc: *const NmbRenderPipelineDescriptor) 
         }
         rd.vertex_descriptor = Some(vd);
     }
-    let pso = dev.new_render_pipeline_state(&vf.lib, &rd)?;
-    Ok(boxed(NmbRenderPipeline { pso }))
+    let t_pso = debug_clock();
+    let pso = dev.new_render_pipeline_state(&vf.lib, &rd);
+    let pso_ms = ms_since(t_pso);
+    if let Ok(p) = &pso {
+        let fname = |f: &NmbFunction| f.alias.clone().unwrap_or_else(|| f.name.clone());
+        let name = format!("{} / {}", fname(vf), unsafe { n.fragment.as_ref() }.map_or("-".to_string(), fname));
+        RENDER_NAMES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(p.id(), name);
+    }
+    if debug() {
+        if let Ok(p) = &pso {
+            capture_note_pipeline(p.id(), n, vf, unsafe { n.fragment.as_ref() });
+        }
+    }
+    if debug() {
+        let fname = |f: &NmbFunction| f.alias.clone().unwrap_or_else(|| f.name.clone());
+        dlog!(
+            "render pipeline {:#x} {} / {}: colors {:?} depth {:?} samples {}: {} ({pso_ms:.0} ms)",
+            pso.as_ref().map_or(0, |p| p.id()),
+            fname(vf),
+            unsafe { n.fragment.as_ref() }.map_or("-".to_string(), fname),
+            rd.color_formats.iter().flatten().collect::<Vec<_>>(),
+            rd.depth_format,
+            rd.sample_count,
+            match &pso { Ok(_) => "ok".to_string(), Err(e) => e.to_string() }
+        );
+    }
+    Ok(boxed(NmbRenderPipeline { pso: pso? }))
 }
 
 #[no_mangle]
@@ -948,7 +1469,11 @@ pub unsafe extern "C" fn nmb_sampler_new(d: *mut NmbDevice, desc: *const NmbSamp
         s.lod_average = n.lod_average != 0;
         s.lod_min_clamp = n.lod_min;
         s.lod_max_clamp = n.lod_max;
-        Ok(boxed(NmbSampler { smp: unsafe { obj(d, "device") }?.dev.new_sampler_state(s) }))
+        let smp = unsafe { obj(d, "device") }?.dev.new_sampler_state(s);
+        if debug() {
+            capture_note_sampler(smp.id(), n);
+        }
+        Ok(boxed(NmbSampler { smp }))
     })
 }
 
@@ -1048,6 +1573,8 @@ pub unsafe extern "C" fn nmb_command_buffer_new(q: *mut NmbQueue) -> *mut NmbCom
             scheduled: Vec::new(),
             committed: false,
             open: false,
+            signals: Vec::new(),
+            waits: Vec::new(),
         }))
     })
 }
@@ -1113,12 +1640,75 @@ fn bind_compute(enc: &mut ComputeCommandEncoder<'_>, b: Bind) {
     }
 }
 
+/// The shadow textures (Buffer::new_texture over rows the a6xx cannot take) a recording uses, each once, and whether
+/// the recording writes it: a render-pass attachment, a blit's destination, mipmaps, or shader-writable. A written one
+/// is copied back to its buffer when the work is done. The usage flags alone missed a blit's destination: Metal's
+/// copyFromTexture:toBuffer: with rows not 64-byte aligned lands in such a texture, and its buffer stayed as it was
+/// (all zero in the replay of every 426- and 574-wide WindowServer capture, replay 53).
+fn shadow_textures(recorded: &[Recorded]) -> Vec<(Texture, bool)> {
+    let mut out: Vec<(Texture, bool)> = Vec::new();
+    fn note(out: &mut Vec<(Texture, bool)>, t: &Texture, written: bool) {
+        if !t.is_shadow() {
+            return;
+        }
+        let written = written || t.shadow_written();
+        match out.iter_mut().find(|o| o.0.id() == t.id()) {
+            Some(o) => o.1 |= written,
+            None => out.push((t.clone(), written)),
+        }
+    }
+    for r in recorded {
+        match r {
+            Recorded::Compute(cmds) => {
+                for c in cmds {
+                    if let ComputeCmd::Bind(Bind::Texture(_, t, _)) = c {
+                        note(&mut out, t, false);
+                    }
+                }
+            }
+            Recorded::Render(pass, cmds) => {
+                for c in pass.colors.iter().flatten() {
+                    note(&mut out, &c.texture, true);
+                    if let Some((t, _, _)) = &c.resolve {
+                        note(&mut out, t, true);
+                    }
+                }
+                if let Some(d) = &pass.depth {
+                    note(&mut out, &d.texture, true);
+                }
+                for c in cmds {
+                    if let RenderCmd::Bind(Bind::Texture(_, t, _)) = c {
+                        note(&mut out, t, false);
+                    }
+                }
+            }
+            Recorded::Blit(cmds) => {
+                for c in cmds {
+                    match c {
+                        BlitCmd::CopyTexture(s, _, _, _, _, d, _, _, _) => {
+                            note(&mut out, s, false);
+                            note(&mut out, d, true);
+                        }
+                        BlitCmd::Mipmaps(t) => note(&mut out, t, true),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The imported memory (IOSurfaces, no-copy buffers) a recording uses, each range once: the GPU sees those pages
 /// uncached while the CPU caches them, so they are flushed from the CPU caches at commit (CPU writes reach memory
 /// before the GPU reads) and again at completion (the CPU then reads what the GPU wrote).
-fn imported_ranges(recorded: &[Recorded]) -> Vec<(usize, u64)> {
+fn imported_ranges(recorded: &[Recorded]) -> (Vec<(usize, u64)>, Vec<Buffer>) {
     let mut out: Vec<(usize, u64)> = Vec::new();
+    let mut mirrors: Vec<Buffer> = Vec::new();
     let mut add = |b: &Buffer| {
+        if b.is_mirror() && !mirrors.iter().any(|m| m.contents() == b.contents() && m.length() == b.length()) {
+            mirrors.push(b.clone());
+        }
         if b.is_imported() {
             let r = (b.contents() as usize, b.length());
             if !out.contains(&r) {
@@ -1180,25 +1770,326 @@ fn imported_ranges(recorded: &[Recorded]) -> Vec<(usize, u64)> {
                             tex(s, &mut add);
                             tex(d, &mut add);
                         }
+                        BlitCmd::Mipmaps(t) => tex(t, &mut add),
                     }
                 }
             }
         }
     }
-    out
+    drop(add);
+    (out, mirrors)
+}
+
+/// /var/local/relish-nmb-dump holding sizes ("1920x128 1920x30", texture sizes): every render target of one of those
+/// sizes, as the command buffer left it, at most once per texture per 250 ms and 600 files a process, to
+/// /tmp/relish-tex-MSEC-ID-WxH-fFORMAT-bBPP.raw (ID: the texture's id, as "c0 0x..." in the render pass lines).
+fn dump_targets(recorded: &[Recorded]) {
+    let want = std::fs::read_to_string("/var/local/relish-nmb-dump").unwrap_or_default();
+    let size = |w: &str| -> Option<(u32, u32)> {
+        let (a, b) = w.split_once('x')?;
+        Some((a.parse().ok()?, b.parse().ok()?))
+    };
+    let sizes: Vec<(u32, u32)> = want.split_whitespace().filter_map(size).collect();
+    // "src:WxH": every texture sampled by a render pass into a WxH target, once per texture (its id) per process
+    let srcs: Vec<(u32, u32)> = want.split_whitespace().filter_map(|w| size(w.strip_prefix("src:")?)).collect();
+    if sizes.is_empty() && srcs.is_empty() {
+        return;
+    }
+    static DONE: Mutex<(usize, Vec<(u64, Instant)>)> = Mutex::new((0, Vec::new()));
+    static SRC_DONE: Mutex<(u64, Vec<u64>)> = Mutex::new((0, Vec::new()));   // (bytes written, ids)
+    let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
+    let write = |t: &Texture, level: u32, slice: u32, what: &str| {
+        let d = t.descriptor();
+        let (w, h, bpp) = (d.width, d.height, t.bytes_per_pixel());
+        let id = t.id();
+        let mut px = vec![0u8; (w * h * bpp) as usize];
+        let region = Region { origin: [0, 0, 0], size: [w, h, 1] };
+        if let Err(e) = t.get_bytes(&mut px, w * bpp, w * h * bpp, region, level, slice) {
+            note(&format!("dump: texture {id:#x} ({w}x{h}): {e}"));
+            return;
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        let ms = (now.as_secs() % 86400) * 1000 + now.subsec_millis() as u64;
+        let path = format!("/tmp/relish-{what}-{ms:08}-{id:x}-{w}x{h}-f{}-b{bpp}.raw", d.pixel_format);
+        match std::fs::write(&path, &px) {
+            Ok(()) => note(&format!("dump: {path}{}", match t.backing() {
+                Some(b) => format!(" (over buffer {:p}{})", b.contents(), if t.is_shadow() { ", shadow" } else { "" }),
+                None => String::new(),
+            })),
+            Err(e) => note(&format!("dump: {path}: {e}")),
+        }
+    };
+    for r in recorded {
+        let Recorded::Render(pass, cmds) = r else { continue };
+        let target = pass.colors.iter().flatten().next().map(|c| (c.texture.descriptor().width, c.texture.descriptor().height));
+        if target.is_some_and(|t| srcs.contains(&t)) {
+            let mut sd = SRC_DONE.lock().unwrap_or_else(|e| e.into_inner());
+            for c in cmds {
+                if let RenderCmd::Bind(Bind::Texture(_, t, _)) = c {
+                    let d = t.descriptor();
+                    let bytes = d.width as u64 * d.height as u64 * t.bytes_per_pixel() as u64;
+                    // 300 MB a process at most
+                    if sd.0 + bytes > 300 << 20 || sd.1.contains(&t.id()) || bytes == 0 {
+                        continue;
+                    }
+                    sd.1.push(t.id());
+                    sd.0 += bytes;
+                    write(t, 0, 0, "src");
+                }
+            }
+        }
+        for c in pass.colors.iter().flatten() {
+            let t = &c.texture;
+            let d = t.descriptor();
+            let (w, h, bpp) = (d.width, d.height, t.bytes_per_pixel());
+            if !sizes.contains(&(w, h)) || bpp == 0 || done.0 >= 600 {
+                continue;
+            }
+            let id = t.id();
+            if let Some(e) = done.1.iter_mut().find(|e| e.0 == id) {
+                if e.1.elapsed().as_millis() < 250 {
+                    continue;
+                }
+                e.1 = Instant::now();
+            } else {
+                done.1.push((id, Instant::now()));
+            }
+            done.0 += 1;
+            write(t, c.level, c.slice, "tex");
+        }
+    }
+}
+
+/// /var/local/relish-nmb-gmem-check (targets over a buffer use GMEM by default; not with sysmem-buffer/sysmem-where): a
+/// render pass into a texture over a buffer is drawn twice, as it is (GMEM) and again into a copy of the target as it
+/// was before the pass, in sysmem; once the GPU is done the two results are compared, and a pass whose GMEM result
+/// differs is logged ("gmem check: ...") with both images in /tmp/relish-gmemcheck-*.raw (at most 24). At most 4
+/// passes a second, one color attachment, no depth, not sampling its own target. Re-runnable: the switch is read live.
+struct GmemCheck {
+    gmem: Texture,
+    sysmem: Texture,
+    what: String,
+    size: (u32, u32, u32),
+}
+static GMEM_CHECKS: Mutex<Vec<Locked<GmemCheck>>> = Mutex::new(Vec::new());
+
+fn run_render_cmds(enc: &mut crate::render::RenderCommandEncoder<'_>, cmds: &[RenderCmd]) {
+    for c in cmds {
+        match c {
+            RenderCmd::Bind(b) => bind_render(enc, clone_bind(b)),
+            RenderCmd::Pipeline(p) => enc.set_render_pipeline_state(p),
+            RenderCmd::DepthStencil(d) => enc.set_depth_stencil_state(d.as_ref()),
+            RenderCmd::Viewport(v) => enc.set_viewport(v[0], v[1], v[2], v[3], v[4], v[5]),
+            RenderCmd::Scissor(s) => enc.set_scissor_rect(s[0], s[1], s[2], s[3]),
+            RenderCmd::ViewportAt(i, v) => enc.set_viewport_at(*i, v[0], v[1], v[2], v[3], v[4], v[5]),
+            RenderCmd::ScissorAt(i, s) => enc.set_scissor_rect_at(*i, s[0], s[1], s[2], s[3]),
+            RenderCmd::Raster(cull, winding, lines) => {
+                enc.set_cull_mode(*cull);
+                enc.set_front_facing_winding(*winding);
+                enc.set_triangle_fill_lines(*lines);
+            }
+            RenderCmd::StencilRef(f, b) => enc.set_stencil_reference_values(*f, *b),
+            RenderCmd::BlendColor(c) => enc.set_blend_color(*c),
+            RenderCmd::Draw(ty, start, count, inst, base) => enc.draw_primitives(*ty, *start, *count, *inst, *base),
+            RenderCmd::DrawIndexed(ty, count, it, ib, off, inst, bv, bi) => {
+                enc.draw_indexed_primitives(*ty, *count, *it, ib, *off, *inst, *bv, *bi)
+            }
+            RenderCmd::DrawIndirect(ty, b, off) => enc.draw_primitives_indirect(*ty, b, *off),
+            RenderCmd::DrawIndexedIndirect(ty, it, ib, ioff, b, off) => enc.draw_indexed_primitives_indirect(*ty, *it, ib, *ioff, b, *off),
+            RenderCmd::DepthClamp(clamp) => enc.set_depth_clamp(*clamp),
+        }
+    }
+}
+
+/// Before a pass: whether to check it, and if so the target's contents copied to a scratch texture (the sysmem twin).
+fn gmem_check_before(cb: &mut CommandBuffer, pass: &RenderPassDescriptor, cmds: &[RenderCmd]) -> Option<(Texture, String)> {
+    if !runtime_flag("gmem-check") || pass_mode().is_some() || pass.depth.is_some() {
+        return None;
+    }
+    let colors: Vec<_> = pass.colors.iter().flatten().collect();
+    if colors.len() != 1 || pass.colors.first().map_or(true, |c| c.is_none()) {
+        return None;
+    }
+    let c = colors[0];
+    let backing = c.texture.backing()?.clone();
+    let d = c.texture.descriptor();
+    if c.resolve.is_some() || d.texture_type != TextureType::D2 || d.sample_count > 1 || c.texture.bytes_per_pixel() == 0 {
+        return None;
+    }
+    let draws = cmds.iter().filter(|c| matches!(c, RenderCmd::Draw(..) | RenderCmd::DrawIndexed(..) | RenderCmd::DrawIndirect(..) | RenderCmd::DrawIndexedIndirect(..))).count();
+    if draws == 0 {
+        return None;
+    }
+    // a pass that samples its own memory would read the GMEM result in its sysmem twin
+    let own = backing.contents();
+    if cmds.iter().any(|c| matches!(c, RenderCmd::Bind(Bind::Texture(_, t, _)) if t.backing().is_some_and(|b| b.contents() == own))) {
+        return None;
+    }
+    {
+        static LAST: Mutex<(Option<Instant>, u32)> = Mutex::new((None, 0));
+        let mut l = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if l.0.is_none_or(|t| t.elapsed().as_millis() >= 1000) {
+            *l = (Some(Instant::now()), 0);
+        }
+        if l.1 >= 4 {
+            return None;
+        }
+        l.1 += 1;
+    }
+    let (w, h) = ((d.width >> c.level).max(1), (d.height >> c.level).max(1));
+    let mut desc = TextureDescriptor::new_2d(d.pixel_format, w, h, false);
+    desc.usage = USAGE_SHADER_READ | USAGE_RENDER_TARGET;
+    let twin = backing.device().new_texture(&desc).ok()?;
+    cb.flush_now();
+    {
+        let mut b = cb.blit_command_encoder();
+        b.copy_from_texture(&c.texture, c.slice, c.level, [0, 0, 0], [w, h, 1], &twin, 0, 0, [0, 0, 0]);
+        b.end_encoding();
+    }
+    cb.flush_now();
+    let rects: Vec<String> = cmds.iter().filter_map(|c| match c {
+        RenderCmd::Scissor(s) => Some(format!("{s:?}")),
+        _ => None,
+    }).take(8).collect();
+    let pipes: Vec<String> = cmds.iter().filter_map(|c| match c {
+        RenderCmd::Pipeline(p) => Some(format!("{:#x}", p.id())),
+        _ => None,
+    }).collect();
+    let what = format!(
+        "target {:#x} {w}x{h} format {} over buffer {:p} ({} bytes), {:?}, {draws} draws, scissors {}, pipelines {}",
+        c.texture.id(), d.pixel_format, own, backing.length(), c.load_action, rects.join(" "), pipes.join(" ")
+    );
+    Some((twin, what))
+}
+
+/// After the pass (drawn as it is, in GMEM): its result copied aside, and the pass drawn again into the twin in sysmem.
+fn gmem_check_after(cb: &mut CommandBuffer, pass: &RenderPassDescriptor, cmds: &[RenderCmd], (twin, what): (Texture, String)) {
+    let Some(c) = pass.colors.iter().flatten().next() else { return };
+    let Some(backing) = c.texture.backing().cloned() else { return };
+    let d = c.texture.descriptor();
+    let (w, h) = ((d.width >> c.level).max(1), (d.height >> c.level).max(1));
+    let mut desc = TextureDescriptor::new_2d(d.pixel_format, w, h, false);
+    desc.usage = USAGE_SHADER_READ | USAGE_RENDER_TARGET;
+    let Ok(gmem) = backing.device().new_texture(&desc) else { return };
+    cb.flush_now();
+    {
+        let mut b = cb.blit_command_encoder();
+        b.copy_from_texture(&c.texture, c.slice, c.level, [0, 0, 0], [w, h, 1], &gmem, 0, 0, [0, 0, 0]);
+        b.end_encoding();
+    }
+    cb.flush_now();
+    let mut twin_pass = pass.clone();
+    if let Some(Some(tc)) = twin_pass.colors.first_mut() {
+        tc.texture = twin.clone();
+        tc.level = 0;
+        tc.slice = 0;
+    }
+    unsafe { crate::ffi::rg_set_force_sysmem(true) };
+    match cb.render_command_encoder(&twin_pass) {
+        Ok(mut enc) => {
+            run_render_cmds(&mut enc, cmds);
+            enc.end_encoding();
+        }
+        Err(e) => {
+            note(&format!("gmem check: the sysmem twin pass was refused: {e}"));
+        }
+    }
+    cb.flush_now();
+    unsafe { crate::ffi::rg_set_force_sysmem(runtime_flag("sysmem")) };
+    GMEM_CHECKS.lock().unwrap_or_else(|e| e.into_inner()).push(Locked(GmemCheck {
+        gmem,
+        sysmem: twin,
+        what,
+        size: (w, h, c.texture.bytes_per_pixel()),
+    }));
+}
+
+/// Once the GPU is done: the GMEM and sysmem results compared (pixels that differ, their bounding box, the largest
+/// byte difference); a difference goes to the log, with both images in /tmp (at most 24 pairs a process).
+fn gmem_check_compare(c: GmemCheck) {
+    let (w, h, bpp) = c.size;
+    let n = (w * h * bpp) as usize;
+    let (mut a, mut b) = (vec![0u8; n], vec![0u8; n]);
+    let region = Region { origin: [0, 0, 0], size: [w, h, 1] };
+    if c.gmem.get_bytes(&mut a, w * bpp, w * h * bpp, region, 0, 0).is_err()
+        || c.sysmem.get_bytes(&mut b, w * bpp, w * h * bpp, Region { origin: [0, 0, 0], size: [w, h, 1] }, 0, 0).is_err()
+    {
+        note(&format!("gmem check: could not read back ({})", c.what));
+        return;
+    }
+    let (mut diff, mut maxd) = (0u64, 0u8);
+    let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0u32, 0u32);
+    for y in 0..h {
+        for x in 0..w {
+            let o = ((y * w + x) * bpp) as usize;
+            let pa = &a[o..o + bpp as usize];
+            let pb = &b[o..o + bpp as usize];
+            if pa != pb {
+                let m = pa.iter().zip(pb).map(|(p, q)| p.abs_diff(*q)).max().unwrap_or(0);
+                maxd = maxd.max(m);
+                // a difference of 1-2 is rounding, not a wrong pixel
+                if m > 2 {
+                    diff += 1;
+                    (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+                }
+            }
+        }
+    }
+    static CHECKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let k = CHECKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if diff == 0 {
+        if k % 50 == 0 {
+            note(&format!("gmem check: {} passes checked; this one matches (largest byte difference {maxd}): {}", k + 1, c.what));
+        }
+        return;
+    }
+    let mut line = format!("gmem check: DIFFER {diff} pixels in [{x0},{y0} .. {x1},{y1}], largest byte difference {maxd}: {}", c.what);
+    static DUMPED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if DUMPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 24 {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        let ms = (t.as_secs() % 86400) * 1000 + t.subsec_millis() as u64;
+        let base = format!("/tmp/relish-gmemcheck-{ms:08}-{w}x{h}-b{bpp}");
+        let _ = std::fs::write(format!("{base}-gmem.raw"), &a);
+        let _ = std::fs::write(format!("{base}-sysmem.raw"), &b);
+        line.push_str(&format!(" (images {base}-gmem.raw, -sysmem.raw)"));
+    }
+    note(&line);
 }
 
 fn flush_ranges(ranges: &[(usize, u64)]) {
     for &(p, n) in ranges {
-        cpu_cache_flush(p as *const u8, n);
+        let skipped = crate::cpu_cache_flush_mapped(p as *const u8, n);
+        if skipped != 0 {
+            note_refusal(&format!("imported memory {p:#x}+{n} was unmapped while a command buffer used it ({skipped} bytes skipped)"));
+        }
     }
 }
 
 /// Replays the recording on relish-metal (gallium) and flushes. The Recorded list is handed back so its objects
 /// live until the GPU is done.
+/// Debug only: a step of replay over 100 ms is noted (what it was, how long).
+struct StepClock(Option<Instant>);
+impl StepClock {
+    fn new() -> StepClock {
+        StepClock(debug_clock())
+    }
+    fn lap(&mut self, what: impl FnOnce() -> String) {
+        if let Some(t) = self.0 {
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            if ms > 100.0 {
+                slow_note(&format!("replay step {} took {ms:.0} ms", what()));
+            }
+            self.0 = Some(Instant::now());
+        }
+    }
+}
+
 fn replay(queue: &CommandQueue, recorded: Vec<Recorded>) -> (CommandBuffer, Vec<Recorded>) {
+    let mut step = StepClock::new();
     let mut cb = queue.command_buffer();
     let mut keep = Vec::with_capacity(recorded.len());
+    let on = timing();
+    let mut t = on.then(Instant::now);
     for r in recorded {
         match r {
             Recorded::Compute(cmds) => {
@@ -1211,21 +2102,82 @@ fn replay(queue: &CommandQueue, recorded: Vec<Recorded>) -> (CommandBuffer, Vec<
                         ComputeCmd::Dispatch(n, per, true) => enc.dispatch_threads(*n, *per),
                         ComputeCmd::Dispatch(n, per, false) => enc.dispatch_threadgroups(*n, *per),
                     }
+                    step.lap(|| format!("compute {}", match c {
+                        ComputeCmd::Bind(_) => "bind",
+                        ComputeCmd::Pipeline(_) => "pipeline",
+                        ComputeCmd::Threadgroup(..) => "threadgroup memory",
+                        ComputeCmd::Dispatch(..) => "dispatch",
+                    }));
                 }
                 enc.end_encoding();
+                phase(on, 6, &mut t);
                 keep.push(Recorded::Compute(cmds));
             }
             Recorded::Render(pass, cmds) => {
                 let mut refused = None;
+                let check = gmem_check_before(&mut cb, &pass, &cmds);
                 match cb.render_command_encoder(&pass) {
                     Ok(mut enc) => {
+                        step.lap(|| "render pass begin".to_string());
+                        if debug() {
+                            // what the pass does, for a trace: its target, its draws, the rects it was cut to
+                            let draws = cmds.iter().filter(|c| matches!(c, RenderCmd::Draw(..) | RenderCmd::DrawIndexed(..) | RenderCmd::DrawIndirect(..) | RenderCmd::DrawIndexedIndirect(..))).count();
+                            let rects: Vec<String> = cmds.iter().filter_map(|c| match c {
+                                RenderCmd::Scissor(s) => Some(format!("{s:?}")),
+                                _ => None,
+                            }).take(6).collect();
+                            let target = pass.colors.iter().flatten().next().map_or(0, |c| c.texture.id());
+                            let mut sampled: Vec<u64> = Vec::new();
+                            for c in &cmds {
+                                if let RenderCmd::Bind(Bind::Texture(_, t, _)) = c {
+                                    if !sampled.contains(&t.id()) {
+                                        sampled.push(t.id());
+                                    }
+                                }
+                            }
+                            let sampled: Vec<String> = sampled.iter().map(|i| format!("{i:#x}")).collect();
+                            let pipes: Vec<String> = cmds.iter().filter_map(|c| match c {
+                                RenderCmd::Pipeline(p) => Some(format!("{:#x}", p.id())),
+                                _ => None,
+                            }).collect();
+                            let load = pass.colors.iter().flatten().next().map_or("-".to_string(), |c| format!("{:?}", c.load_action));
+                            dlog!(
+                                "replay pass -> {target:#x} ({load}): {draws} draws, scissors {}; samples {}; pipelines {}",
+                                rects.join(" "),
+                                sampled.join(" "),
+                                pipes.join(" ")
+                            );
+                        }
+                        phase(on, 0, &mut t);
+                        let mut cur_pipe: Option<u64> = None;
                         for c in &cmds {
+                            if let RenderCmd::Pipeline(p) = c {
+                                cur_pipe = Some(p.id());
+                            }
+                            if matches!(
+                                c,
+                                RenderCmd::Draw(..) | RenderCmd::DrawIndexed(..) | RenderCmd::DrawIndirect(..) | RenderCmd::DrawIndexedIndirect(..)
+                            ) && skip_draw(cur_pipe)
+                            {
+                                continue;
+                            }
+                            let which = match c {
+                                RenderCmd::Bind(_) => 1,
+                                RenderCmd::Pipeline(_) => 2,
+                                RenderCmd::Draw(..)
+                                | RenderCmd::DrawIndexed(..)
+                                | RenderCmd::DrawIndirect(..)
+                                | RenderCmd::DrawIndexedIndirect(..) => 3,
+                                _ => 4,
+                            };
                             match c {
                                 RenderCmd::Bind(b) => bind_render(&mut enc, clone_bind(b)),
                                 RenderCmd::Pipeline(p) => enc.set_render_pipeline_state(p),
                                 RenderCmd::DepthStencil(d) => enc.set_depth_stencil_state(d.as_ref()),
                                 RenderCmd::Viewport(v) => enc.set_viewport(v[0], v[1], v[2], v[3], v[4], v[5]),
                                 RenderCmd::Scissor(s) => enc.set_scissor_rect(s[0], s[1], s[2], s[3]),
+                                RenderCmd::ViewportAt(i, v) => enc.set_viewport_at(*i, v[0], v[1], v[2], v[3], v[4], v[5]),
+                                RenderCmd::ScissorAt(i, s) => enc.set_scissor_rect_at(*i, s[0], s[1], s[2], s[3]),
                                 RenderCmd::Raster(cull, winding, lines) => {
                                     enc.set_cull_mode(*cull);
                                     enc.set_front_facing_winding(*winding);
@@ -1241,14 +2193,22 @@ fn replay(queue: &CommandQueue, recorded: Vec<Recorded>) -> (CommandBuffer, Vec<
                                 RenderCmd::DrawIndexedIndirect(ty, it, ib, ioff, b, off) => {
                                     enc.draw_indexed_primitives_indirect(*ty, *it, ib, *ioff, b, *off)
                                 }
+                                RenderCmd::DepthClamp(clamp) => enc.set_depth_clamp(*clamp),
                             }
+                            phase(on, which, &mut t);
+                            step.lap(|| format!("render {}", ["", "bind", "pipeline", "draw", "state"][which]));
                         }
                         enc.end_encoding();
+                        step.lap(|| "render pass end".to_string());
+                        phase(on, 5, &mut t);
                     }
                     Err(e) => refused = Some(format!("render pass: {e}")),
                 }
                 if let Some(e) = refused {
                     cb.set_error(e);
+                }
+                if let Some(c) = check {
+                    gmem_check_after(&mut cb, &pass, &cmds, c);
                 }
                 keep.push(Recorded::Render(pass, cmds));
             }
@@ -1259,20 +2219,47 @@ fn replay(queue: &CommandQueue, recorded: Vec<Recorded>) -> (CommandBuffer, Vec<
                         BlitCmd::CopyBuffer(s, so, d, dof, n) => enc.copy_from_buffer(s, *so, d, *dof, *n),
                         BlitCmd::Fill(b, start, end, v) => enc.fill_buffer(b, *start..*end, *v),
                         BlitCmd::CopyTexture(s, ss, sl, so, size, d, ds, dl, dorig) => {
+                            if debug() {
+                                dlog!(
+                                    "blit copy texture {:#x} slice {ss} level {sl} at {so:?} size {size:?} -> {:#x} slice {ds} level {dl} at {dorig:?}",
+                                    s.id(),
+                                    d.id()
+                                );
+                            }
                             enc.copy_from_texture(s, *ss, *sl, *so, *size, d, *ds, *dl, *dorig)
                         }
+                        BlitCmd::Mipmaps(t) => enc.generate_mipmaps(t),
                     }
+                    step.lap(|| format!("blit {}", match c {
+                        BlitCmd::CopyBuffer(..) => "copy buffer",
+                        BlitCmd::Fill(..) => "fill",
+                        BlitCmd::CopyTexture(..) => "copy texture",
+                        BlitCmd::Mipmaps(..) => "mipmaps",
+                    }));
                 }
                 enc.end_encoding();
+                phase(on, 6, &mut t);
                 keep.push(Recorded::Blit(cmds));
             }
         }
     }
+    step.lap(|| "last encoder end".to_string());
     cb.commit();
-    // start the GPU now: freedreno holds submits until a fence is first asked about
-    if let Some(w) = cb.fence_words() {
-        fence_wait_detached(w, 0);
+    // RELISH_NMB_SUBMIT_NOW=1 (or /var/local/relish-nmb-submit-now): the kernel gets the work before commit returns
+    // instead of at the completion thread's first fence wait. Off: it did not stop WindowServer's black flicker, made
+    // each commit wait for one of the kernel's 8 job slots (50-160 ms a commit, 2026-12-11) and WindowServer crashed
+    // in a commit with it on.
+    static NOW: OnceLock<bool> = OnceLock::new();
+    if *NOW.get_or_init(|| std::env::var_os("RELISH_NMB_SUBMIT_NOW").is_some()) || runtime_flag("submit-now") {
+        cb.submit_now();
     }
+    // /var/local/relish-nmb-wait-idle: commit returns only once the GPU has finished the work (a test: whether what
+    // goes wrong on screen is a frame used before its drawing finished, or drawing that is wrong)
+    if runtime_flag("wait-idle") {
+        cb.wait_until_completed();
+    }
+    step.lap(|| "commit (gallium flush and kernel submit)".to_string());
+    phase(on, 7, &mut t);
     (cb, keep)
 }
 
@@ -1296,27 +2283,128 @@ pub unsafe extern "C" fn nmb_command_buffer_commit(c: *mut NmbCommandBuffer) -> 
             return Err("commit with an encoder still open".into());
         }
         cb.committed = true;
+        let t_commit = timing().then(Instant::now);
         *cb.shared.state.lock().unwrap_or_else(|e| e.into_inner()) = (3, None); // scheduled
-        let recorded = std::mem::take(&mut cb.recorded);
-        let ranges = imported_ranges(&recorded);
-        if debug() {
-            eprintln!("relish-nmb: commit: {} encoders, imported memory {:?}", recorded.len(), ranges);
-        }
-        flush_ranges(&ranges);
-        let (done, keep) = replay(&cb.queue, recorded);
-        for (f, ctx) in std::mem::take(&mut cb.scheduled) {
-            later(move || unsafe { f(ctx as *mut c_void) });
-        }
-        let job = InFlight {
-            words: done.fence_words(),
-            cb: Locked((done, keep)),
+        let pending = Pending {
+            queue: cb.queue.clone(),
+            recorded: std::mem::take(&mut cb.recorded),
             shared: cb.shared.clone(),
             completed: std::mem::take(&mut cb.completed),
-            ranges,
+            scheduled: std::mem::take(&mut cb.scheduled),
+            signals: std::mem::take(&mut cb.signals),
+            t_commit,
+            t_commit_dbg: debug_clock(),
         };
-        completer().lock().unwrap_or_else(|e| e.into_inner()).send(job).map_err(|_| "the completion thread is gone")?;
+        let waits = std::mem::take(&mut cb.waits);
+        if waits.iter().all(|(e, v)| e.value() >= *v) {
+            for (f, ctx) in launch(pending)? {
+                later(move || unsafe { f(ctx as *mut c_void) });
+            }
+            return Ok(true);
+        }
+        // encodeWaitForEvent: the work starts once every event reaches its value; a thread waits for that off the
+        // caller's (Metal's commit does not block), then replays under the lock. Bounded, so a signal that never
+        // comes delays the work instead of losing it.
+        let pending = Locked(pending);
+        std::thread::Builder::new()
+            .name("relish-nmb-event-wait".into())
+            .spawn(move || {
+                for (e, v) in &waits {
+                    if !e.wait(*v, 2000) {
+                        note(&format!("a command buffer's event wait for value {v} timed out (2 s): it runs anyway"));
+                    }
+                }
+                let pending = pending;
+                let scheduled = {
+                    let _g = big();
+                    match launch(pending.0) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            note(&format!("a command buffer that waited on an event: {e}"));
+                            Vec::new()
+                        }
+                    }
+                };
+                run_later();
+                for (f, ctx) in scheduled {
+                    unsafe { f(ctx as *mut c_void) };
+                }
+            })
+            .map_err(|e| format!("the event wait thread: {e}"))?;
         Ok(true)
     })
+}
+
+/// A committed command buffer's work, replayed once nothing holds it back.
+struct Pending {
+    queue: CommandQueue,
+    recorded: Vec<Recorded>,
+    shared: Arc<CbShared>,
+    completed: Vec<Handler>,
+    scheduled: Vec<Handler>,
+    signals: Vec<(Arc<EventInner>, u64)>,
+    t_commit: Option<Instant>,
+    /// commit time with debug on (slow_note: commit to submit)
+    t_commit_dbg: Option<Instant>,
+}
+
+/// Replays `p` onto gallium and hands it to the completion thread (the big lock held); its scheduled handlers, for the
+/// caller to run outside the lock.
+fn launch(p: Pending) -> Result<Vec<Handler>> {
+    let (ranges, mirrors) = imported_ranges(&p.recorded);
+    // mirrored no-copy buffers: the caller's bytes in before the replay that reads them
+    for m in &mirrors {
+        m.mirror_in();
+    }
+    // shadow textures: the buffer's rows in (when the CPU changed them), before the replay that reads them
+    let shadows = shadow_textures(&p.recorded);
+    for (t, _) in &shadows {
+        t.shadow_upload();
+    }
+    let shadows: Vec<Texture> = shadows.into_iter().filter(|(_, w)| *w).map(|(t, _)| t).collect();
+    let capture = if debug() && runtime_flag("capture") { capture_scan(&p.recorded) } else { None };
+    if debug() {
+        dlog!("commit: {} encoders, imported memory {:?}", p.recorded.len(), ranges);
+    }
+    // /var/local/relish-nmb-no-commit-flush: a test (the commit flush left out)
+    if !runtime_flag("no-commit-flush") {
+        flush_ranges(&ranges);
+    }
+    // /var/local/relish-nmb-sysmem: every render pass straight to memory, no GMEM tiles (a test: restore/resolve)
+    unsafe { crate::ffi::rg_set_force_sysmem(runtime_flag("sysmem")) };
+    // /var/local/relish-nmb-nobin: GMEM without the hardware binning pass (every bin drawn in full; a test: whether bins
+    // the visibility stream marked empty are what goes stale)
+    unsafe { crate::ffi::rg_set_binning(!runtime_flag("nobin")) };
+    // /var/local/relish-nmb-alias-sample-flush: pending work flushed before a texture over a buffer is sampled (a test)
+    unsafe { crate::ffi::rg_set_alias_sample_flush(runtime_flag("alias-sample-flush")) };
+    let encoders = p.recorded.len();
+    let t = debug_clock();
+    let (done, keep) = replay(&p.queue, p.recorded);
+    let ms = ms_since(t);
+    if ms > 50.0 {
+        slow_note(&format!("replay of {encoders} encoders took {ms:.0} ms"));
+    }
+    if let Some(c) = p.t_commit_dbg {
+        let total = c.elapsed().as_secs_f64() * 1000.0;
+        if total > 100.0 {
+            slow_note(&format!("commit to submit {total:.0} ms (replay {ms:.0} ms)"));
+        }
+    }
+    let job = InFlight {
+        words: done.fence_words(),
+        cb: Locked((done, keep)),
+        shared: p.shared,
+        completed: p.completed,
+        ranges,
+        times: p.t_commit.map(|t| (t, Instant::now())),
+        signals: p.signals,
+        capture: Locked(capture),
+        shadows: Locked(shadows),
+        mirrors: Locked(mirrors),
+        checks: std::mem::take(&mut *GMEM_CHECKS.lock().unwrap_or_else(|e| e.into_inner())),
+    };
+    submitter().lock().unwrap_or_else(|e| e.into_inner()).send(job).map_err(|_| "the submit thread is gone")?;
+    Ok(p.scheduled)
 }
 
 #[no_mangle]
@@ -1510,10 +2598,7 @@ fn pass(n: &NmbRenderPassDescriptor) -> Result<RenderPassDescriptor> {
     Ok(RenderPassDescriptor { colors, depth })
 }
 
-fn debug() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("RELISH_NMB_DEBUG").is_some())
-}
+
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_render_encoder_new(c: *mut NmbCommandBuffer, desc: *const NmbRenderPassDescriptor) -> *mut NmbEncoder {
@@ -1524,7 +2609,7 @@ pub unsafe extern "C" fn nmb_render_encoder_new(c: *mut NmbCommandBuffer, desc: 
                 let id = unsafe { x.texture.as_ref() }.map_or(0, |t| t.tex.id());
                 format!("{id:#x} l{} s{} load {} store {}", x.level, x.slice, x.load, x.store)
             };
-            eprintln!("relish-nmb: render pass {}x{} samples {}: c0 {} | c1 {} | depth {} | stencil {}", n.width, n.height, n.samples,
+            dlog!("render pass {}x{} samples {}: c0 {} | c1 {} | depth {} | stencil {}", n.width, n.height, n.samples,
                       a(&n.colors[0]), a(&n.colors[1]), a(&n.depth), a(&n.stencil));
         }
         let p = pass(n)?;
@@ -1682,7 +2767,20 @@ fn three(p: *const u64) -> Result<[u32; 3]> {
 pub unsafe extern "C" fn nmb_compute_dispatch(e: *mut NmbEncoder, size: *const u64, per_group: *const u64, threads: bool) -> bool {
     entry(false, || {
         let (n, per) = (three(size)?, three(per_group)?);
-        compute_cmds(e)?.push(ComputeCmd::Dispatch(n, per, threads));
+        let cmds = compute_cmds(e)?;
+        if debug() {
+            // which kernel, over what grid (at most 4000 lines a process)
+            static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4000 {
+                let pipe = cmds.iter().rev().find_map(|c| match c {
+                    ComputeCmd::Pipeline(p) => Some(p.id()),
+                    _ => None,
+                });
+                let name = pipe.and_then(|id| COMPUTE_NAMES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&id).cloned()));
+                dlog!("compute dispatch {}: {} {n:?} per group {per:?}", name.as_deref().unwrap_or("?"), if threads { "threads" } else { "groups" });
+            }
+        }
+        cmds.push(ComputeCmd::Dispatch(n, per, threads));
         Ok(true)
     })
 }
@@ -1716,14 +2814,24 @@ pub unsafe extern "C" fn nmb_render_set_viewport(e: *mut NmbEncoder, v: *const f
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_render_set_viewports(e: *mut NmbEncoder, values: *const f64, count: usize) -> bool {
-    if count > 1 {
-        set_error("more than one viewport is not supported yet");
+    // up to the a6xx's 16 (maxViewportCount); a shader's [[viewport_array_index]] picks one (2026-12-13)
+    if count > 16 {
+        set_error("more than 16 viewports");
         return false;
     }
     if count == 0 {
         return true;
     }
-    unsafe { nmb_render_set_viewport(e, values) }
+    entry(false, || {
+        let v = unsafe { std::slice::from_raw_parts(values.as_ref().ok_or("viewports are null")?, 6 * count) };
+        let cmds = render_cmds(e)?;
+        cmds.push(RenderCmd::Viewport([v[0], v[1], v[2], v[3], v[4], v[5]]));
+        for i in 1..count {
+            let w = &v[6 * i..6 * i + 6];
+            cmds.push(RenderCmd::ViewportAt(i as u32, [w[0], w[1], w[2], w[3], w[4], w[5]]));
+        }
+        Ok(true)
+    })
 }
 
 #[no_mangle]
@@ -1737,14 +2845,23 @@ pub unsafe extern "C" fn nmb_render_set_scissor(e: *mut NmbEncoder, r: *const u6
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_render_set_scissors(e: *mut NmbEncoder, values: *const u64, count: usize) -> bool {
-    if count > 1 {
-        set_error("more than one scissor is not supported yet");
+    if count > 16 {
+        set_error("more than 16 scissor rectangles");
         return false;
     }
     if count == 0 {
         return true;
     }
-    unsafe { nmb_render_set_scissor(e, values) }
+    entry(false, || {
+        let r = unsafe { std::slice::from_raw_parts(values.as_ref().ok_or("scissors are null")?, 4 * count) };
+        let cmds = render_cmds(e)?;
+        cmds.push(RenderCmd::Scissor([r[0] as u32, r[1] as u32, r[2] as u32, r[3] as u32]));
+        for i in 1..count {
+            let q = &r[4 * i..4 * i + 4];
+            cmds.push(RenderCmd::ScissorAt(i as u32, [q[0] as u32, q[1] as u32, q[2] as u32, q[3] as u32]));
+        }
+        Ok(true)
+    })
 }
 
 #[no_mangle]
@@ -1914,7 +3031,7 @@ pub unsafe extern "C" fn nmb_blit_copy_texture(
     entry(false, || {
         let (st, dt) = (unsafe { obj(s, "source") }?.tex.clone(), unsafe { obj(d, "destination") }?.tex.clone());
         if debug() {
-            eprintln!("relish-nmb: blit texture {:#x} -> {:#x}", st.id(), dt.id());
+            dlog!("blit texture {:#x} -> {:#x}", st.id(), dt.id());
         }
         blit_cmds(e)?.push(BlitCmd::CopyTexture(st, ss as u32, sl as u32, three(so)?, three(size)?, dt, ds as u32, dl as u32, three(dorig)?));
         Ok(true)
@@ -1992,15 +3109,218 @@ pub unsafe extern "C" fn nmb_device_family_waivers(_d: *const NmbDevice, out: *m
 }
 
 /// No private selectors answered by the driver yet: the frontend answers them itself.
-#[no_mangle]
-pub unsafe extern "C" fn nmb_device_answer_selector(_index: usize, _kind: *mut u32) -> *const c_char {
-    std::ptr::null()
+// ---- device queries ----------------------------------------------------------------------------------------------
+// The selectors the frontend installs on its device object (installAnswers: kind 0 a count, 1 a flag, 2 a count and 3
+// a flag of one argument) and asks through nmb_device_answer. Every limit is gallium's own for this GPU
+// (Device::limits); every feature relish-metal does not do answers no. Without answers each limit read 0: Core
+// Animation then refused every image as "too large for GPU" (WindowServer, 2026-12-11).
+
+const ANSWERS: &[(&CStr, u32)] = &[
+    // counts
+    (c"gpuCoreCount", 0),
+    (c"maxVertexAmplificationCount", 0),
+    (c"deviceLinearTextureAlignmentBytes", 0),
+    (c"linearTextureAlignmentBytes", 0),
+    (c"iosurfaceTextureAlignmentBytes", 0),
+    (c"iosurfaceReadOnlyTextureAlignmentBytes", 0),
+    (c"maxVertexBuffers", 0),
+    (c"maxFragmentBuffers", 0),
+    (c"maxComputeBuffers", 0),
+    (c"maxTileBuffers", 0),
+    (c"maxVertexTextures", 0),
+    (c"maxFragmentTextures", 0),
+    (c"maxComputeTextures", 0),
+    (c"maxTileTextures", 0),
+    (c"maxVertexSamplers", 0),
+    (c"maxFragmentSamplers", 0),
+    (c"maxComputeSamplers", 0),
+    (c"maxTileSamplers", 0),
+    (c"maxComputeLocalMemorySizes", 0),
+    (c"maxComputeThreadgroupMemory", 0),
+    (c"maxComputeThreadgroupMemoryAlignmentBytes", 0),
+    (c"maxPredicatedNestingDepth", 0),
+    (c"maxRasterizationRateLayerCount", 0),
+    (c"maxTextureWidth2D", 0),
+    (c"maxTextureHeight2D", 0),
+    (c"maxTextureLayers", 0),
+    (c"maxTotalComputeThreadsPerThreadgroup", 0),
+    (c"maxViewportCount", 0),
+    (c"maxThreadgroupMemoryLength", 0),
+    (c"argumentBuffersSupport", 0),
+    (c"readWriteTextureSupport", 0),
+    (c"maxColorAttachments", 0),
+    (c"minConstantBufferAlignmentBytes", 0),
+    (c"deviceLinearReadOnlyTextureAlignmentBytes", 0),
+    // flags
+    (c"isFramebufferReadSupported", 1),
+    (c"isLargeMRTSupported", 1),
+    (c"isRGB10A2GammaSupported", 1),
+    (c"supportsBufferWithAddressRanges", 1),
+    (c"supportsBufferWithIOSurface", 1),
+    (c"supportsCommandBufferJump", 1),
+    (c"supportsComputeCompressedTextureWrite", 1),
+    (c"supportsConditionalLoadStore", 1),
+    (c"supportsDynamicAttributeStride", 1),
+    (c"supportsExtendedXR10Formats", 1),
+    (c"supportsFloat16BCubicFiltering", 1),
+    (c"supportsHeapWithAddressRanges", 1),
+    (c"supportsImageBlocks", 1),
+    (c"supportsMemoryOrderAtomics", 1),
+    (c"supportsNativeHardwareFP16", 1),
+    (c"supportsNonSquareTileShaders", 1),
+    (c"supportsProgrammableSamplePositions", 1),
+    (c"supportsResourceDetachBacking", 1),
+    (c"supportsSharedTextureHandles", 1),
+    (c"supportsSIMDReduction", 1),
+    (c"supportsSIMDShuffleAndFill", 1),
+    (c"supportsTexture2DMultisampleArray", 1),
+    (c"supportsTileShaders", 1),
+    (c"areRasterOrderGroupsSupported", 1),
+    (c"supportsRasterOrderGroups", 1),
+    (c"isDepth24Stencil8PixelFormatSupported", 1),
+    (c"areProgrammableSamplePositionsSupported", 1),
+    (c"supports32BitFloatFiltering", 1),
+    (c"supportsMemorylessRenderTargets", 1),
+    (c"supportsSamplerReductionMode", 1),
+    (c"supportsYCBCRFormats12", 1),
+    (c"supportsYCBCRPackedFormats12", 1),
+    (c"supportsSIMDGroup", 1),
+    // of one argument
+    (c"minimumLinearTextureAlignmentForPixelFormat:", 2),
+    (c"supportsTextureSampleCount:", 3),
+    (c"supportsVertexAmplificationCount:", 3),
+    (c"supportsRasterizationRateMapWithLayerCount:", 3),
+    (c"supportsFamily:", 3),
+    (c"supportsPrimitiveType:", 3),
+    (c"supportsTextureWriteRoundingMode:", 3),
+];
+
+/// A linear texture's row alignment in bytes for texels of `bpp` bytes (the a6xx's, Buffer::new_texture).
+fn linear_alignment(bpp: u32) -> u64 {
+    match bpp {
+        0..=4 => 64,
+        5..=8 => 128,
+        _ => 256,
+    }
+}
+
+fn answer(dev: &Device, selector: &str, arg: u64) -> Result<u64> {
+    let l = dev.limits();
+    Ok(match selector {
+        "gpuCoreCount" | "maxVertexAmplificationCount" => 1,
+        // Buffer::new_texture's row rule: 64 bytes for texels of up to 4 bytes, up to 256 for wider ones
+        "deviceLinearTextureAlignmentBytes"
+        | "linearTextureAlignmentBytes"
+        | "deviceLinearReadOnlyTextureAlignmentBytes" => 256,
+        "iosurfaceTextureAlignmentBytes" | "iosurfaceReadOnlyTextureAlignmentBytes" => 64,
+        "minimumLinearTextureAlignmentForPixelFormat:" => {
+            let bpp = unsafe { crate::ffi::rg_format_bytes(arg as u32) };
+            if bpp == 0 {
+                return Err(format!("pixel format {arg} is not supported").into());
+            }
+            linear_alignment(bpp)
+        }
+        "maxVertexBuffers" | "maxFragmentBuffers" | "maxComputeBuffers" => 31,
+        "maxVertexTextures" | "maxFragmentTextures" | "maxComputeTextures" => l.max_textures.min(128) as u64,
+        "maxVertexSamplers" | "maxFragmentSamplers" | "maxComputeSamplers" => l.max_samplers.min(16) as u64,
+        "maxTileBuffers" | "maxTileTextures" | "maxTileSamplers" | "maxPredicatedNestingDepth" | "maxRasterizationRateLayerCount" => 0,
+        "maxComputeThreadgroupMemory" | "maxThreadgroupMemoryLength" => l.max_threadgroup_memory as u64,
+        // the threadgroup memory table's entries (setThreadgroupMemoryLength:atIndex:'s indices), not a size: 31, as
+        // metal2vulkan's table and the stock plugin answer (it said 32768, 2026-12-13)
+        "maxComputeLocalMemorySizes" => 31,
+        "maxComputeThreadgroupMemoryAlignmentBytes" => 16,
+        "maxTextureWidth2D" | "maxTextureHeight2D" => l.max_texture_2d as u64,
+        "maxTextureLayers" => l.max_array_layers.min(2048) as u64,
+        // what every compute pipeline answers too (nmb_compute_pipeline_max_threads): gallium says 2048 for the a640,
+        // which a client sizing its threadgroups by the device would exceed
+        "maxTotalComputeThreadsPerThreadgroup" => (l.max_threads_per_threadgroup as u64).min(1024),
+        // gallium's 16 on the a6xx (rg_set_viewport_index, nmb_render_set_viewports), as the stock plugin answers
+        "maxViewportCount" => l.max_viewports.min(16) as u64,
+        // what metal2vulkan derives from the profile, as the stock plugin answers: tier 2 argument buffers need device
+        // addresses (bufferDeviceAddress, an argument table in memory), which relish-metal does not have yet, so
+        // MTLArgumentBuffersTier1 (0) where the stock plugin says Tier2 (1); read-write textures from add_a6xx_formats'
+        // storage formats (Tier2, 2)
+        "argumentBuffersSupport" => {
+            if runtime_flag("argument-buffers-tier2") { 1 } else { dev.metal_properties().argument_buffers_tier.as_raw() as u64 }
+        }
+        "readWriteTextureSupport" => dev.metal_properties().read_write_texture_tier.as_raw() as u64,
+        // simdgroup functions: kernels' simdgroups run on metal2vulkan's emulated tier (workgroup memory and barriers,
+        // exact in uniform control flow) wherever no subgroup tier does, as on the stock plugin, which answers yes
+        "supportsSIMDGroup" | "supportsSIMDShuffleAndFill" => {
+            use metal2vulkan::device::OpBits;
+            let k = dev.metal_properties().simd.kernel.cross_lane;
+            let need = if selector == "supportsSIMDGroup" { OpBits::BALLOT.union(OpBits::SHUFFLE) } else { OpBits::SHUFFLE.union(OpBits::SHUFFLE_RELATIVE) };
+            k.contains(need) as u64
+        }
+        "supportsSIMDReduction" => {
+            let s = dev.metal_properties().simd.kernel;
+            (s.cross_lane.contains(metal2vulkan::device::OpBits::ARITHMETIC) && s.quad) as u64
+        }
+        // a 2D multisample array is a gallium 2D array with samples (TextureType::D2MultisampleArray), made wherever a
+        // multisample texture is
+        "supportsTexture2DMultisampleArray" => (l.msaa[0] || l.msaa[1]) as u64,
+        "maxColorAttachments" => l.max_render_targets.min(8) as u64,
+        // a buffer binds at any offset (gallium's constant buffers and SSBOs take a byte offset); 4 is a scalar's
+        // alignment, as the stock plugin answers
+        "minConstantBufferAlignmentBytes" => 4,
+        "isLargeMRTSupported" => (l.max_render_targets >= 8) as u64,
+        "isDepth24Stencil8PixelFormatSupported" => l.depth24_stencil8 as u64,
+        // the a6xx computes in half precision natively
+        "supportsNativeHardwareFP16" => 1,
+        "supportsTextureSampleCount:" => match arg {
+            1 => 1,
+            2 => l.msaa[0] as u64,
+            4 => l.msaa[1] as u64,
+            8 => l.msaa[2] as u64,
+            _ => 0,
+        },
+        "supportsVertexAmplificationCount:" => (arg == 1) as u64,
+        // point, line, line strip, triangle, triangle strip
+        "supportsPrimitiveType:" => (arg <= 4) as u64,
+        // native, round to zero and round to nearest even (raw 0 to 2): every mode a pipeline descriptor takes, which
+        // metal2vulkan translates, as the stock plugin answers
+        "supportsTextureWriteRoundingMode:" => (arg <= 2) as u64,
+        // Apple1-3 (1001-1003), Common1-2 (3001-3002), Mac1-2 (2001-2002) and Common3 (3003): what the stock plugin
+        // reports on macOS, so a client sees the same families whichever driver its process has
+        "supportsFamily:" => [1001, 1002, 1003, 2001, 2002, 3001, 3002, 3003].contains(&arg) as u64,
+        "supportsRasterizationRateMapWithLayerCount:" => 0,
+        // framebuffer fetch is implemented (metal2vulkan's input attachments as freedreno's framebuffer fetch), as the
+        // stock plugin reports: answered 0, Core Animation took its opaque reduced-transparency path (solid dark menu
+        // bar, opaque windows, no Dock glass; WindowServer, 2026-12-12)
+        "isFramebufferReadSupported" => 1,
+        // the a6xx filters 32-bit float textures (add_a6xx_formats), as the stock plugin reports: answered 0, active
+        // windows' glass backgrounds came out see-through around an opaque middle where the stock plugin's are frosted
+        // all over (WindowServer, 2026-12-13). /var/local/relish-nmb-no-float-filter: 0 again (a diagnostic)
+        "supports32BitFloatFiltering" => (!runtime_flag("no-float-filter")) as u64,
+        // the rest of the listed flags: features relish-metal does not do
+        _ if ANSWERS.iter().any(|(s, _)| s.to_bytes() == selector.as_bytes()) => 0,
+        _ => return Err(format!("no answer for {selector}").into()),
+    })
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn nmb_device_answer(_d: *const NmbDevice, _selector: *const c_char, _arg: u64, _out: *mut u64) -> bool {
-    set_error("relish-metal answers no device queries yet");
-    false
+pub unsafe extern "C" fn nmb_device_answer_selector(index: usize, kind: *mut u32) -> *const c_char {
+    let Some((name, k)) = ANSWERS.get(index) else { return std::ptr::null() };
+    if let Some(kind) = unsafe { kind.as_mut() } {
+        *kind = *k;
+    }
+    name.as_ptr()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_device_answer(d: *const NmbDevice, selector: *const c_char, arg: u64, out: *mut u64) -> bool {
+    entry(false, || {
+        if selector.is_null() || out.is_null() {
+            return Err("a null selector or answer".into());
+        }
+        let name = unsafe { CStr::from_ptr(selector) }.to_str()?;
+        let value = answer(&unsafe { obj(d, "device") }?.dev, name, arg)?;
+        if debug() {
+            dlog!("device answer {name}({arg}) = {value}");
+        }
+        unsafe { *out = value };
+        Ok(true)
+    })
 }
 
 /// A texture over an IOSurface plane: one-plane surfaces (and plane 0 without chroma) as a linear texture over the
@@ -2026,14 +3346,15 @@ pub unsafe extern "C" fn nmb_texture_new_on_surface(
         if chroma_offset != 0 {
             return Err(format!("a YCbCr surface (plane {plane}, chroma at {chroma_offset}) is not supported yet").into());
         }
-        let desc = texture_desc(unsafe { obj(desc, "descriptor") }?)?;
+        let raw_desc = unsafe { obj(desc, "descriptor") }?;
+        let desc = texture_desc(raw_desc)?;
         let buf = &unsafe { obj(b, "buffer") }?.buf;
         let tex = buf.new_texture(&desc, offset, bytes_per_row as u32)?;
         if debug() {
-            eprintln!("relish-nmb: texture {:#x} on surface buffer {:p}+{offset} rows {bytes_per_row} plane {plane}: format {} {}x{} usage {}",
+            dlog!("texture {:#x} on surface buffer {:p}+{offset} rows {bytes_per_row} plane {plane}: format {} {}x{} usage {}",
                       tex.id(), buf.contents(), desc.pixel_format, desc.width, desc.height, desc.usage);
         }
-        Ok(boxed(NmbTexture { tex }))
+        Ok(boxed(NmbTexture { tex: swizzled(tex, raw_desc) }))
     })
 }
 
@@ -2211,4 +3532,1796 @@ pub fn selftest(air: &[u8]) -> Result<Vec<(&'static str, usize, usize)>> {
     }
 }
 
+// ---- the rest of the frontend's interface (2026-12-11 batch) ------------------------------------------------------
+// Everything the header declares that nmb.rs did not answer yet. Real where relish-metal can do it; an explicit
+// refusal with its reason where it cannot yet (tessellation, tile shading, occlusion queries, indirect compute, pipeline
+// reflection); quiet empty answers for the stock bridge's own statistics, probes and Turnip hooks, which have nothing
+// behind them here.
+
+/// MTLTextureSwizzle bytes R, G, B, A of a descriptor's or a view's swizzle word; None for identity (0, or 2 3 4 5).
+fn swizzle_of(word: u64) -> Option<[u32; 4]> {
+    if word == 0 || word & 0xffff_ffff == 0x0504_0302 {
+        return None;
+    }
+    Some([(word & 0xff) as u32, ((word >> 8) & 0xff) as u32, ((word >> 16) & 0xff) as u32, ((word >> 24) & 0xff) as u32])
+}
+
+/// A texture made from a descriptor reads through the descriptor's swizzle.
+fn swizzled(tex: Texture, d: &NmbTextureDescriptor) -> Texture {
+    if let Some(s) = swizzle_of(d.swizzle) {
+        tex.set_swizzle(s);
+    }
+    tex
+}
+
+// ---- functions: constants, attributes, specialization
+
+/// The byte size of a scalar or vector MTLDataType a function constant can have; 0 for any other.
+fn constant_bytes(raw: u32) -> usize {
+    let (scalar, first) = match raw {
+        3..=6 => (4, 3),     // float
+        16..=19 => (2, 16),  // half
+        29..=32 => (4, 29),  // int
+        33..=36 => (4, 33),  // uint
+        37..=40 => (2, 37),  // short
+        41..=44 => (2, 41),  // ushort
+        45..=48 => (1, 45),  // char
+        49..=52 => (1, 49),  // uchar
+        53..=56 => (1, 53),  // bool
+        81..=84 => (8, 81),  // long
+        85..=88 => (8, 85),  // ulong
+        _ => return 0,
+    };
+    scalar * (raw - first + 1) as usize
+}
+
+/// The caller's constant values, and the names and indices it set.
+fn constant_values(constants: *const NmbConstant, count: u32) -> Result<(FunctionConstantValues, Vec<String>, Vec<u32>)> {
+    let mut values = FunctionConstantValues::defaults();
+    let (mut names, mut indices) = (Vec::new(), Vec::new());
+    if count > 0 && constants.is_null() {
+        return Err("constants are null".into());
+    }
+    let list = if count == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(constants, count as usize) } };
+    for c in list {
+        if c.bytes.is_null() {
+            return Err("a constant without bytes".into());
+        }
+        let ty = mtl::DataType::try_from(c.ty as u32)?;
+        let bytes = unsafe { std::slice::from_raw_parts(c.bytes as *const u8, c.length as usize) }.to_vec();
+        let v = FunctionConstantValue::new(ty, bytes);
+        values = if c.name.is_null() {
+            indices.push(c.index as u32);
+            values.with_index(c.index as u32, v)
+        } else {
+            let name = unsafe { CStr::from_ptr(c.name) }.to_str()?.to_string();
+            names.push(name.clone());
+            values.with_name(name, v)
+        };
+    }
+    Ok((values, names, indices))
+}
+
+/// The function `name` of `l` with its declared constants that `skip` leaves out set to zero (and, with `one`, the
+/// scalar integer constant of that index to one).
+fn zeroed_function(
+    l: *mut NmbLibrary,
+    name: *const c_char,
+    mut values: FunctionConstantValues,
+    required_only: bool,
+    one: Option<u32>,
+    skip: impl Fn(&str, u32) -> bool,
+) -> Result<NmbFunction> {
+    let lib = &unsafe { obj(l, "library") }?.lib;
+    let generic = function(lib, name, FunctionConstantValues::defaults())?;
+    let mut found_one = one.is_none();
+    for (key, c) in generic.desc.function.function_constants_dictionary()? {
+        if (required_only && !c.is_required()) || skip(&key, c.index()) {
+            continue;
+        }
+        let raw = c.data_type().as_raw();
+        let n = constant_bytes(raw);
+        if n == 0 {
+            return Err(format!("function constant {key} of type {raw}").into());
+        }
+        let mut bytes = vec![0u8; n];
+        if one == Some(c.index()) {
+            if !matches!(raw, 29 | 33 | 37 | 41 | 45 | 49 | 81 | 85) {
+                return Err(format!("function constant {key} (index {}) is not a scalar integer", c.index()).into());
+            }
+            bytes[0] = 1;
+            found_one = true;
+        }
+        values = values.with_name(key, FunctionConstantValue::new(c.data_type(), bytes));
+    }
+    if !found_one {
+        return Err(format!("no required constant of index {}", one.unwrap_or(0)).into());
+    }
+    function(lib, name, values)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_function_new_zero_constants(l: *mut NmbLibrary, name: *const c_char) -> *mut NmbFunction {
+    entry(std::ptr::null_mut(), || {
+        Ok(boxed(zeroed_function(l, name, FunctionConstantValues::defaults(), false, None, |_, _| false)?))
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_function_new_required_constants(l: *mut NmbLibrary, name: *const c_char, one_index: u32) -> *mut NmbFunction {
+    entry(std::ptr::null_mut(), || {
+        let one = (one_index != u32::MAX).then_some(one_index);
+        Ok(boxed(zeroed_function(l, name, FunctionConstantValues::defaults(), true, one, |_, _| false)?))
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_function_new_specialized_zero_rest(
+    l: *mut NmbLibrary,
+    name: *const c_char,
+    constants: *const NmbConstant,
+    count: u32,
+) -> *mut NmbFunction {
+    entry(std::ptr::null_mut(), || {
+        let (values, names, indices) = constant_values(constants, count)?;
+        let skip = |key: &str, index: u32| names.iter().any(|n| n == key) || indices.contains(&index);
+        Ok(boxed(zeroed_function(l, name, values, false, None, skip)?))
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_function_set_specialized_name(f: *mut NmbFunction, name: *const c_char) -> bool {
+    entry(false, || {
+        let f = unsafe { obj_mut(f, "function") }?;
+        f.alias = if name.is_null() { None } else { Some(unsafe { CStr::from_ptr(name) }.to_str()?.to_string()) };
+        Ok(true)
+    })
+}
+
+fn constants_of(f: *const NmbFunction) -> Result<Vec<(String, mtl::DataType, u32, bool)>> {
+    let f = unsafe { obj(f, "function") }?;
+    Ok(f.desc
+        .function
+        .function_constants_dictionary()?
+        .into_iter()
+        .map(|(k, c)| (k, c.data_type(), c.index(), c.is_required()))
+        .collect())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_function_constant_count(f: *const NmbFunction) -> u32 {
+    entry(0, || Ok(constants_of(f)?.len() as u32))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_function_constant_name_size(f: *const NmbFunction, at: u32) -> usize {
+    entry(0, || Ok(constants_of(f)?.get(at as usize).ok_or("no such constant")?.0.len() + 1))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_function_constant_at(
+    f: *const NmbFunction,
+    at: u32,
+    name: *mut c_char,
+    capacity: usize,
+    index: *mut u64,
+    data_type: *mut u64,
+    required: *mut bool,
+) -> bool {
+    entry(false, || {
+        if name.is_null() || capacity == 0 || index.is_null() || data_type.is_null() || required.is_null() {
+            return Err("a null out pointer".into());
+        }
+        let list = constants_of(f)?;
+        let (key, ty, i, req) = list.get(at as usize).ok_or("no such constant")?;
+        copy_out(key, name, capacity);
+        unsafe {
+            *index = *i as u64;
+            *data_type = ty.as_raw() as u64;
+            *required = *req;
+        }
+        Ok(true)
+    })
+}
+
+fn attributes_of(f: *const NmbFunction) -> Result<Vec<(String, [u64; 5])>> {
+    let f = unsafe { obj(f, "function") }?;
+    let props = f.desc.function.properties(&metal2vulkan::Budget::standard())?;
+    Ok(props
+        .stage_input_attributes()
+        .unwrap_or_default()
+        .iter()
+        .map(|a| {
+            (a.name().to_string(), [
+                a.attribute_index() as u64,
+                a.attribute_type().as_raw() as u64,
+                a.is_active() as u64,
+                a.is_patch_data() as u64,
+                a.is_patch_control_point_data() as u64,
+            ])
+        })
+        .collect())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_function_attribute_count(f: *const NmbFunction) -> i32 {
+    entry(-1, || Ok(attributes_of(f)?.len() as i32))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_function_attribute_at(f: *const NmbFunction, at: u32, name: *mut c_char, capacity: usize, facts: *mut u64) -> usize {
+    entry(0, || {
+        if facts.is_null() {
+            return Err("null attribute facts".into());
+        }
+        let list = attributes_of(f)?;
+        let (n, v) = list.get(at as usize).ok_or("no such attribute")?;
+        unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), facts, 5) };
+        Ok(copy_out(n, name, capacity))
+    })
+}
+
+// ---- binary archives: accepted, holding nothing (every process compiles its own pipelines)
+
+pub struct NmbBinaryArchive;
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_binary_archive_new(_d: *mut NmbDevice, _path: *const c_char) -> *mut NmbBinaryArchive {
+    boxed(NmbBinaryArchive)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_binary_archive_release(a: *mut NmbBinaryArchive) {
+    unsafe { release(a) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_binary_archive_serialize(_a: *mut NmbBinaryArchive, _path: *const c_char) -> bool {
+    true
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_binary_archive_add_render(_a: *mut NmbBinaryArchive, _d: *const c_void) -> bool {
+    true
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_binary_archive_add_compute(_a: *mut NmbBinaryArchive, _f: *mut NmbFunction) -> bool {
+    true
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_binary_archive_add_compute_descriptor(_a: *mut NmbBinaryArchive, _d: *const c_void) -> bool {
+    true
+}
+
+// ---- pipeline reflection: not yet (Metal lets a pipeline come without it)
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_render_pipeline_reflection(_d: *const c_void) -> *mut c_void {
+    entry(std::ptr::null_mut(), || Err("pipeline reflection is not supported yet".into()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_compute_pipeline_reflection(_d: *const c_void) -> *mut c_void {
+    entry(std::ptr::null_mut(), || Err("pipeline reflection is not supported yet".into()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_reflection_json(_r: *const c_void) -> *const c_char {
+    c"{}".as_ptr()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_reflection_release(_r: *mut c_void) {}
+
+// ---- events (MTLEvent, MTLSharedEvent within the process), fences, barriers
+
+pub struct EventInner {
+    value: Mutex<u64>,
+    changed: Condvar,
+    /// notifyListener:atValue:block: handlers waiting for their value
+    listeners: Mutex<Vec<(u64, unsafe extern "C" fn(*mut c_void, u64), usize)>>,
+}
+
+impl EventInner {
+    fn value(&self) -> u64 {
+        *self.value.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// Sets the value; listeners whose value it reached run on a thread of their own (Metal runs them on the
+    /// listener's queue, never in the signaller's call).
+    fn set(&self, v: u64) {
+        *self.value.lock().unwrap_or_else(|e| e.into_inner()) = v;
+        self.changed.notify_all();
+        let due: Vec<_> = {
+            let mut l = self.listeners.lock().unwrap_or_else(|e| e.into_inner());
+            let (due, keep): (Vec<_>, Vec<_>) = l.drain(..).partition(|(at, _, _)| *at <= v);
+            *l = keep;
+            due
+        };
+        if !due.is_empty() {
+            let _ = std::thread::Builder::new().name("relish-nmb-event-notify".into()).spawn(move || {
+                for (_, f, ctx) in due {
+                    unsafe { f(ctx as *mut c_void, v) };
+                }
+            });
+        }
+    }
+    /// Until the value is at least `v`: true, or false after `timeout_ms` (0: no bound).
+    fn wait(&self, v: u64, timeout_ms: u64) -> bool {
+        let mut cur = self.value.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = (timeout_ms != 0).then(|| Instant::now() + std::time::Duration::from_millis(timeout_ms));
+        while *cur < v {
+            match deadline {
+                None => cur = self.changed.wait(cur).unwrap_or_else(|e| e.into_inner()),
+                Some(d) => {
+                    let now = Instant::now();
+                    if now >= d {
+                        return false;
+                    }
+                    cur = self.changed.wait_timeout(cur, d - now).unwrap_or_else(|e| e.into_inner()).0;
+                }
+            }
+        }
+        true
+    }
+}
+
+pub struct NmbEvent(Arc<EventInner>);
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_event_new(_d: *mut NmbDevice, _shared: bool) -> *mut NmbEvent {
+    boxed(NmbEvent(Arc::new(EventInner { value: Mutex::new(0), changed: Condvar::new(), listeners: Mutex::new(Vec::new()) })))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_event_release(e: *mut NmbEvent) {
+    if !e.is_null() {
+        drop(unsafe { Box::from_raw(e) });
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_shared_event_value(e: *const NmbEvent) -> u64 {
+    unsafe { e.as_ref() }.map_or(0, |e| e.0.value())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_shared_event_set_value(e: *mut NmbEvent, value: u64) -> bool {
+    match unsafe { e.as_ref() } {
+        Some(e) => {
+            e.0.set(value);
+            true
+        }
+        None => false,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_shared_event_wait(e: *mut NmbEvent, value: u64, timeout_ms: u64) -> bool {
+    unsafe { e.as_ref() }.is_some_and(|e| e.0.wait(value, timeout_ms))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_shared_event_notify(
+    e: *mut NmbEvent,
+    value: u64,
+    handler: Option<unsafe extern "C" fn(*mut c_void, u64)>,
+    context: *mut c_void,
+) -> bool {
+    let (Some(e), Some(handler)) = (unsafe { e.as_ref() }, handler) else { return false };
+    e.0.listeners.lock().unwrap_or_else(|e| e.into_inner()).push((value, handler, context as usize));
+    // already there: run it now (set() runs every listener whose value is reached)
+    let cur = e.0.value();
+    if cur >= value {
+        e.0.set(cur);
+    }
+    true
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_command_buffer_signal_event(c: *mut NmbCommandBuffer, e: *mut NmbEvent, value: u64) -> bool {
+    entry(false, || {
+        let ev = unsafe { obj(e, "event") }?.0.clone();
+        unsafe { obj_mut(c, "command buffer") }?.signals.push((ev, value));
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_command_buffer_wait_event(c: *mut NmbCommandBuffer, e: *mut NmbEvent, value: u64) -> bool {
+    entry(false, || {
+        let ev = unsafe { obj(e, "event") }?.0.clone();
+        unsafe { obj_mut(c, "command buffer") }?.waits.push((ev, value));
+        Ok(true)
+    })
+}
+
+/// MTLFence: one queue replays in commit order, so work after a fence's update always follows it.
+pub struct NmbFence;
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_fence_new(_d: *mut NmbDevice) -> *mut NmbFence {
+    boxed(NmbFence)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_fence_release(f: *mut NmbFence) {
+    unsafe { release(f) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_encoder_update_fence(_e: *mut NmbEncoder, _f: *mut NmbFence, _stages: u64) -> bool {
+    true
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_encoder_wait_fence(_e: *mut NmbEncoder, _f: *mut NmbFence, _stages: u64) -> bool {
+    true
+}
+
+/// Residency: every allocation is resident; recorded commands already hold what they use.
+#[no_mangle]
+pub unsafe extern "C" fn nmb_encoder_use_resource(_e: *mut NmbEncoder, _b: *const NmbBuffer, _t: *const NmbTexture, _usage: u64, _stages: u64) -> bool {
+    true
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_encoder_use_heap(_e: *mut NmbEncoder, _c: *const NmbCommandBuffer, _h: *const NmbHeap, _stages: u64) -> bool {
+    true
+}
+
+/// gallium orders the passes and draws of one context, and flushes between render and compute work as needed.
+#[no_mangle]
+pub unsafe extern "C" fn nmb_encoder_memory_barrier(_e: *mut NmbEncoder, _after: u64, _before: u64) -> bool {
+    true
+}
+
+// ---- blits between buffers and textures, mipmaps
+
+/// A buffer's rows as a linear 2D texture of `format` (`newTextureWithDescriptor:offset:bytesPerRow:`): what a
+/// buffer-texture copy copies through.
+fn rows_texture(buf: &Buffer, format: u32, w: u32, h: u32, offset: u64, bytes_per_row: u64) -> Result<Texture> {
+    if bytes_per_row > u32::MAX as u64 {
+        return Err("a copy's bytes per row is out of range".into());
+    }
+    buf.new_texture(&TextureDescriptor::new_2d(format, w, h, false), offset, bytes_per_row as u32)
+        .map_err(|e| format!("a buffer-texture copy at offset {offset}, {bytes_per_row} bytes a row (rows must be 64-byte aligned): {e}").into())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn buffer_texture_copy(
+    e: *mut NmbEncoder,
+    b: *mut NmbBuffer,
+    offset: u64,
+    bytes_per_row: u64,
+    bytes_per_image: u64,
+    size: *const u64,
+    t: *mut NmbTexture,
+    slice: u64,
+    level: u64,
+    origin: *const u64,
+    to_texture: bool,
+) -> Result<bool> {
+    let buf = unsafe { obj(b, "buffer") }?.buf.clone();
+    let tex = unsafe { obj(t, "texture") }?.tex.clone();
+    let (size, origin) = (three(size)?, three(origin)?);
+    let format = tex.descriptor().pixel_format;
+    let is3d = tex.descriptor().texture_type == TextureType::D3;
+    let cmds = blit_cmds(e)?;
+    let bpp = unsafe { crate::ffi::rg_format_bytes(format) } as u64;
+    for z in 0..size[2].max(1) {
+        let base = offset + z as u64 * bytes_per_image;
+        let (tslice, tz) = if is3d { (0, origin[2] + z) } else { (slice as u32 + z, 0) };
+        let at = [origin[0], origin[1], tz];
+        let extent = [size[0], size[1], 1];
+        match rows_texture(&buf, format, size[0], size[1], base, bytes_per_row) {
+            Ok(rows) => cmds.push(if to_texture {
+                BlitCmd::CopyTexture(rows, 0, 0, [0, 0, 0], extent, tex.clone(), tslice, level as u32, at)
+            } else {
+                BlitCmd::CopyTexture(tex.clone(), tslice, level as u32, at, extent, rows, 0, 0, [0, 0, 0])
+            }),
+            // The a6xx takes linear images only with rows 64-byte aligned (128 for 8-byte texels, 256 for 16) at an
+            // aligned offset; Metal takes any bytesPerRow. Such a copy goes through a staging buffer with aligned rows,
+            // its rows copied one at a time between the two buffers. Refused before, it failed the command buffer, and
+            // whatever Core Animation drew from the texture was missing (small text and blur levels, WindowServer).
+            Err(direct) => {
+                let align = match bpp {
+                    8 => 128,
+                    16 => 256,
+                    _ => 64,
+                };
+                let row = bpp * size[0] as u64;
+                let pitch = row.div_ceil(align) * align;
+                let staging = buf.device().new_buffer(pitch * size[1].max(1) as u64)?;
+                let srows = rows_texture(&staging, format, size[0], size[1], 0, pitch)
+                    .map_err(|e| -> Error { format!("{direct}; through a staging buffer: {e}").into() })?;
+                static TOLD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                if TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                    note(&format!(
+                        "buffer-texture copy {}x{} format {format}, {bytes_per_row} bytes a row at {base}: through a staging buffer ({pitch} a row)",
+                        size[0], size[1]
+                    ));
+                }
+                if to_texture {
+                    for y in 0..size[1] as u64 {
+                        cmds.push(BlitCmd::CopyBuffer(buf.clone(), base + y * bytes_per_row, staging.clone(), y * pitch, row));
+                    }
+                    cmds.push(BlitCmd::CopyTexture(srows, 0, 0, [0, 0, 0], extent, tex.clone(), tslice, level as u32, at));
+                } else {
+                    cmds.push(BlitCmd::CopyTexture(tex.clone(), tslice, level as u32, at, extent, srows, 0, 0, [0, 0, 0]));
+                    for y in 0..size[1] as u64 {
+                        cmds.push(BlitCmd::CopyBuffer(staging.clone(), y * pitch, buf.clone(), base + y * bytes_per_row, row));
+                    }
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_blit_buffer_to_texture(
+    e: *mut NmbEncoder,
+    b: *mut NmbBuffer,
+    offset: u64,
+    bytes_per_row: u64,
+    bytes_per_image: u64,
+    size: *const u64,
+    t: *mut NmbTexture,
+    slice: u64,
+    level: u64,
+    origin: *const u64,
+) -> bool {
+    entry(false, || buffer_texture_copy(e, b, offset, bytes_per_row, bytes_per_image, size, t, slice, level, origin, true))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_blit_texture_to_buffer(
+    e: *mut NmbEncoder,
+    t: *mut NmbTexture,
+    slice: u64,
+    level: u64,
+    origin: *const u64,
+    size: *const u64,
+    b: *mut NmbBuffer,
+    offset: u64,
+    bytes_per_row: u64,
+    bytes_per_image: u64,
+) -> bool {
+    entry(false, || buffer_texture_copy(e, b, offset, bytes_per_row, bytes_per_image, size, t, slice, level, origin, false))
+}
+
+/// MTLBlitOption 0 (none) is the plain copy; depth/stencil plane selection and PVRTC rows are not supported yet.
+#[no_mangle]
+pub unsafe extern "C" fn nmb_blit_buffer_to_texture_options(
+    e: *mut NmbEncoder,
+    b: *mut NmbBuffer,
+    offset: u64,
+    bytes_per_row: u64,
+    bytes_per_image: u64,
+    size: *const u64,
+    t: *mut NmbTexture,
+    slice: u64,
+    level: u64,
+    origin: *const u64,
+    options: u64,
+) -> bool {
+    if options != 0 {
+        return entry(false, || Err(format!("blit options {options:#x} are not supported yet").into()));
+    }
+    unsafe { nmb_blit_buffer_to_texture(e, b, offset, bytes_per_row, bytes_per_image, size, t, slice, level, origin) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_blit_texture_to_buffer_options(
+    e: *mut NmbEncoder,
+    t: *mut NmbTexture,
+    slice: u64,
+    level: u64,
+    origin: *const u64,
+    size: *const u64,
+    b: *mut NmbBuffer,
+    offset: u64,
+    bytes_per_row: u64,
+    bytes_per_image: u64,
+    options: u64,
+) -> bool {
+    if options != 0 {
+        return entry(false, || Err(format!("blit options {options:#x} are not supported yet").into()));
+    }
+    unsafe { nmb_blit_texture_to_buffer(e, t, slice, level, origin, size, b, offset, bytes_per_row, bytes_per_image) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_blit_generate_mipmaps(e: *mut NmbEncoder, t: *mut NmbTexture) -> bool {
+    entry(false, || {
+        let tex = unsafe { obj(t, "texture") }?.tex.clone();
+        blit_cmds(e)?.push(BlitCmd::Mipmaps(tex));
+        Ok(true)
+    })
+}
+
+// ---- textures and buffers: views, linear textures, purgeability, aliasing, addresses
+
+fn texture_type_of(kind: u64) -> Result<TextureType> {
+    Ok(match kind {
+        0 | 2 => TextureType::D2,
+        1 | 3 => TextureType::D2Array,
+        4 => TextureType::D2Multisample,
+        7 => TextureType::D3,
+        8 => TextureType::D2MultisampleArray,
+        t => return Err(format!("texture type {t} is not supported yet").into()),
+    })
+}
+
+fn view(t: *mut NmbTexture, format: u64, kind: u64, levels: *const u64, slices: *const u64, whole: bool, swizzle: u64) -> Result<*mut NmbTexture> {
+    let tex = &unsafe { obj(t, "texture") }?.tex;
+    let d = tex.descriptor();
+    let pair = |p: *const u64| -> Result<[u32; 2]> {
+        let s = unsafe { std::slice::from_raw_parts(p.as_ref().ok_or("a view's range is null")?, 2) };
+        Ok([s[0] as u32, s[1] as u32])
+    };
+    let (levels, slices) = if whole {
+        ([0, d.mipmap_level_count.max(1)], [0, d.array_length.max(1)])
+    } else {
+        (pair(levels)?, pair(slices)?)
+    };
+    let v = tex.new_view(format as u32, texture_type_of(kind)?, levels, slices, swizzle_of(swizzle))?;
+    Ok(boxed(NmbTexture { tex: v }))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_texture_new_view(
+    t: *mut NmbTexture,
+    format: u64,
+    kind: u64,
+    levels: *const u64,
+    slices: *const u64,
+    whole: bool,
+) -> *mut NmbTexture {
+    entry(std::ptr::null_mut(), || view(t, format, kind, levels, slices, whole, 0))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_texture_new_view_swizzle(
+    t: *mut NmbTexture,
+    format: u64,
+    kind: u64,
+    levels: *const u64,
+    slices: *const u64,
+    swizzle: u64,
+) -> *mut NmbTexture {
+    entry(std::ptr::null_mut(), || view(t, format, kind, levels, slices, false, swizzle))
+}
+
+/// A linear texture over a buffer (2D: one image, so bytes_per_image is not needed).
+#[no_mangle]
+pub unsafe extern "C" fn nmb_texture_new_linear(
+    b: *mut NmbBuffer,
+    desc: *const NmbTextureDescriptor,
+    offset: u64,
+    bytes_per_row: u64,
+    _bytes_per_image: u64,
+) -> *mut NmbTexture {
+    unsafe { nmb_texture_new_on_buffer(b, desc, offset, bytes_per_row, false) }
+}
+
+/// Never discarded: every answer is NonVolatile (2), the state before as Metal answers.
+#[no_mangle]
+pub unsafe extern "C" fn nmb_texture_set_purgeable_state(_t: *const NmbTexture, _state: u64) -> u64 {
+    2
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_buffer_set_purgeable_state(_b: *const NmbBuffer, _state: u64) -> u64 {
+    2
+}
+
+/// makeAliasable: heap resources never share memory here (nmb_heap_new_*), so it is recorded and changes nothing.
+static ALIASABLE: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+fn mark_aliasable(p: usize) -> bool {
+    let mut a = ALIASABLE.lock().unwrap_or_else(|e| e.into_inner());
+    if !a.contains(&p) {
+        a.push(p);
+    }
+    true
+}
+
+fn is_aliasable(p: usize) -> bool {
+    ALIASABLE.lock().unwrap_or_else(|e| e.into_inner()).contains(&p)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_texture_make_aliasable(t: *const NmbTexture) -> bool {
+    unsafe { t.as_ref() }.is_some_and(|t| mark_aliasable(t.tex.id() as usize))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_texture_is_aliasable(t: *const NmbTexture) -> bool {
+    unsafe { t.as_ref() }.is_some_and(|t| is_aliasable(t.tex.id() as usize))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_buffer_make_aliasable(b: *const NmbBuffer) -> bool {
+    unsafe { b.as_ref() }.is_some_and(|b| mark_aliasable(b.buf.contents() as usize))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_buffer_is_aliasable(b: *const NmbBuffer) -> bool {
+    unsafe { b.as_ref() }.is_some_and(|b| is_aliasable(b.buf.contents() as usize))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_buffer_gpu_address(b: *const NmbBuffer) -> u64 {
+    unsafe { b.as_ref() }.map_or(0, |b| b.buf.gpu_address())
+}
+
+/// Not counted yet.
+#[no_mangle]
+pub unsafe extern "C" fn nmb_device_current_allocated_size(_d: *const NmbDevice) -> u64 {
+    0
+}
+
+// ---- render and compute commands relish-metal does not do yet, and the ones that change nothing
+
+/// Metal draws lines one pixel wide; the a6xx does too.
+#[no_mangle]
+pub unsafe extern "C" fn nmb_render_set_line_width(_e: *mut NmbEncoder, _width: f32) -> bool {
+    true
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_render_set_visibility_mode(_e: *mut NmbEncoder, mode: u64, _offset: u64) -> bool {
+    entry(false, || if mode == 0 { Ok(true) } else { Err("occlusion queries (visibility mode) are not supported yet".into()) })
+}
+
+/// MTLDepthClipMode: 0 clip, 1 clamp
+#[no_mangle]
+pub unsafe extern "C" fn nmb_render_set_depth_clip_mode(e: *mut NmbEncoder, mode: u64) -> bool {
+    entry(false, || {
+        render_cmds(e)?.push(RenderCmd::DepthClamp(mode == 1));
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_render_set_threadgroup_memory_length(_e: *mut NmbEncoder, length: u64, _offset: u64, _index: u32) -> bool {
+    entry(false, || if length == 0 { Ok(true) } else { Err("tile shading (threadgroup memory in a render pass) is not supported yet".into()) })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_tile_pipeline_new(_d: *mut NmbDevice, _desc: *const c_void, _options: *const c_void) -> *mut NmbRenderPipeline {
+    entry(std::ptr::null_mut(), || Err("tile pipelines are not supported yet".into()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_render_tile_size(_e: *mut NmbEncoder, _size: *mut u64) -> bool {
+    entry(false, || Err("tile shading is not supported yet".into()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_render_dispatch_threads_per_tile(_e: *mut NmbEncoder, _threads: *const u64) -> bool {
+    entry(false, || Err("tile shading is not supported yet".into()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_render_dispatch_threads_per_tile_in_region(_e: *mut NmbEncoder, _threads: *const u64, _region: *const u64) -> bool {
+    entry(false, || Err("tile shading is not supported yet".into()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_render_set_tessellation_factor_buffer(_e: *mut NmbEncoder, _b: *mut NmbBuffer, _offset: u64, _stride: u64) -> bool {
+    entry(false, || Err("tessellation is not supported yet".into()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_render_set_tessellation_factor_scale(_e: *mut NmbEncoder, _scale: f32) -> bool {
+    entry(false, || Err("tessellation is not supported yet".into()))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub unsafe extern "C" fn nmb_render_draw_patches(
+    _e: *mut NmbEncoder,
+    _control_points: u32,
+    _patch_start: u32,
+    _patch_count: u32,
+    _patch_index: *mut NmbBuffer,
+    _patch_index_offset: u64,
+    _control_point_index: *mut NmbBuffer,
+    _control_point_index_offset: u64,
+    _instances: u32,
+    _base_instance: u32,
+    _indirect: *mut NmbBuffer,
+    _indirect_offset: u64,
+) -> bool {
+    entry(false, || Err("tessellation is not supported yet".into()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_compute_dispatch_indirect(_e: *mut NmbEncoder, _b: *mut NmbBuffer, _offset: u64, _per_group: *const u64) -> bool {
+    entry(false, || Err("indirect compute dispatch is not supported yet".into()))
+}
+
+// ---- the stock bridge's statistics, probes and Turnip hooks: nothing behind them here
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_device_work_stats(_d: *const NmbDevice, _out: *mut c_void) -> bool {
+    false
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_device_shader_cache_detail(_d: *const NmbDevice, _out: *mut c_void) -> bool {
+    false
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_device_texture_counts(_d: *const NmbDevice, _out: *mut c_void) -> bool {
+    false
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_device_flow_counts(_d: *const NmbDevice, _out: *mut c_void) -> bool {
+    false
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_device_fast_path_counts(_d: *const NmbDevice, _out: *mut c_void) -> bool {
+    false
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_device_pass_counts(_d: *const NmbDevice, _out: *mut c_void) -> bool {
+    false
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_device_memory_counts(_d: *const NmbDevice, _out: *mut c_void) -> bool {
+    false
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_device_memory_kinds(_d: *const NmbDevice, _out: *mut c_void) -> bool {
+    false
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_device_pipeline_counts(_d: *const NmbDevice, _out: *mut c_void) -> bool {
+    false
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_device_purge_counts(_d: *const NmbDevice, _out: *mut c_void) -> bool {
+    false
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_ycbcr_surface_counts(_d: *const NmbDevice, _out: *mut c_void) -> bool {
+    false
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_device_runtime_metrics(_d: *const NmbDevice, _out: *mut c_void) -> bool {
+    false
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_device_runtime_memory(_d: *const NmbDevice, _out: *mut c_void) -> bool {
+    false
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_device_shader_cache_stats(_d: *const NmbDevice, _out: *mut c_void) -> bool {
+    false
+}
+
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_device_runtime_metrics_v3(_d: *const NmbDevice, _out: *mut u64, _capacity: u32, written: *mut u32) -> bool {
+    if let Some(w) = unsafe { written.as_mut() } {
+        *w = 0;
+    }
+    false
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_device_phase1_report(_d: *const NmbDevice, _out: *mut u64, _capacity: u32, written: *mut u32) -> bool {
+    if let Some(w) = unsafe { written.as_mut() } {
+        *w = 0;
+    }
+    false
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_device_phase1_pf_report(_d: *const NmbDevice, _out: *mut u64, _capacity: u32, written: *mut u32) -> bool {
+    if let Some(w) = unsafe { written.as_mut() } {
+        *w = 0;
+    }
+    false
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_device_phase1_pf_exec_report(_d: *const NmbDevice, _out: *mut u64, _capacity: u32, written: *mut u32) -> bool {
+    if let Some(w) = unsafe { written.as_mut() } {
+        *w = 0;
+    }
+    false
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_device_phase1_ic3_detail(_d: *const NmbDevice, _out: *mut u64, _capacity: u32, written: *mut u32) -> bool {
+    if let Some(w) = unsafe { written.as_mut() } {
+        *w = 0;
+    }
+    false
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_device_phase1_m47_stats(_d: *const NmbDevice, _out: *mut u64, _capacity: u32, written: *mut u32) -> bool {
+    if let Some(w) = unsafe { written.as_mut() } {
+        *w = 0;
+    }
+    false
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_device_phase1_im_report(_d: *const NmbDevice, _out: *mut u64, _capacity: u32, written: *mut u32) -> bool {
+    if let Some(w) = unsafe { written.as_mut() } {
+        *w = 0;
+    }
+    false
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_device_phase1_im_top16(_d: *const NmbDevice, _out: *mut u64, _capacity: u32, written: *mut u32) -> bool {
+    if let Some(w) = unsafe { written.as_mut() } {
+        *w = 0;
+    }
+    false
+}
+
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_system_cache_counts(_out: *mut u64) -> bool {
+    false
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_system_cache_read(_relative: *const c_char, _limit: u64, length: *mut usize) -> *mut u8 {
+    if let Some(l) = unsafe { length.as_mut() } {
+        *l = 0;
+    }
+    std::ptr::null_mut()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_system_cache_verdict(_accepted: bool, _bytes: u64) {}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_device_clear_compiled_pipeline_states(_d: *const NmbDevice) -> u64 {
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_stage_ring_read(from: u64, _out: *mut c_void, _max: usize, next: *mut u64) -> usize {
+    if let Some(n) = unsafe { next.as_mut() } {
+        *n = from;
+    }
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_device_release_kept_memory(_d: *const NmbDevice) -> usize {
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_device_purge(_d: *const NmbDevice, _cause: u32, _idle_ms: u64) -> u64 {
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_purge_age_ms() -> u64 {
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_allocation_sites(_out: *mut u64, _max: usize) -> usize {
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_no_copy_remaps(_out: *mut u64) -> bool {
+    false
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_command_buffer_diagnostic_id(_c: *const NmbCommandBuffer) -> u64 {
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_gpu_diagnostic_hook(_hook: *const c_void) {}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_command_buffer_cpu_prof(_c: *const NmbCommandBuffer, _out: *mut u64) -> bool {
+    false
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_command_buffer_set_obs5_context(_c: *const NmbCommandBuffer, _scene: u32, _frame: u32) {}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_device_set_phase1_turnip_hooks(_d: *const NmbDevice, _tag: *const c_void, _seq: *const c_void) -> bool {
+    false
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_device_set_turnip_store_dontcare_hook(_d: *const NmbDevice, _hook: *const c_void) -> bool {
+    false
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_device_set_turnip_surface_gen_hook(_d: *const NmbDevice, _hook: *const c_void) -> bool {
+    false
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_device_set_darwin_submit_manifest(_d: *const NmbDevice, _enabled: bool) -> bool {
+    false
+}
+
+/// The stock bridge's own AIR fixtures (its self-test, the scanout converter, a function-constant probe): none here.
+/// The frontend's callers treat no fixture as "skip": the scanout presenter goes to the display driver's own path.
+#[no_mangle]
+pub unsafe extern "C" fn nmb_fixture_air(length: *mut usize) -> *const c_void {
+    if let Some(l) = unsafe { length.as_mut() } {
+        *l = 0;
+    }
+    std::ptr::null()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_scanout_convert_air(length: *mut usize) -> *const c_void {
+    unsafe { nmb_fixture_air(length) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_function_constant_air(length: *mut usize) -> *const c_void {
+    unsafe { nmb_fixture_air(length) }
+}
+
+// ---- heaps ---------------------------------------------------------------------------------------------------------
+// MTLHeap without suballocation: each resource is its own allocation, and the heap keeps the count Metal reports. A
+// placement heap's offsets are not honoured, so resources placed to alias do not share memory (Metal leaves an aliased
+// resource's contents undefined until it is written, which this meets). Used size is what the heap made that is still
+// alive somewhere besides the heap's own list.
+
+const HEAP_ALIGN: u64 = 16384;
+
+enum HeapItem {
+    Buffer(Buffer, u64),
+    Texture(Texture, u64),
+}
+
+pub struct NmbHeap {
+    dev: Device,
+    size: u64,
+    items: RefCell<Vec<HeapItem>>,
+    /// MTLPurgeableState: 2 nonvolatile, 3 volatile, 4 empty
+    purgeable: std::cell::Cell<u64>,
+    /// MTLHeapType (0 automatic, 1 placement, 2 sparse)
+    ty: u64,
+    /// Placement heaps: the texture made at each offset (its descriptor key, its size). Another texture asked for at the
+    /// same offset with the same descriptor is the same memory on Apple's GPUs, so it gets the same texture, contents
+    /// and all; one that overlaps it with another descriptor ends the old one's place (2026-12-13).
+    placed: RefCell<Vec<(u64, u64, HeapKey, Texture)>>,
+    /// Aliasable heap textures the client released (nmb_heap_cache_aliasable_texture), with their key and offset: a new
+    /// texture of the same descriptor at the same place gets one back, contents and all, as the stock bridge does.
+    parked: RefCell<Vec<(HeapKey, u64, Texture)>>,
+    /// every texture this heap made: its key and offset (what parking needs)
+    made: RefCell<HashMap<u64, (HeapKey, u64)>>,
+}
+
+type HeapKey = [u64; 10];
+fn heap_key(d: &NmbTextureDescriptor) -> HeapKey {
+    [d.ty, d.format, d.width, d.height, d.depth, d.levels, d.samples, d.array_length, d.usage, d.swizzle]
+}
+
+impl NmbHeap {
+    /// Keeps an allocation for the heap's accounting. The ones the client has released (only the heap still holds
+    /// them) are let go first: kept until the next used() they piled up, Core Animation's transient textures at ~75 a
+    /// second, until the GPU's memory ran out and freedreno crashed (WindowServer, 2026-12-11: 3806 live textures and
+    /// 2.7 of the kernel's 3 GB GPU pool after 2 minutes).
+    fn keep(&self, item: HeapItem) {
+        self.used();
+        self.items.borrow_mut().push(item);
+    }
+
+    fn used(&self) -> u64 {
+        // the heap's own references (items, and placed/parked) do not keep an allocation in use
+        let ours = |t: &Texture| -> usize {
+            1 + self.placed.borrow().iter().filter(|e| e.3.id() == t.id()).count()
+                + self.parked.borrow().iter().filter(|e| e.2.id() == t.id()).count()
+        };
+        let mut items = self.items.borrow_mut();
+        items.retain(|i| match i {
+            HeapItem::Buffer(b, _) => b.holders() > 1,
+            HeapItem::Texture(t, _) => t.holders() > ours(t),
+        });
+        items.iter().map(|i| match i {
+            HeapItem::Buffer(_, n) | HeapItem::Texture(_, n) => *n,
+        }).sum()
+    }
+}
+
+fn align_up(v: u64, a: u64) -> u64 {
+    v.div_ceil(a) * a
+}
+
+/// heapTextureSizeAndAlign: every level, slice and sample at the format's size, page-aligned (gallium's own layout may
+/// pad rows further; this only feeds the heap's accounting and the client's own sizing)
+fn heap_texture_size(d: &NmbTextureDescriptor) -> Result<[u64; 2]> {
+    let desc = texture_desc(d)?;
+    let bpp = unsafe { crate::ffi::rg_format_bytes(desc.pixel_format) } as u64;
+    if bpp == 0 {
+        return Err(format!("pixel format {} is not supported yet", desc.pixel_format).into());
+    }
+    let (mut w, mut h, mut z) = (desc.width as u64, desc.height as u64, desc.depth as u64);
+    let mut total = 0;
+    for _ in 0..desc.mipmap_level_count {
+        total += align_up(w * bpp, 64) * h * z;
+        (w, h, z) = ((w / 2).max(1), (h / 2).max(1), (z / 2).max(1));
+    }
+    total *= desc.array_length as u64 * desc.sample_count as u64;
+    Ok([align_up(total.max(1), HEAP_ALIGN), HEAP_ALIGN])
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_heap_new(d: *mut NmbDevice, ty: u64, size: u64, _options: u64) -> *mut NmbHeap {
+    entry(std::ptr::null_mut(), || {
+        let dev = unsafe { obj(d, "device") }?.dev.clone();
+        Ok(boxed(NmbHeap {
+            dev,
+            size,
+            items: RefCell::new(Vec::new()),
+            purgeable: std::cell::Cell::new(2),
+            ty,
+            placed: RefCell::new(Vec::new()),
+            parked: RefCell::new(Vec::new()),
+            made: RefCell::new(HashMap::new()),
+        }))
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_heap_release(h: *mut NmbHeap) {
+    unsafe { release(h) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_heap_size(h: *const NmbHeap) -> u64 {
+    entry(0, || Ok(unsafe { obj(h, "heap") }?.size))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_heap_used_size(h: *const NmbHeap) -> u64 {
+    entry(0, || Ok(unsafe { obj(h, "heap") }?.used()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_heap_allocated_size(h: *const NmbHeap) -> u64 {
+    entry(0, || Ok(unsafe { obj(h, "heap") }?.size))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_heap_max_available_size(h: *const NmbHeap, alignment: u64) -> u64 {
+    entry(0, || {
+        let h = unsafe { obj(h, "heap") }?;
+        let free = h.size.saturating_sub(h.used());
+        Ok(if alignment > 1 { free / alignment * alignment } else { free })
+    })
+}
+
+/// Answers the previous state; the memory is never discarded (so never Empty).
+#[no_mangle]
+pub unsafe extern "C" fn nmb_heap_set_purgeable_state(h: *const NmbHeap, state: u64) -> u64 {
+    entry(0, || {
+        let h = unsafe { obj(h, "heap") }?;
+        let before = h.purgeable.get();
+        if state == 2 || state == 3 {
+            h.purgeable.set(state);
+        }
+        Ok(before)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_heap_new_buffer(h: *const NmbHeap, length: u64, _options: u64, _offset: u64) -> *mut NmbBuffer {
+    entry(std::ptr::null_mut(), || {
+        let h = unsafe { obj(h, "heap") }?;
+        let buf = h.dev.new_buffer(length)?;
+        h.keep(HeapItem::Buffer(buf.clone(), align_up(length.max(1), 256)));
+        Ok(boxed(NmbBuffer { buf, dealloc: None }))
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_heap_new_texture(
+    h: *const NmbHeap,
+    d: *const NmbTextureDescriptor,
+    offset: u64,
+    alias_reused: *mut bool,
+) -> *mut NmbTexture {
+    if let Some(r) = unsafe { alias_reused.as_mut() } {
+        *r = false;
+    }
+    entry(std::ptr::null_mut(), || {
+        let h = unsafe { obj(h, "heap") }?;
+        let raw = unsafe { obj(d, "descriptor") }?;
+        let raw_desc = raw;
+        let size = heap_texture_size(raw)?[0];
+        let key = heap_key(raw);
+        // /var/local/relish-nmb-no-heap-alias: every heap texture new and empty, as before (a diagnostic)
+        let alias = !runtime_flag("no-heap-alias");
+        if alias {
+            // an aliasable texture parked at this place with this descriptor
+            let found = {
+                let mut parked = h.parked.borrow_mut();
+                parked.iter().position(|e| e.0 == key && e.1 == offset).map(|i| parked.remove(i).2)
+            };
+            if let Some(tex) = found {
+                if let Some(r) = unsafe { alias_reused.as_mut() } {
+                    *r = true;
+                }
+                if debug() {
+                    dlog!("heap texture {:#x}: format {} {}x{} at {offset:#x}: parked one again", tex.id(), raw.format, raw.width, raw.height);
+                }
+                return Ok(boxed(NmbTexture { tex }));
+            }
+            // a placement heap's texture at this offset with this descriptor: the same memory
+            if h.ty == 1 && offset != u64::MAX {
+                let same = h.placed.borrow().iter().find(|e| e.0 == offset && e.2 == key).map(|e| e.3.clone());
+                if let Some(tex) = same {
+                    if let Some(r) = unsafe { alias_reused.as_mut() } {
+                        *r = true;
+                    }
+                    if debug() {
+                        dlog!("heap texture {:#x}: format {} {}x{} at {offset:#x}: the placement's texture again", tex.id(), raw.format, raw.width, raw.height);
+                    }
+                    return Ok(boxed(NmbTexture { tex }));
+                }
+            }
+        }
+        let tex = h.dev.new_texture(&texture_desc(raw)?)?;
+        if debug() {
+            dlog!("heap texture {:#x}: format {} {}x{} heap type {} offset {offset:#x}", tex.id(), raw.format, raw.width, raw.height, h.ty);
+        }
+        if alias && h.ty == 1 && offset != u64::MAX {
+            let mut placed = h.placed.borrow_mut();
+            // a new texture over [offset, offset + size) ends the places it overlaps
+            placed.retain(|e| e.0 + e.1 <= offset || offset + size <= e.0);
+            placed.push((offset, size, key, tex.clone()));
+        }
+        {
+            let mut made = h.made.borrow_mut();
+            if made.len() > 4096 {
+                made.clear();
+            }
+            made.insert(tex.id(), (key, offset));
+        }
+        h.keep(HeapItem::Texture(tex.clone(), size));
+        Ok(boxed(NmbTexture { tex: swizzled(tex, raw_desc) }))
+    })
+}
+
+/// An aliasable heap texture the client released, parked: a new texture of the same descriptor at the same place gets
+/// it back with its contents (the stock bridge keeps the image the same way). Core Animation re-creates its transient
+/// layer textures (the behind-window blur among them) every frame and finds them filled; each one new and empty left
+/// window backgrounds unblurred and see-through (2026-12-13). At most 64 parked a heap; the oldest go first.
+#[no_mangle]
+pub unsafe extern "C" fn nmb_heap_cache_aliasable_texture(h: *const NmbHeap, t: *const NmbTexture, evicted: *mut u64) -> bool {
+    if let Some(e) = unsafe { evicted.as_mut() } {
+        *e = 0;
+    }
+    entry(false, || {
+        if runtime_flag("no-heap-alias") {
+            return Ok(false);
+        }
+        let h = unsafe { obj(h, "heap") }?;
+        let t = unsafe { obj(t, "texture") }?;
+        let Some(&(key, offset)) = h.made.borrow().get(&t.tex.id()) else { return Ok(false) };
+        let mut parked = h.parked.borrow_mut();
+        let mut out = 0;
+        while parked.len() >= 64 {
+            parked.remove(0);
+            out += 1;
+        }
+        parked.push((key, offset, t.tex.clone()));
+        if let Some(e) = unsafe { evicted.as_mut() } {
+            *e = out;
+        }
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_heap_alias_texture_stats(out: *mut u64) -> bool {
+    if !out.is_null() {
+        unsafe { std::ptr::write_bytes(out, 0, 3) };
+    }
+    true
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_device_heap_texture_size_and_align(
+    _d: *const NmbDevice,
+    desc: *const NmbTextureDescriptor,
+    out: *mut u64,
+) -> bool {
+    entry(false, || {
+        let sa = heap_texture_size(unsafe { obj(desc, "descriptor") }?)?;
+        unsafe { std::ptr::copy_nonoverlapping(sa.as_ptr(), out, 2) };
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_heap_texture_size_and_align(_h: *const NmbHeap, desc: *const NmbTextureDescriptor, out: *mut u64) -> bool {
+    unsafe { nmb_device_heap_texture_size_and_align(std::ptr::null(), desc, out) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_device_heap_buffer_size_and_align(_d: *const NmbDevice, length: u64, _options: u64, out: *mut u64) -> bool {
+    if out.is_null() {
+        return false;
+    }
+    unsafe { std::ptr::copy_nonoverlapping([align_up(length.max(1), 256), 256].as_ptr(), out, 2) };
+    true
+}
+
+/// Holds keep a heap's memory resident; it always is.
+#[no_mangle]
+pub unsafe extern "C" fn nmb_heap_hold(_h: *const NmbHeap) -> bool {
+    false
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_heap_unhold(_h: *const NmbHeap) {}
+
+// ---- shader cache layers ----------------------------------------------------------------------------------------
+// relish-metal keeps no shader cache on disk yet (pipelines compile per process), so the system layer the frontend
+// offers is declined quietly: no layer, a reason in nmb_last_error, no note (every client asks at device open).
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_system_cache_open(root: *const c_char, _owners: *const u32, _count: usize) -> bool {
+    if root.is_null() {
+        return true; // "none": nothing to open
+    }
+    set_error("relish-metal keeps no shader cache layer yet");
+    false
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_cache_readable_by_all(_on: bool) {}
+
 include!("nmb_stubs.rs");
+
+// ---- capture: one draw, everything it used, for relish-replay (tools/m5/relish_replay.m) ------------------------
+//
+// With debug on, every render pipeline and sampler made is described (JSON, by its address). With
+// /var/local/relish-nmb-capture present, the first draw (up to 3 a process) whose pipeline's fragment function name
+// contains the file's text (empty: "Xghc") is captured: its pipeline, every binding current at the draw (buffer and
+// texture contents read once the GPU is done with the command buffer), viewport, scissor, raster state, blend color,
+// the draw, and its render target's format and size, to /tmp/relish-capture-N/capture.json and its .bin files. The
+// library comes from /tmp/relish-lib-HASH.metallib (/var/local/relish-nmb-dump-libs on when it was loaded).
+
+static CAP_PIPES: Mutex<Option<HashMap<u64, (String, String)>>> = Mutex::new(None);
+static CAP_SAMPLERS: Mutex<Option<HashMap<u64, String>>> = Mutex::new(None);
+static CAPTURES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn jstr(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 2);
+    o.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+/// A number JSON can hold (an infinity or NaN as the largest float, 0).
+fn jnum(v: f64) -> String {
+    if v.is_nan() {
+        "0".into()
+    } else if v.is_infinite() {
+        if v > 0.0 { "3.4e38".into() } else { "-3.4e38".into() }
+    } else {
+        format!("{v}")
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn constants_json(desc: &FunctionDescriptor) -> String {
+    let mut out = Vec::new();
+    for (i, v) in &desc.constants.by_index {
+        out.push(format!("{{\"index\":{i},\"type\":{},\"hex\":\"{}\"}}", v.ty.as_raw(), hex(&v.bytes)));
+    }
+    for (n, v) in &desc.constants.by_name {
+        out.push(format!("{{\"name\":{},\"type\":{},\"hex\":\"{}\"}}", jstr(n), v.ty.as_raw(), hex(&v.bytes)));
+    }
+    format!("[{}]", out.join(","))
+}
+
+/// A render pipeline's description for a capture (debug on).
+fn capture_note_pipeline(id: u64, n: &NmbRenderPipelineDescriptor, vf: &NmbFunction, ff: Option<&NmbFunction>) {
+    let lib = |f: &NmbFunction| if f.lib.tag != 0 { jstr(&format!("relish-lib-{:016x}.metallib", f.lib.tag)) } else { "null".into() };
+    let mut colors = Vec::new();
+    for (i, c) in n.colors.iter().enumerate() {
+        if c.format != 0 {
+            colors.push(format!(
+                "{{\"index\":{i},\"format\":{},\"write_mask\":{},\"blending\":{},\"src_rgb\":{},\"dst_rgb\":{},\"rgb_op\":{},\"src_a\":{},\"dst_a\":{},\"a_op\":{}}}",
+                c.format, c.write_mask, c.blending, c.source_rgb, c.destination_rgb, c.rgb_operation, c.source_alpha,
+                c.destination_alpha, c.alpha_operation
+            ));
+        }
+    }
+    let mut attrs = Vec::new();
+    let mut layouts = Vec::new();
+    if n.vertex_inputs != 0 {
+        let mut used = [false; 31];
+        for (i, a) in n.attributes.iter().enumerate() {
+            if a.format != 0 {
+                attrs.push(format!("{{\"index\":{i},\"format\":{},\"offset\":{},\"buffer\":{}}}", a.format, a.offset, a.buffer));
+                if let Some(u) = used.get_mut(a.buffer as usize) {
+                    *u = true;
+                }
+            }
+        }
+        for (i, l) in n.layouts.iter().enumerate() {
+            if used[i] {
+                layouts.push(format!(
+                    "{{\"index\":{i},\"stride\":{},\"step_function\":{},\"step_rate\":{}}}",
+                    l.stride, l.step_function, l.step_rate.max(1)
+                ));
+            }
+        }
+    }
+    let fname = ff.map_or(String::new(), |f| f.name.clone());
+    let json = format!(
+        "{{\"library\":{},\"vertex\":{},\"vertex_constants\":{},\"fragment_library\":{},\"fragment\":{},\"fragment_constants\":{},\"colors\":[{}],\"depth_format\":{},\"stencil_format\":{},\"samples\":{},\"topology\":{},\"vertex_inputs\":{},\"attributes\":[{}],\"layouts\":[{}]}}",
+        lib(vf),
+        jstr(&vf.name),
+        constants_json(&vf.desc),
+        ff.map_or("null".into(), lib),
+        ff.map_or("null".into(), |f| jstr(&f.name)),
+        ff.map_or("[]".into(), |f| constants_json(&f.desc)),
+        colors.join(","),
+        n.depth_format,
+        n.stencil_format,
+        n.samples.max(1),
+        n.topology,
+        n.vertex_inputs,
+        attrs.join(","),
+        layouts.join(",")
+    );
+    let alias = ff.and_then(|f| f.alias.clone()).unwrap_or_default();
+    let mut m = CAP_PIPES.lock().unwrap_or_else(|e| e.into_inner());
+    m.get_or_insert_with(HashMap::new).insert(id, (format!("{fname} {alias}"), json));
+}
+
+fn capture_note_sampler(id: u64, n: &NmbSamplerDescriptor) {
+    let json = format!(
+        "{{\"min_filter\":{},\"mag_filter\":{},\"mip_filter\":{},\"s_address\":{},\"t_address\":{},\"r_address\":{},\"border_color\":{},\"normalized\":{},\"max_anisotropy\":{},\"compare\":{},\"lod_average\":{},\"lod_min\":{},\"lod_max\":{}}}",
+        n.min_filter, n.mag_filter, n.mip_filter, n.s_address, n.t_address, n.r_address, n.border_color, n.normalized,
+        n.max_anisotropy, n.compare, n.lod_average, jnum(n.lod_min as f64), jnum(n.lod_max as f64)
+    );
+    let mut m = CAP_SAMPLERS.lock().unwrap_or_else(|e| e.into_inner());
+    m.get_or_insert_with(HashMap::new).insert(id, json);
+}
+
+enum CapDraw {
+    Draw(PrimitiveType, u32, u32, u32, u32),
+    Indexed(PrimitiveType, u32, IndexType, Buffer, u64, u32, i32, u32),
+}
+
+struct Capture {
+    pipeline: String,
+    label: String,
+    binds: Vec<Bind>,
+    viewport: Option<[f64; 6]>,
+    scissor: Option<[u32; 4]>,
+    raster: Option<(u32, u32, bool)>,
+    blend_color: Option<[f32; 4]>,
+    depth_stencil: bool,
+    draw: CapDraw,
+    /// the render target: format, width, height, and the pass's load action and clear color
+    target: Option<(u32, u32, u32, String, [f64; 4])>,
+    /// its number: /tmp/relish-capture-N
+    index: usize,
+}
+
+/// "all" capture mode: the pipelines already captured (the first draw of each distinct pipeline is taken), and the
+/// bytes written so far (capturing stops past CAP_ALL_BYTES)
+static CAP_SEEN: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+static CAP_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const CAP_ALL_MAX: usize = 32;
+const CAP_ALL_BYTES: u64 = 512 << 20;
+
+/// The first draw of `recorded` whose pipeline matches the capture filter, with the state current at it.
+fn capture_scan(recorded: &[Recorded]) -> Option<Capture> {
+    let filter = std::fs::read_to_string("/var/local/relish-nmb-capture").unwrap_or_default().trim().to_string();
+    let filter = if filter.is_empty() { "Xghc".to_string() } else { filter };
+    // "all": the first draw of every distinct pipeline (Xghc once), up to CAP_ALL_MAX captures and CAP_ALL_BYTES.
+    // "wide[:N]": the first draw of every distinct pipeline, target size and scissor (Xghc once), up to N captures
+    // (default 128) and 1 GB: the later draws of a pipeline into other layers (the menu bar's, a lock screen's clock)
+    // that "all" never reaches once a pipeline is seen (2026-12-12)
+    let wide = filter == "wide" || filter.starts_with("wide:");
+    let all = filter == "all" || wide;
+    // a name filter: "a|b|c" (any of them) with an optional ":N" (up to N captures; default 3) (2026-12-13)
+    let (names, named_max): (Vec<String>, u64) = match filter.rsplit_once(':') {
+        Some((n, m)) if !wide && m.trim().parse::<u64>().is_ok() => {
+            (n.split('|').map(str::to_string).collect(), m.trim().parse().unwrap_or(3))
+        }
+        _ => (filter.split('|').map(str::to_string).collect(), 3),
+    };
+    let max = if wide {
+        filter.strip_prefix("wide:").and_then(|n| n.trim().parse().ok()).unwrap_or(128)
+    } else if all {
+        CAP_ALL_MAX
+    } else {
+        named_max as _
+    };
+    let max_bytes = if wide { 1u64 << 30 } else { CAP_ALL_BYTES };
+    if CAPTURES.load(std::sync::atomic::Ordering::Relaxed) >= max
+        || (all && CAP_BYTES.load(std::sync::atomic::Ordering::Relaxed) >= max_bytes)
+    {
+        return None;
+    }
+    let pipes = CAP_PIPES.lock().unwrap_or_else(|e| e.into_inner());
+    let pipes = pipes.as_ref()?;
+    for r in recorded {
+        let Recorded::Render(pass, cmds) = r else { continue };
+        let mut binds: HashMap<(u32, u8, u32), Bind> = HashMap::new();
+        let mut cur: Option<u64> = None;
+        let (mut viewport, mut scissor, mut raster, mut blend_color, mut depth_stencil) = (None, None, None, None, false);
+        for c in cmds {
+            let draw = match c {
+                RenderCmd::Bind(b) => {
+                    let key = match b {
+                        Bind::Buffer(s, _, _, i) | Bind::Bytes(s, _, i) => (*s, 0, *i),
+                        Bind::Texture(s, _, i) => (*s, 1, *i),
+                        Bind::Sampler(s, _, i) => (*s, 2, *i),
+                    };
+                    binds.insert(key, clone_bind(b));
+                    None
+                }
+                RenderCmd::Pipeline(p) => {
+                    cur = Some(p.id());
+                    None
+                }
+                RenderCmd::Viewport(v) => {
+                    viewport = Some(*v);
+                    None
+                }
+                RenderCmd::Scissor(s) => {
+                    scissor = Some(*s);
+                    None
+                }
+                RenderCmd::Raster(c, w, l) => {
+                    raster = Some((*c as u32, *w as u32, *l));
+                    None
+                }
+                RenderCmd::BlendColor(b) => {
+                    blend_color = Some(*b);
+                    None
+                }
+                RenderCmd::DepthStencil(d) => {
+                    depth_stencil = d.is_some();
+                    None
+                }
+                RenderCmd::Draw(p, a, b, c, d) => Some(CapDraw::Draw(*p, *a, *b, *c, *d)),
+                RenderCmd::DrawIndexed(p, n, t, ib, off, inst, bv, bi) => {
+                    Some(CapDraw::Indexed(*p, *n, *t, ib.clone(), *off, *inst, *bv, *bi))
+                }
+                _ => None,
+            };
+            let (Some(draw), Some(id)) = (draw, cur) else { continue };
+            let Some((name, json)) = pipes.get(&id) else { continue };
+            if all {
+                let mut seen = CAP_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                let seen = seen.get_or_insert_with(Default::default);
+                // Xghc's pipelines differ only by state; one is enough (each replay compiles it for ~13 s)
+                let key = if name.contains("Xghc") {
+                    1
+                } else if wide {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    id.hash(&mut h);
+                    if let Some(c) = pass.colors.iter().flatten().next() {
+                        let d = c.texture.descriptor();
+                        (d.width >> c.level, d.height >> c.level, d.pixel_format).hash(&mut h);
+                    }
+                    format!("{scissor:?}").hash(&mut h);
+                    h.finish() | 2
+                } else {
+                    id
+                };
+                if !seen.insert(key) {
+                    continue;
+                }
+            } else if !names.iter().any(|f| !f.is_empty() && name.contains(f.as_str())) {
+                continue;
+            } else if named_max > 3 {
+                // with a count: the first draw of each pipeline, target size and scissor, as "wide" does
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                id.hash(&mut h);
+                if let Some(c) = pass.colors.iter().flatten().next() {
+                    let d = c.texture.descriptor();
+                    (d.width >> c.level, d.height >> c.level, d.pixel_format, c.level).hash(&mut h);
+                }
+                format!("{scissor:?}").hash(&mut h);
+                let mut seen = CAP_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                if !seen.get_or_insert_with(Default::default).insert(h.finish() | 2) {
+                    continue;
+                }
+            }
+            let target = pass.colors.iter().flatten().next().map(|c| {
+                let d = c.texture.descriptor();
+                (d.pixel_format, d.width >> c.level, d.height >> c.level, format!("{:?}", c.load_action), c.clear_color)
+            });
+            let index = CAPTURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            return Some(Capture {
+                index,
+                pipeline: json.clone(),
+                label: name.clone(),
+                binds: binds.values().map(clone_bind).collect(),
+                viewport,
+                scissor,
+                raster,
+                blend_color,
+                depth_stencil,
+                draw,
+                target,
+            });
+        }
+    }
+    None
+}
+
+/// Writes a capture once the GPU is done with its command buffer (the driver lock held: textures are read back
+/// through gallium).
+fn capture_write(c: Capture) {
+    let n = c.index;
+    // the process id in the name: with every process on relish-metal, each captures its own (replay-all.sh takes all)
+    let dir = format!("/tmp/relish-capture-{}-{n}", std::process::id());
+    let _ = std::fs::create_dir_all(&dir);
+    let mut files: HashMap<u64, String> = HashMap::new();
+    let buffer_file = |b: &Buffer, files: &mut HashMap<u64, String>| -> String {
+        let key = b.contents() as u64;
+        if let Some(f) = files.get(&key) {
+            return f.clone();
+        }
+        let name = format!("buf-{}.bin", files.len());
+        let bytes = b.as_slice();
+        let bytes = &bytes[..bytes.len().min(128 << 20)];
+        CAP_BYTES.fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        if let Err(e) = std::fs::write(format!("{dir}/{name}"), bytes) {
+            note(&format!("capture: {dir}/{name}: {e}"));
+        }
+        files.insert(key, name.clone());
+        name
+    };
+    let samplers = CAP_SAMPLERS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().cloned().unwrap_or_default();
+    let (mut bufs, mut bytes, mut texs, mut smps) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut tex_n = 0;
+    for b in &c.binds {
+        match b {
+            Bind::Buffer(s, buf, off, i) => {
+                let f = buffer_file(buf, &mut files);
+                bufs.push(format!("{{\"stage\":{s},\"index\":{i},\"file\":{},\"offset\":{off},\"length\":{}}}", jstr(&f), buf.length()));
+            }
+            Bind::Bytes(s, v, i) => bytes.push(format!("{{\"stage\":{s},\"index\":{i},\"hex\":\"{}\"}}", hex(v))),
+            Bind::Texture(s, t, i) => {
+                let d = t.descriptor().clone();
+                let mtl_type = match d.texture_type {
+                    TextureType::D2 => 2,
+                    TextureType::D2Array => 3,
+                    TextureType::D3 => 7,
+                    TextureType::D2Multisample => 4,
+                    TextureType::D2MultisampleArray => 8,
+                };
+                let bpp = unsafe { crate::ffi::rg_format_bytes(d.pixel_format) };
+                let mut levels = Vec::new();
+                if bpp != 0 && d.sample_count <= 1 {
+                    let slices = if d.texture_type.is_array() { d.array_length.max(1) } else { 1 };
+                    for level in 0..d.mipmap_level_count.max(1) {
+                        let (w, h) = ((d.width >> level).max(1), (d.height >> level).max(1));
+                        let depth = if d.texture_type == TextureType::D3 { (d.depth >> level).max(1) } else { 1 };
+                        let (bpr, bpi) = (w * bpp, w * bpp * h);
+                        let size = bpi as usize * depth as usize;
+                        if size > 64 << 20 {
+                            continue;
+                        }
+                        for slice in 0..slices {
+                            let mut data = vec![0u8; size];
+                            let region = Region { origin: [0, 0, 0], size: [w, h, depth] };
+                            let name = format!("tex-{tex_n}-l{level}-s{slice}.bin");
+                            match t.get_bytes(&mut data, bpr, bpi, region, level, slice) {
+                                Ok(()) => {
+                                    CAP_BYTES.fetch_add(data.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                                    let _ = std::fs::write(format!("{dir}/{name}"), &data);
+                                    levels.push(format!(
+                                        "{{\"level\":{level},\"slice\":{slice},\"file\":{},\"bytes_per_row\":{bpr},\"bytes_per_image\":{bpi}}}",
+                                        jstr(&name)
+                                    ));
+                                }
+                                Err(e) => note(&format!("capture: texture {tex_n} level {level} slice {slice}: {e}")),
+                            }
+                        }
+                    }
+                }
+                texs.push(format!(
+                    "{{\"stage\":{s},\"index\":{i},\"type\":{mtl_type},\"format\":{},\"width\":{},\"height\":{},\"depth\":{},\"array_length\":{},\"levels\":{},\"usage\":{},\"samples\":{},\"files\":[{}]}}",
+                    d.pixel_format, d.width, d.height, d.depth.max(1), d.array_length.max(1), d.mipmap_level_count.max(1), d.usage,
+                    d.sample_count.max(1), levels.join(",")
+                ));
+                tex_n += 1;
+            }
+            Bind::Sampler(s, smp, i) => {
+                let desc = samplers.get(&smp.id()).cloned().unwrap_or_else(|| "null".into());
+                smps.push(format!("{{\"stage\":{s},\"index\":{i},\"descriptor\":{desc}}}"));
+            }
+        }
+    }
+    let draw = match &c.draw {
+        CapDraw::Draw(p, start, count, inst, base) => format!(
+            "{{\"kind\":\"draw\",\"primitive\":{},\"start\":{start},\"count\":{count},\"instances\":{inst},\"base_instance\":{base}}}",
+            *p as u32
+        ),
+        CapDraw::Indexed(p, count, it, ib, off, inst, bv, bi) => {
+            let f = buffer_file(ib, &mut files);
+            format!(
+                "{{\"kind\":\"indexed\",\"primitive\":{},\"count\":{count},\"index_type\":{},\"index_file\":{},\"index_offset\":{off},\"instances\":{inst},\"base_vertex\":{bv},\"base_instance\":{bi}}}",
+                *p as u32,
+                *it as u32,
+                jstr(&f)
+            )
+        }
+    };
+    let opt = |o: Option<String>| o.unwrap_or_else(|| "null".into());
+    let json = format!(
+        "{{\"label\":{},\"pipeline\":{},\"target\":{},\"viewport\":{},\"scissor\":{},\"raster\":{},\"blend_color\":{},\"depth_stencil\":{},\"buffers\":[{}],\"bytes\":[{}],\"textures\":[{}],\"samplers\":[{}],\"draw\":{}}}\n",
+        jstr(&c.label),
+        c.pipeline,
+        opt(c.target.map(|(f, w, h, l, cc)| format!(
+            "{{\"format\":{f},\"width\":{w},\"height\":{h},\"load\":{},\"clear\":[{},{},{},{}]}}",
+            jstr(&l), jnum(cc[0]), jnum(cc[1]), jnum(cc[2]), jnum(cc[3])
+        ))),
+        opt(c.viewport.map(|v| format!("[{},{},{},{},{},{}]", jnum(v[0]), jnum(v[1]), jnum(v[2]), jnum(v[3]), jnum(v[4]), jnum(v[5])))),
+        opt(c.scissor.map(|s| format!("[{},{},{},{}]", s[0], s[1], s[2], s[3]))),
+        opt(c.raster.map(|(cu, w, l)| format!("{{\"cull\":{cu},\"winding\":{w},\"lines\":{l}}}"))),
+        opt(c.blend_color.map(|b| format!("[{},{},{},{}]", jnum(b[0] as f64), jnum(b[1] as f64), jnum(b[2] as f64), jnum(b[3] as f64)))),
+        c.depth_stencil,
+        bufs.join(","),
+        bytes.join(","),
+        texs.join(","),
+        smps.join(","),
+        draw
+    );
+    match std::fs::write(format!("{dir}/capture.json"), json) {
+        Ok(()) => note(&format!("capture: {dir} ({}: {} buffers, {} textures, {} samplers)", c.label, bufs.len(), texs.len(), smps.len())),
+        Err(e) => note(&format!("capture: {dir}/capture.json: {e}")),
+    }
+}

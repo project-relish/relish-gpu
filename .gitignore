@@ -1,3 +1,17 @@
 out/
 m3prep/target/
 *.log
+# test data from the phone (captures, dumps, replays, crash reports and profiles): they hold Core Animation's pipelines,
+# shader data and screen contents, which stay out of the repository
+cap[0-9]*/
+ra[0-9]*/
+gmem[0-9]*/
+dump[0-9]*/
+dumps[0-9]*/
+samples[0-9]*/
+*.ips
+*.raw
+*.ppm
+native-prof*.txt
+native-run*.txt
+ws-*.txt

@@ -12,6 +12,7 @@
 #include "util/u_debug.h"
 #include "util/u_atomic.h"
 #include "util/log.h"
+#include "util/macros.h"
 
 #include "darwin_priv.h"
 
@@ -91,6 +92,8 @@ darwin_device_destroy(struct fd_device *dev)
    struct darwin_device *d = to_darwin_device(dev);
    if (stats)
       print_stats();
+   darwin_reap(dev, true);
+   free(d->zombies);
    util_vma_heap_finish(&d->address_space);
    if (d->conn)
       IOServiceClose(d->conn);
@@ -180,12 +183,67 @@ darwin_device_new(void)
    util_vma_heap_init(&d->address_space, d->info.va_start, d->info.va_size);
    simple_mtx_init(&d->address_space_lock, mtx_plain);
    simple_mtx_init(&d->submit_lock, mtx_plain);
+   simple_mtx_init(&d->zombie_lock, mtx_plain);
    return dev;
 }
 
+/* relish-metal's log (librelish_nmb.dylib defines it; absent in other programs) */
+extern void relish_note_c(const char *line) __attribute__((weak));
+/* why the calling thread waits (darwin_wait_why), for the slow-wait line */
+static __thread const char *darwin_why;
+
+void
+darwin_wait_why(const char *why)
+{
+   darwin_why = why;
+}
+
+/* A wait over 100 ms goes to relish-metal's log: fence, why, how long, and how far the GPU had got. */
+static void
+note_slow_wait(struct fd_device *dev, uint32_t fence, uint64_t start, int result)
+{
+   uint64_t ms = (os_time_get_nano() - start) / 1000000;
+   if (ms < 100 || !relish_note_c)
+      return;
+   struct darwin_device *d = to_darwin_device(dev);
+   simple_mtx_lock(&d->submit_lock);
+   uint32_t oldest = d->inflight_count ? d->inflight[0] : 0, newest = d->inflight_count ? d->inflight[d->inflight_count - 1] : 0;
+   unsigned n = d->inflight_count;
+   simple_mtx_unlock(&d->submit_lock);
+   char line[256];
+   snprintf(line, sizeof(line), "slow: darwin fence %u wait %llu ms (%s; %s; %u in flight %u..%u)", fence,
+            (unsigned long long)ms, darwin_why ? darwin_why : "?", result == 0 ? "done" : result == -ETIME ? "timed out" : "failed",
+            n, oldest, newest);
+   relish_note_c(line);
+}
+
+/* A kernel call over 100 ms goes to relish-metal's log. */
+void
+darwin_note_slow(const char *what, uint64_t start_ns, unsigned count)
+{
+   uint64_t ms = (os_time_get_nano() - start_ns) / 1000000;
+   if (ms < 100 || !relish_note_c)
+      return;
+   char line[160];
+   snprintf(line, sizeof(line), "slow: darwin %s %llu ms (%u buffers)", what, (unsigned long long)ms, count);
+   relish_note_c(line);
+}
+
 /* Waits for a kernel fence in short kernel waits (the connection is never held for long). 0 = done, -ETIME = timed out. */
+static int darwin_wait_kfence_inner(struct fd_device *dev, uint32_t fence, uint64_t timeout_ns);
+
 int
 darwin_wait_kfence(struct fd_device *dev, uint32_t fence, uint64_t timeout_ns)
+{
+   uint64_t start = os_time_get_nano();
+   int r = darwin_wait_kfence_inner(dev, fence, timeout_ns);
+   note_slow_wait(dev, fence, start, r);
+   darwin_why = NULL;
+   return r;
+}
+
+static int
+darwin_wait_kfence_inner(struct fd_device *dev, uint32_t fence, uint64_t timeout_ns)
 {
    const uint64_t end = timeout_ns == UINT64_MAX ? UINT64_MAX : os_time_get_nano() + timeout_ns;
    for (;;) {
@@ -203,5 +261,127 @@ darwin_wait_kfence(struct fd_device *dev, uint32_t fence, uint64_t timeout_ns)
       }
       if (slice == 0)
          return -ETIME;
+   }
+}
+
+/* ---- deferred frees ---- */
+
+static void
+bo_free_now(struct fd_device *dev, uint64_t handle, uint64_t iova, uint32_t size)
+{
+   struct NativeAdrenoAbiBoFree req = {.handle = handle};
+   kern_return_t kr = darwin_call(dev, NativeAdrenoMethodBoFree, &req, sizeof(req), NULL, 0);
+   if (kr != KERN_SUCCESS)
+      ERROR_MSG("BoFree(%llu) failed: 0x%x", (unsigned long long)handle, kr);
+   if (iova)
+      darwin_free_iova(dev, iova, size);
+}
+
+/* true: the kernel fence has passed (one ring: fences pass in order) */
+static bool
+fence_passed(struct fd_device *dev, uint32_t fence, bool wait)
+{
+   if (!fence)
+      return true;
+   if (wait) {
+      darwin_wait_why("a freed BO: waits for the GPU work submitted before the free");
+      return darwin_wait_kfence(dev, fence, 5000000000ull) == 0;
+   }
+   struct NativeAdrenoAbiWaitFence req = {.fence = fence, .timeout_ns = 0};
+   return darwin_call(dev, NativeAdrenoMethodWaitFence, &req, sizeof(req), NULL, 0) == KERN_SUCCESS;
+}
+
+static void
+note_deferred(struct darwin_device *d)
+{
+   /* relish-metal's log, every 4096th deferred free: evidence of how often a BO was freed with GPU work pending */
+   if (!relish_note_c || (d->zombie_count & 4095) != 1)
+      return;
+   char line[200];
+   snprintf(line, sizeof(line), "darwin: %llu BO frees deferred until the GPU was done with them (%llu MB in all; %u waiting now)",
+            (unsigned long long)d->zombie_count, (unsigned long long)(d->zombie_bytes >> 20), d->nr_zombies);
+   relish_note_c(line);
+}
+
+void
+darwin_free_later(struct fd_device *dev, uint64_t handle, uint64_t iova, uint32_t size)
+{
+   struct darwin_device *d = to_darwin_device(dev);
+   simple_mtx_lock(&d->submit_lock);
+   uint32_t fence = d->last_fence;
+   simple_mtx_unlock(&d->submit_lock);
+
+   /* RELISH_DARWIN_FREE_NOW=1: the old behaviour (free at once), a diagnostic switch only */
+   static int free_now = -1;
+   if (free_now < 0)
+      free_now = getenv("RELISH_DARWIN_FREE_NOW") != NULL;
+   if (free_now || fence_passed(dev, fence, false)) {
+      bo_free_now(dev, handle, iova, size);
+      return;
+   }
+
+   simple_mtx_lock(&d->zombie_lock);
+   if (d->nr_zombies == d->max_zombies) {
+      unsigned n = d->max_zombies ? d->max_zombies * 2 : 64;
+      struct darwin_zombie *z = realloc(d->zombies, n * sizeof(*z));
+      if (!z) {
+         simple_mtx_unlock(&d->zombie_lock);
+         fence_passed(dev, fence, true);
+         bo_free_now(dev, handle, iova, size);
+         return;
+      }
+      d->zombies = z;
+      d->max_zombies = n;
+   }
+   d->zombies[d->nr_zombies++] = (struct darwin_zombie){.handle = handle, .iova = iova, .size = size, .fence = fence};
+   d->zombie_count++;
+   d->zombie_bytes += size;
+   note_deferred(d);
+   simple_mtx_unlock(&d->zombie_lock);
+}
+
+void
+darwin_reap(struct fd_device *dev, bool wait)
+{
+   struct darwin_device *d = to_darwin_device(dev);
+   for (;;) {
+      simple_mtx_lock(&d->zombie_lock);
+      if (!d->nr_zombies) {
+         simple_mtx_unlock(&d->zombie_lock);
+         return;
+      }
+      /* the list is in free order, so its fences only grow: the newest one passed frees them all */
+      uint32_t newest = d->zombies[d->nr_zombies - 1].fence;
+      uint32_t oldest = d->zombies[0].fence;
+      simple_mtx_unlock(&d->zombie_lock);
+
+      uint32_t upto;
+      if (fence_passed(dev, newest, wait))
+         upto = newest;
+      else if (fence_passed(dev, oldest, false))
+         upto = oldest;
+      else
+         return;
+
+      struct darwin_zombie ready[64];
+      unsigned n = 0;
+      simple_mtx_lock(&d->zombie_lock);
+      unsigned keep = 0;
+      for (unsigned i = 0; i < d->nr_zombies; i++) {
+         struct darwin_zombie *z = &d->zombies[i];
+         if (n < ARRAY_SIZE(ready) && (int32_t)(z->fence - upto) <= 0)
+            ready[n++] = *z;
+         else
+            d->zombies[keep++] = *z;
+      }
+      d->nr_zombies = keep;
+      simple_mtx_unlock(&d->zombie_lock);
+
+      for (unsigned i = 0; i < n; i++)
+         bo_free_now(dev, ready[i].handle, ready[i].iova, ready[i].size);
+      if (n < ARRAY_SIZE(ready) && !wait)
+         return;
+      if (!n)
+         return;
    }
 }

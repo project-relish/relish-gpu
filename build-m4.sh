@@ -47,5 +47,12 @@ else RELEASE=1 TARGETS="relish-metalbench librelish_nmb.dylib" sh "$here/build-m
 if [ -n "$DEBUG" ]; then NB=$B/build-macos; else NB=$B/build-macos-release; fi
 python3 "$here/tools/m5/pac-rewrite.py" "$OUT/librelish_nmb.dylib" "$NB/src/gallium/targets/relish/relish_nmb.map" librelish_metal_pac.a
 codesign -f -s - "$OUT/librelish_nmb.dylib"
+# the phone's Kryo 485 has no pointer authentication: each arm64e PAC branch/return (braa, blraaz, retab, ...) traps into
+# the kernel's emulation (~0.4-0.8 us each; relish-ubench 2026-12-11). Lower them on disk as the system's own code was
+# (relish-shim tools/pac/lower-macho.py; ProjectRelish docs/arm64e-lowering.md). It refreshes the page hashes itself.
+LOWER=${LOWER_MACHO:-$here/../relish-shim/tools/pac/lower-macho.py}
+[ -f "$LOWER" ] || { echo "build-m4.sh: no $LOWER (set LOWER_MACHO)"; exit 1; }
+python3 "$LOWER" "$OUT/librelish_nmb.dylib" "$here/out/relish-metalbench-release"
+codesign --verify --strict "$OUT/librelish_nmb.dylib"
 nm -gU "$OUT/librelish_nmb.dylib" | grep -c " _nmb_" | sed 's/^/librelish_nmb.dylib: exported nmb_ entry points: /'
 echo "build-m4.sh: done"

@@ -68,6 +68,97 @@ fn add_a6xx_formats(d: &mut DeviceDescription) {
         let p = d.formats.formats.entry(fmt).or_insert_with(FormatProperties::default);
         p.optimal_tiling |= f;
     }
+    // color formats the Vulkan 1.2 floor leaves out (or lists for vertex buffers only) that freedreno samples, filters,
+    // renders and blends on the a6xx (relish_gallium.c mtl_format; RGBA16Unorm draws were refused: WindowServer,
+    // 2026-12-11 "needs Format { VK_FORMAT_R16G16B16A16_UNORM, SampledImage }")
+    let color = vk::FormatFeatureFlags2::SAMPLED_IMAGE
+        | vk::FormatFeatureFlags2::SAMPLED_IMAGE_FILTER_LINEAR
+        | vk::FormatFeatureFlags2::COLOR_ATTACHMENT
+        | vk::FormatFeatureFlags2::COLOR_ATTACHMENT_BLEND
+        | vk::FormatFeatureFlags2::BLIT_SRC
+        | vk::FormatFeatureFlags2::BLIT_DST
+        | vk::FormatFeatureFlags2::TRANSFER_SRC
+        | vk::FormatFeatureFlags2::TRANSFER_DST;
+    for fmt in [
+        vk::Format::R8_SRGB,
+        vk::Format::R8G8_SRGB,
+        vk::Format::R16_UNORM,
+        vk::Format::R16_SNORM,
+        vk::Format::R16G16_UNORM,
+        vk::Format::R16G16_SNORM,
+        vk::Format::R16G16B16A16_UNORM,
+        vk::Format::R16G16B16A16_SNORM,
+        vk::Format::B5G6R5_UNORM_PACK16,
+        vk::Format::A2R10G10B10_UNORM_PACK32,
+        // RG32Float with blending: Core Animation's path and mask pipelines render it (ControlCenter,
+        // com.apple.dock.extra, 2026-12-12: "needs Format { VK_FORMAT_R32G32_SFLOAT, ColorAttachmentBlend }")
+        vk::Format::R32G32_SFLOAT,
+    ] {
+        let p = d.formats.formats.entry(fmt).or_insert_with(FormatProperties::default);
+        p.optimal_tiling |= color;
+    }
+    // linear filtering of 32-bit float textures: the a6xx filters them (Turnip reports it, and the stock plugin answers
+    // supports32BitFloatFiltering yes); the Vulkan 1.2 floor lists them sampled but not filtered. Core Animation's glass
+    // reads its backdrop statistics (sum_rgba_rows/columns into RGBA32Float) filtered when the device says it can.
+    for fmt in [vk::Format::R32_SFLOAT, vk::Format::R32G32_SFLOAT, vk::Format::R32G32B32A32_SFLOAT] {
+        let p = d.formats.formats.entry(fmt).or_insert_with(FormatProperties::default);
+        p.optimal_tiling |= vk::FormatFeatureFlags2::SAMPLED_IMAGE | vk::FormatFeatureFlags2::SAMPLED_IMAGE_FILTER_LINEAR;
+    }
+    // anisotropic filtering: the a6xx filters up to 16 samples (freedreno's sampler state, rg_sampler_create clamps to
+    // 16); the Vulkan 1.2 floor has none, and metal2vulkan refused every sampler of maxAnisotropy > 1 (WindowServer,
+    // 2026-12-11: "Unsupported { feature: SamplerAnisotropy }")
+    d.features.insert(metal2vulkan::device::VkFeature::SamplerAnisotropy);
+    // multiple viewports: the a6xx takes 16 (gallium's max_viewports; rg_set_viewport_index, nmb_render_set_viewports)
+    // and a shader's [[viewport_array_index]] picks one, as the stock plugin reports (maxViewportCount 16, 2026-12-13)
+    d.features.insert(metal2vulkan::device::VkFeature::MultiViewport);
+    d.features.insert(metal2vulkan::device::VkFeature::ShaderOutputViewportIndex);
+    // read-write textures (Metal's tier 2, as the stock plugin reports): the formats of both tiers as storage images,
+    // which freedreno's ir3 reads and writes with a declared format on the a6xx (isam/ldib/stib; gallium's
+    // is_format_supported(PIPE_BIND_SHADER_IMAGE) takes each). metal2vulkan derives the tier from these
+    // (MetalDeviceProperties::read_write_texture_tier) and nmb_device_answer answers it (2026-12-13).
+    for fmt in [
+        vk::Format::R32_SFLOAT,
+        vk::Format::R32_UINT,
+        vk::Format::R32_SINT,
+        vk::Format::R32G32B32A32_SFLOAT,
+        vk::Format::R32G32B32A32_UINT,
+        vk::Format::R32G32B32A32_SINT,
+        vk::Format::R16G16B16A16_SFLOAT,
+        vk::Format::R16G16B16A16_UINT,
+        vk::Format::R16G16B16A16_SINT,
+        vk::Format::R8G8B8A8_UNORM,
+        vk::Format::R8G8B8A8_UINT,
+        vk::Format::R8G8B8A8_SINT,
+        vk::Format::R16_SFLOAT,
+        vk::Format::R16_UINT,
+        vk::Format::R16_SINT,
+        vk::Format::R8_UNORM,
+        vk::Format::R8_UINT,
+        vk::Format::R8_SINT,
+    ] {
+        let p = d.formats.formats.entry(fmt).or_insert_with(FormatProperties::default);
+        p.optimal_tiling |= vk::FormatFeatureFlags2::STORAGE_IMAGE;
+    }
+    // per-attachment blend state (gallium's independent_blend_enable, which rg_render_state_create always sets) and
+    // framebuffer fetch: metal2vulkan reads [[color(n)]] from an input attachment under rasterization-order access,
+    // which relish-gallium turns into freedreno's own framebuffer fetch (lower_input_attachments). Without them
+    // metal2vulkan refused Core Animation's blend-mode and filter pipelines (com.apple.dock.extra, 2026-12-12:
+    // "unsupported: FramebufferFetch", "unsupported: IndependentBlending").
+    d.features.insert(metal2vulkan::device::VkFeature::IndependentBlend);
+    d.extensions.insert(metal2vulkan::device::VkExtension::ExtRasterizationOrderAttachmentAccess);
+    d.features.insert(metal2vulkan::device::VkFeature::RasterizationOrderColorAttachmentAccess);
+    d.limits.max_sampler_anisotropy_bits = 16f32.to_bits();
+    // storage buffers per stage: gallium freedreno's a6xx takes 24 (freedreno_screen.c max_shader_buffers); the floor's
+    // 4 refused a shader with 5 (replayd, 2026-12-12)
+    d.limits.max_per_stage_descriptor_storage_buffers = d.limits.max_per_stage_descriptor_storage_buffers.max(24);
+    // compute threadgroups: gallium freedreno's a6xx runs 1024 threads a group (freedreno_screen.c max_threads_per_block,
+    // Turnip's maxComputeWorkGroupInvocations) and 32 KB of shared memory; the floor's 128 refused Core Image kernels of
+    // 1024 (iconservicesagent, 2026-12-12: "MaxComputeWorkGroupInvocations, required: 1024, available: 128")
+    d.limits.max_compute_work_group_invocations = d.limits.max_compute_work_group_invocations.max(1024);
+    for (i, m) in [1024u32, 1024, 64].into_iter().enumerate() {
+        d.limits.max_compute_work_group_size[i] = d.limits.max_compute_work_group_size[i].max(m);
+    }
+    d.limits.max_compute_shared_memory_size = d.limits.max_compute_shared_memory_size.max(32768);
     // multisampled color attachments: the a6xx renders 1, 2 and 4 samples of every color-renderable format
     let ms = vk::SampleCountFlags::COUNT_1 | vk::SampleCountFlags::COUNT_2 | vk::SampleCountFlags::COUNT_4;
     for p in d.formats.formats.values_mut() {
@@ -84,18 +175,180 @@ struct DeviceInner {
     /// the encoder state whose gallium bindings the context holds now (`EncState::id`)
     ctx_owner: Cell<u64>,
     next_state: Cell<u64>,
+    /// gallium sampler states of the pipelines' constexpr (immutable) samplers, one per distinct description
+    fixed_samplers: RefCell<Vec<(vk::SamplerDesc, *mut rg_sampler)>>,
+    /// compiled render shaders shared by every pipeline of the same code (render::Shaders)
+    shaders: RefCell<HashMap<u64, Rc<render::Shaders>>>,
+    /// metal2vulkan's neutral images (a slot the shader declares and nothing is bound at): one zero-filled 1x1 texture
+    /// per Metal pixel format, made on first use
+    neutral: RefCell<Vec<(u32, *mut rg_texture)>>,
 }
 
 impl Drop for DeviceInner {
     fn drop(&mut self) {
+        self.shaders.borrow_mut().clear();
+        for (_, raw) in self.neutral.borrow_mut().drain(..) {
+            unsafe { rg_texture_destroy(self.raw, raw) };
+        }
+        for (_, raw) in self.fixed_samplers.borrow_mut().drain(..) {
+            unsafe { rg_sampler_destroy(self.raw, raw) };
+        }
         unsafe { rg_device_destroy(self.raw) }
     }
+}
+
+/// A gallium sampler state for a Vulkan sampler description (metal2vulkan's mapping of a Metal sampler).
+fn make_sampler(dev: *mut rg_device, v: &vk::SamplerDesc, unnormalized: bool) -> Result<*mut rg_sampler> {
+    let d = rg_sampler_desc {
+        mag_filter: v.mag_filter.as_raw(),
+        min_filter: v.min_filter.as_raw(),
+        mipmap_mode: v.mipmap_mode.as_raw(),
+        address: [v.address_mode_u.as_raw(), v.address_mode_v.as_raw(), v.address_mode_w.as_raw()],
+        lod_bias: v.mip_lod_bias,
+        min_lod: v.min_lod,
+        max_lod: v.max_lod,
+        max_anisotropy: v.max_anisotropy.unwrap_or(0.0),
+        compare: v.compare.map(|c| c.as_raw()).unwrap_or(-1),
+        border_color: v.border_color.as_raw(),
+        reduction: v.reduction.as_raw(),
+        unnormalized: unnormalized as u32,
+    };
+    let raw = unsafe { rg_sampler_create(dev, &d) };
+    if raw.is_null() {
+        return Err("gallium could not make the sampler state".into());
+    }
+    Ok(raw)
+}
+
+/// The gallium sampler state of a pipeline's constexpr sampler (the layout's immutable sampler), made once a device.
+fn fixed_sampler(dev: &DeviceInner, v: &vk::SamplerDesc) -> Result<*mut rg_sampler> {
+    let mut list = dev.fixed_samplers.borrow_mut();
+    if let Some((_, raw)) = list.iter().find(|(d, _)| d == v) {
+        return Ok(*raw);
+    }
+    let raw = make_sampler(dev.raw, v, false)?;
+    list.push((*v, raw));
+    Ok(raw)
+}
+
+/// The immutable sampler of binding `binding` of set `set` in `layout`'s sets (as gallium's sampler state), if any.
+fn layout_fixed_sampler(dev: &DeviceInner, sets: &[metal2vulkan::pipeline::DescriptorSetLayout], set: u32, binding: u32) -> Result<Option<*mut rg_sampler>> {
+    let v = sets
+        .iter()
+        .find(|s| s.set == set)
+        .and_then(|s| s.bindings.iter().find(|b| b.binding == binding))
+        .and_then(|b| b.immutable_sampler);
+    v.map(|v| fixed_sampler(dev, &v)).transpose()
+}
+
+/// The zero-filled 1x1 texture standing in for metal2vulkan's neutral sampled image of `sampled` numeric type (RGBA8
+/// unorm, uint or sint). Without it a draw whose shader declares a texture the app left unbound failed its whole
+/// command buffer ("Neutral(Image { .. }) (not handled yet)": ControlCenter, com.apple.dock.extra, 2026-12-12).
+fn neutral_texture(dev: &DeviceInner, n: &metal2vulkan::bind::NeutralResource) -> Result<*mut rg_texture> {
+    use metal2vulkan::bind::NeutralResource;
+    use metal2vulkan::pipeline::SampledType;
+    let NeutralResource::Image { sampled_type, depth_compare: false, samples: 1, storage_format: None, .. } = n else {
+        return Err(format!("a neutral {n:?} (not handled yet)").into());
+    };
+    let format = match sampled_type {
+        SampledType::Float => 70, // RGBA8Unorm
+        SampledType::Uint => 73,  // RGBA8Uint
+        SampledType::Sint => 74,  // RGBA8Sint
+        _ => return Err(format!("a neutral {n:?} (not handled yet)").into()),
+    };
+    if let Some((_, raw)) = dev.neutral.borrow().iter().find(|(f, _)| *f == format) {
+        return Ok(*raw);
+    }
+    let raw = unsafe { rg_texture_create(dev.raw, format, TextureType::D2 as u32, 1, 1, 1, 1, 1, USAGE_SHADER_READ, 1) };
+    if raw.is_null() {
+        return Err(format!("no neutral texture of format {format}").into());
+    }
+    let zero = [0u8; 4];
+    let (origin, size) = ([0u32; 3], [1u32, 1, 1]);
+    unsafe { rg_texture_replace(dev.raw, raw, 0, 0, origin.as_ptr(), size.as_ptr(), zero.as_ptr().cast(), 4, 4) };
+    dev.neutral.borrow_mut().push((format, raw));
+    Ok(raw)
 }
 
 #[derive(Clone)]
 pub struct Device(Rc<DeviceInner>);
 
+/// The AIR64 slice of a universal ("fat") metallib, as macOS ships its system libraries (QuartzCore's default.metallib:
+/// a Mach-O style fat header, big-endian, one slice per GPU family; AIR64 is CPU type 0x01000017); other bytes as they are.
+fn air64_slice(bytes: &[u8]) -> Result<&[u8]> {
+    const AIR64: u32 = 0x0100_0017;
+    let be32 = |at: usize| bytes.get(at..at + 4).map(|w| u32::from_be_bytes([w[0], w[1], w[2], w[3]]));
+    let be64 = |at: usize| bytes.get(at..at + 8).map(|w| u64::from_be_bytes(w.try_into().unwrap()));
+    let wide = match be32(0) {
+        Some(0xcafe_babe) => false,
+        Some(0xcafe_babf) => true,
+        _ => return Ok(bytes),
+    };
+    let count = be32(4).ok_or("a fat metallib cut short")? as usize;
+    let entry = if wide { 32 } else { 20 };
+    for i in 0..count.min(64) {
+        let at = 8 + entry * i;
+        if be32(at).ok_or("a fat metallib cut short")? != AIR64 {
+            continue;
+        }
+        let (offset, size) = if wide {
+            (be64(at + 8).ok_or("a fat metallib cut short")? as usize, be64(at + 16).ok_or("a fat metallib cut short")? as usize)
+        } else {
+            (be32(at + 8).ok_or("a fat metallib cut short")? as usize, be32(at + 12).ok_or("a fat metallib cut short")? as usize)
+        };
+        return bytes.get(offset..offset.checked_add(size).ok_or("a fat metallib slice out of range")?)
+            .ok_or_else(|| "a fat metallib slice out of range".into());
+    }
+    Err("a fat metallib without an AIR64 slice".into())
+}
+
+/// What gallium states of the device (rg_device_limits), for Metal's device queries.
+#[derive(Clone, Copy, Debug)]
+pub struct DeviceLimits {
+    pub max_texture_2d: u32,
+    pub max_array_layers: u32,
+    pub max_3d_levels: u32,
+    pub max_render_targets: u32,
+    pub max_viewports: u32,
+    pub max_textures: u32,
+    pub max_samplers: u32,
+    pub max_buffers: u32,
+    pub max_constant_buffers: u32,
+    pub max_threads_per_threadgroup: u32,
+    pub max_threadgroup_memory: u32,
+    /// BGRA8 render targets of 2, 4 and 8 samples
+    pub msaa: [bool; 3],
+    pub depth24_stencil8: bool,
+}
+
 impl Device {
+    /// What metal2vulkan derives of Metal's features from the device's profile (argument buffer and read-write texture
+    /// tiers, simdgroup support, float filtering): the stock plugin answers the same queries from it.
+    pub fn metal_properties(&self) -> &metal2vulkan::device::MetalDeviceProperties {
+        self.0.m2v.metal_properties()
+    }
+
+    /// The device's limits as gallium states them.
+    pub fn limits(&self) -> DeviceLimits {
+        let mut v = [0u32; 15];
+        unsafe { rg_device_limits(self.0.raw, v.as_mut_ptr()) };
+        DeviceLimits {
+            max_texture_2d: v[0],
+            max_array_layers: v[1],
+            max_3d_levels: v[2],
+            max_render_targets: v[3],
+            max_viewports: v[4],
+            max_textures: v[5],
+            max_samplers: v[6],
+            max_buffers: v[7],
+            max_constant_buffers: v[8],
+            max_threads_per_threadgroup: v[9],
+            max_threadgroup_memory: v[10],
+            msaa: [v[11] != 0, v[12] != 0, v[13] != 0],
+            depth24_stencil8: v[14] != 0,
+        }
+    }
+
     /// `MTLCreateSystemDefaultDevice`: the Adreno through gallium freedreno on the Darwin backend.
     pub fn system_default() -> Result<Device> {
         let json = match std::env::var("RELISH_METAL_PROFILE") {
@@ -109,7 +362,16 @@ impl Device {
         if raw.is_null() {
             return Err("no gallium device (relish_gallium: see stderr)".into());
         }
-        Ok(Device(Rc::new(DeviceInner { raw, m2v, next_buffer: Cell::new(1), ctx_owner: Cell::new(0), next_state: Cell::new(1) })))
+        Ok(Device(Rc::new(DeviceInner {
+            raw,
+            m2v,
+            next_buffer: Cell::new(1),
+            ctx_owner: Cell::new(0),
+            next_state: Cell::new(1),
+            fixed_samplers: RefCell::new(Vec::new()),
+            shaders: RefCell::new(HashMap::new()),
+            neutral: RefCell::new(Vec::new()),
+        })))
     }
 
     pub fn name(&self) -> String {
@@ -118,8 +380,9 @@ impl Device {
 
     /// `newLibraryWithData:` for an `.air` file or a `.metallib`.
     pub fn new_library_with_data(&self, bytes: &[u8]) -> Result<Library> {
+        let bytes = air64_slice(bytes)?;
         let lib = if bytes.starts_with(b"MTLB") { M2vLibrary::parse(bytes)? } else { M2vLibrary::from_air(bytes)? };
-        Ok(Library { inner: lib })
+        Ok(Library { inner: lib, tag: 0 })
     }
 
     /// `newBufferWithLength:options:MTLResourceStorageModeShared`: CPU-visible, zero-filled.
@@ -132,7 +395,9 @@ impl Device {
         unsafe { std::ptr::write_bytes(contents, 0, length as usize) };
         let id = self.0.next_buffer.get();
         self.0.next_buffer.set(id + 1);
-        Ok(Buffer(Rc::new(BufferInner { dev: self.0.clone(), raw, contents, length, gpu_address: id << 32, imported: false })))
+        let inner = BufferInner { dev: self.0.clone(), raw, contents, length, gpu_address: id << 32, imported: false, mirror: std::ptr::null_mut() };
+        inner.count(true);
+        Ok(Buffer(Rc::new(inner)))
     }
 
     /// `newBufferWithBytesNoCopy:length:options:deallocator:` over the caller's own pages (an IOSurface's memory):
@@ -145,11 +410,31 @@ impl Device {
     pub unsafe fn new_buffer_no_copy(&self, pointer: *mut u8, length: u64) -> Result<Buffer> {
         let raw = unsafe { rg_buffer_create_user(self.0.raw, pointer.cast(), length) };
         if raw.is_null() {
-            return Err(format!("cannot import {length} bytes at {pointer:p} (4K aligned? the kernel's BoImport?)").into());
+            // Memory the kernel cannot import (not 4K aligned: Core Image's small bitmaps, iconservicesagent
+            // 2026-12-12, refused before and the icons with them): a buffer of the GPU's own that mirrors it, the
+            // caller's bytes copied in at each commit that uses it and back once the GPU is done (Buffer::mirror_in,
+            // mirror_out). `contents` stays the caller's pointer, as Metal's no-copy contract says.
+            let raw = unsafe { rg_buffer_create(self.0.raw, length.max(1)) };
+            if raw.is_null() {
+                return Err(format!("cannot import {length} bytes at {pointer:p}, nor allocate a mirror of them").into());
+            }
+            let mirror = unsafe { rg_buffer_contents(raw) } as *mut u8;
+            unsafe { std::ptr::copy_nonoverlapping(pointer, mirror, length as usize) };
+            static TOLD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                crate::nmb::note(&format!("no-copy {length} bytes at {pointer:p} (not importable): a mirrored buffer"));
+            }
+            let id = self.0.next_buffer.get();
+            self.0.next_buffer.set(id + 1);
+            let inner = BufferInner { dev: self.0.clone(), raw, contents: pointer, length, gpu_address: id << 32, imported: false, mirror };
+            inner.count(true);
+            return Ok(Buffer(Rc::new(inner)));
         }
         let id = self.0.next_buffer.get();
         self.0.next_buffer.set(id + 1);
-        Ok(Buffer(Rc::new(BufferInner { dev: self.0.clone(), raw, contents: pointer, length, gpu_address: id << 32, imported: true })))
+        let inner = BufferInner { dev: self.0.clone(), raw, contents: pointer, length, gpu_address: id << 32, imported: true, mirror: std::ptr::null_mut() };
+        inner.count(true);
+        Ok(Buffer(Rc::new(inner)))
     }
 
     /// `newComputePipelineStateWithFunction:` for `library`'s function `name`.
@@ -159,8 +444,18 @@ impl Device {
 
     /// `newComputePipelineStateWithFunction:` for a function with its constant values.
     pub fn new_compute_pipeline_state_with(&self, function: FunctionDescriptor) -> Result<ComputePipelineState> {
-        let descriptor = ComputePipelineDescriptor::new(StageSource::Function(function));
+        let descriptor = ComputePipelineDescriptor::new(StageSource::Function(function.clone()));
         let pipeline = self.0.m2v.compile_compute_pipeline(&descriptor, &Budget::standard())?;
+        self.compute_state(pipeline, function, metal2vulkan::cache::VariantKey::new())
+    }
+
+    /// A compute pipeline state of a compiled pipeline, `variant` the key it was compiled under (empty: as created).
+    fn compute_state(
+        &self,
+        pipeline: M2vPipeline,
+        function: FunctionDescriptor,
+        variant: metal2vulkan::cache::VariantKey,
+    ) -> Result<ComputePipelineState> {
         let push_size = pipeline.layout.push_constants.iter().map(|r| r.offset + r.size).max().unwrap_or(0);
         let entry = CString::new(pipeline.stage.entry_point.to_string())?;
         Ok(ComputePipelineState(Rc::new(PipelineInner {
@@ -170,6 +465,10 @@ impl Device {
             push_size,
             pipeline,
             plans: RefCell::new(HashMap::new()),
+            function,
+            variant,
+            variants: RefCell::new(Vec::new()),
+            variant_of: RefCell::new(HashMap::new()),
         })))
     }
 
@@ -183,7 +482,7 @@ impl Device {
             rg_texture_create(
                 self.0.raw,
                 desc.pixel_format,
-                desc.texture_type as u32,
+                desc.texture_type.rg_type(),
                 desc.width,
                 desc.height,
                 desc.depth,
@@ -194,7 +493,7 @@ impl Device {
             )
         };
         if raw.is_null() {
-            return Err(format!("cannot create a {}x{} texture of format {}", desc.width, desc.height, desc.pixel_format).into());
+            return Err(format!("cannot create a {}x{} texture of format {} (usage {:#x}, {} samples): freedreno refuses it", desc.width, desc.height, desc.pixel_format, desc.usage, desc.sample_count.max(1)).into());
         }
         Texture::wrap(&self.0, raw, desc, bpp, None)
     }
@@ -222,6 +521,11 @@ pub fn fence_wait_detached(words: (usize, usize), timeout_ns: u64) -> bool {
 pub fn cpu_cache_flush(pointer: *const u8, length: u64) {
     unsafe { rg_cpu_cache_flush(pointer.cast(), length) }
 }
+/// `cpu_cache_flush` over only the pages still mapped readable; the bytes skipped (memory its owner unmapped while
+/// a command buffer still named it).
+pub fn cpu_cache_flush_mapped(pointer: *const u8, length: u64) -> u64 {
+    unsafe { rg_cpu_cache_flush_mapped(pointer.cast(), length) }
+}
 
 impl Texture {
     fn wrap(dev: &Rc<DeviceInner>, raw: *mut rg_texture, desc: &TextureDescriptor, bpp: u32, backing: Option<Buffer>) -> Result<Texture> {
@@ -231,6 +535,7 @@ impl Texture {
                 TextureType::D2Array => mtl::TextureType::Type2DArray,
                 TextureType::D3 => mtl::TextureType::Type3D,
                 TextureType::D2Multisample => mtl::TextureType::Type2DMultisample,
+                TextureType::D2MultisampleArray => mtl::TextureType::Type2DMultisampleArray,
             },
             mtl::PixelFormat::try_from(desc.pixel_format)?,
         );
@@ -238,13 +543,18 @@ impl Texture {
         facts.array_length = desc.array_length.max(1);
         facts.mipmap_level_count = desc.mipmap_level_count.max(1);
         facts.sample_count = desc.sample_count.max(1);
-        Ok(Texture(Rc::new(TextureInner { dev: dev.clone(), raw, desc: desc.clone(), bytes_per_pixel: bpp, facts, _backing: backing })))
+        let inner =
+            TextureInner { dev: dev.clone(), raw, desc: desc.clone(), bytes_per_pixel: bpp, facts, _backing: backing, shadow: None, shadow_sum: Cell::new(0) };
+        live::add(&live::TEXTURES, &live::TEXTURE_BYTES, inner.bytes());
+        Ok(Texture(Rc::new(inner)))
     }
 }
 
 #[derive(Clone)]
 pub struct Library {
     inner: M2vLibrary,
+    /// where a capture finds this library's bytes again (nmb: the hash of a library saved with dump-libs; 0 none)
+    pub tag: u64,
 }
 
 impl Library {
@@ -260,6 +570,45 @@ impl Library {
     }
 }
 
+/// Live objects (debug: nmb notes them every 10 s): buffers, imported (no-copy) buffers and textures, each a count
+/// and bytes. Textures count their own texels (a view or a texture over a buffer counts again: an upper bound).
+pub mod live {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    pub static BUFFERS: AtomicU64 = AtomicU64::new(0);
+    pub static BUFFER_BYTES: AtomicU64 = AtomicU64::new(0);
+    pub static IMPORTED: AtomicU64 = AtomicU64::new(0);
+    pub static IMPORTED_BYTES: AtomicU64 = AtomicU64::new(0);
+    pub static TEXTURES: AtomicU64 = AtomicU64::new(0);
+    pub static TEXTURE_BYTES: AtomicU64 = AtomicU64::new(0);
+    pub(crate) fn add(count: &AtomicU64, bytes: &AtomicU64, n: u64) {
+        count.fetch_add(1, Relaxed);
+        bytes.fetch_add(n, Relaxed);
+    }
+    pub(crate) fn sub(count: &AtomicU64, bytes: &AtomicU64, n: u64) {
+        count.fetch_sub(1, Relaxed);
+        bytes.fetch_sub(n, Relaxed);
+    }
+    pub fn summary() -> String {
+        let mb = |b: &AtomicU64| b.load(Relaxed) as f64 / 1048576.0;
+        format!(
+            "live: {} buffers {:.1} MB, {} imported {:.1} MB, {} textures {:.1} MB",
+            BUFFERS.load(Relaxed),
+            mb(&BUFFER_BYTES),
+            IMPORTED.load(Relaxed),
+            mb(&IMPORTED_BYTES),
+            TEXTURES.load(Relaxed),
+            mb(&TEXTURE_BYTES)
+        )
+    }
+}
+
+impl BufferInner {
+    fn count(&self, add: bool) {
+        let (c, b) = if self.imported { (&live::IMPORTED, &live::IMPORTED_BYTES) } else { (&live::BUFFERS, &live::BUFFER_BYTES) };
+        if add { live::add(c, b, self.length) } else { live::sub(c, b, self.length) }
+    }
+}
+
 struct BufferInner {
     dev: Rc<DeviceInner>,
     raw: *mut rg_buffer,
@@ -268,10 +617,13 @@ struct BufferInner {
     gpu_address: u64,
     /// the caller's own pages (no-copy): CPU-cached while the GPU's view is not
     imported: bool,
+    /// a mirrored no-copy buffer (memory the kernel could not import): the GPU's own copy, `contents` the caller's
+    mirror: *mut u8,
 }
 
 impl Drop for BufferInner {
     fn drop(&mut self) {
+        self.count(false);
         unsafe { rg_buffer_destroy(self.dev.raw, self.raw) }
     }
 }
@@ -297,6 +649,30 @@ impl Buffer {
     pub fn is_imported(&self) -> bool {
         self.0.imported
     }
+    /// Whether this is a mirrored no-copy buffer (see `Device::new_buffer_no_copy`).
+    pub fn is_mirror(&self) -> bool {
+        !self.0.mirror.is_null()
+    }
+    /// A mirrored buffer: the caller's bytes into the GPU's copy (before GPU work that uses it).
+    pub fn mirror_in(&self) {
+        if self.is_mirror() {
+            unsafe { std::ptr::copy_nonoverlapping(self.0.contents, self.0.mirror, self.0.length as usize) };
+        }
+    }
+    /// A mirrored buffer: the GPU's copy back to the caller's bytes (after the GPU is done).
+    pub fn mirror_out(&self) {
+        if self.is_mirror() {
+            unsafe { std::ptr::copy_nonoverlapping(self.0.mirror, self.0.contents, self.0.length as usize) };
+        }
+    }
+    /// The device the buffer was made on.
+    pub fn device(&self) -> Device {
+        Device(self.0.dev.clone())
+    }
+    /// `gpuAddress`: the address the binder knows this buffer by (argument buffers name buffers by it)
+    pub fn gpu_address(&self) -> u64 {
+        self.0.gpu_address
+    }
     /// How many handles (and textures over it, and recorded commands) share this buffer.
     pub fn holders(&self) -> usize {
         Rc::strong_count(&self.0)
@@ -321,8 +697,30 @@ impl Buffer {
             rg_texture_over_buffer(self.0.dev.raw, self.0.raw, desc.pixel_format, desc.width, desc.height, offset, bytes_per_row, desc.usage)
         };
         if raw.is_null() {
-            return Err(format!("no linear {}x{} texture of format {} at {offset}, rows {bytes_per_row} bytes apart (alignment?)",
-                desc.width, desc.height, desc.pixel_format).into());
+            // rows the a6xx cannot take as a linear image (64-byte aligned for 1-4 byte texels, 128 for 8, 256 for 16):
+            // a shadow texture of its own, kept in step with the buffer around each command buffer (Core Animation's
+            // icon textures, RGBA16Float 104x104 at 832 bytes a row and 22x22 at 192: com.apple.dock.extra,
+            // iconservicesagent, 2026-12-12)
+            let raw = unsafe {
+                rg_texture_create(self.0.dev.raw, desc.pixel_format, TextureType::D2 as u32, desc.width, desc.height, 1, 1, 1, desc.usage, 1)
+            };
+            if raw.is_null() {
+                return Err(format!("no linear {}x{} texture of format {} at {offset}, rows {bytes_per_row} bytes apart, usage {:#x}, in {} bytes, and no shadow texture",
+                    desc.width, desc.height, desc.pixel_format, desc.usage, self.0.length).into());
+            }
+            static TOLD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                crate::nmb::note(&format!(
+                    "texture over a buffer {}x{} format {}, rows {bytes_per_row} bytes apart at {offset}: a shadow texture",
+                    desc.width, desc.height, desc.pixel_format
+                ));
+            }
+            let t = Texture::wrap(&self.0.dev, raw, desc, bpp, Some(self.clone()))?;
+            let mut inner = Rc::try_unwrap(t.0).map_err(|_| "a fresh texture is shared")?;
+            inner.shadow = Some((offset, bytes_per_row));
+            let t = Texture(Rc::new(inner));
+            t.shadow_upload();
+            return Ok(t);
         }
         Texture::wrap(&self.0.dev, raw, desc, bpp, Some(self.clone()))
     }
@@ -339,6 +737,22 @@ pub enum TextureType {
     D2Array = 1,
     D3 = 2,
     D2Multisample = 3,
+    /// MTLTextureType2DMultisampleArray: a gallium 2D array with samples (2026-12-13)
+    D2MultisampleArray = 4,
+}
+
+impl TextureType {
+    /// relish_gallium's rg_texture_type
+    pub fn rg_type(self) -> u32 {
+        match self {
+            TextureType::D2MultisampleArray => 1,
+            t => t as u32,
+        }
+    }
+    /// whether it has array slices
+    pub fn is_array(self) -> bool {
+        matches!(self, TextureType::D2Array | TextureType::D2MultisampleArray)
+    }
 }
 
 /// MTLTextureUsage bits
@@ -425,10 +839,26 @@ struct TextureInner {
     facts: TextureFacts,
     /// a texture over a buffer keeps it
     _backing: Option<Buffer>,
+    /// a shadow texture (offset, bytes per row): a texture over a buffer whose rows the a6xx cannot take as a linear
+    /// image is an ordinary texture of its own, the buffer's bytes copied in before each command buffer that uses it
+    /// and back out after one that may have written it (Texture::shadow_upload / shadow_download)
+    shadow: Option<(u64, u32)>,
+    /// a shadow texture: a hash of the buffer's rows when they were last copied in or out (an upload only when the CPU
+    /// changed them since: a command buffer still in flight that drew into the texture is not overwritten)
+    shadow_sum: Cell<u64>,
+}
+
+impl TextureInner {
+    fn bytes(&self) -> u64 {
+        let d = &self.desc;
+        d.width as u64 * d.height as u64 * d.depth.max(1) as u64 * d.array_length.max(1) as u64 * d.sample_count.max(1) as u64
+            * self.bytes_per_pixel as u64
+    }
 }
 
 impl Drop for TextureInner {
     fn drop(&mut self) {
+        live::sub(&live::TEXTURES, &live::TEXTURE_BYTES, self.bytes());
         unsafe { rg_texture_destroy(self.dev.raw, self.raw) }
     }
 }
@@ -466,30 +896,20 @@ struct SamplerInner {
 pub struct SamplerState(Rc<SamplerInner>);
 
 impl SamplerState {
+    /// The address that names this sampler (a capture's key for its descriptor).
+    pub fn id(&self) -> u64 {
+        Rc::as_ptr(&self.0) as *const u8 as u64
+    }
     fn cso(&self, key: SamplerKey) -> Result<Rc<SamplerCso>> {
         if let Some(c) = self.0.states.borrow().get(&key) {
             return Ok(c.clone());
         }
         let (compare, integer, opaque_black, format) = key;
         let v = sampler_desc(&self.0.dev.m2v, &self.0.desc, compare, integer, opaque_black, format)?;
-        let d = rg_sampler_desc {
-            mag_filter: v.mag_filter.as_raw(),
-            min_filter: v.min_filter.as_raw(),
-            mipmap_mode: v.mipmap_mode.as_raw(),
-            address: [v.address_mode_u.as_raw(), v.address_mode_v.as_raw(), v.address_mode_w.as_raw()],
-            lod_bias: v.mip_lod_bias,
-            min_lod: v.min_lod,
-            max_lod: v.max_lod,
-            max_anisotropy: v.max_anisotropy.unwrap_or(0.0),
-            compare: v.compare.map(|c| c.as_raw()).unwrap_or(-1),
-            border_color: v.border_color.as_raw(),
-            reduction: v.reduction.as_raw(),
-            unnormalized: (!self.0.desc.normalized_coordinates) as u32,
-        };
-        let raw = unsafe { rg_sampler_create(self.0.dev.raw, &d) };
-        if raw.is_null() {
-            return Err("gallium could not make the sampler state".into());
-        }
+        // metal2vulkan handles Metal's pixel-coordinate samplers in the shader and describes every sampler with normalized
+        // coordinates (vk::SamplerDesc); setting the hardware's unnormalized mode too divided the coordinates twice, and
+        // every pixel sampled texel (0, 0) (Core Animation's SimpleTextureFragment wallpaper scaling, WindowServer)
+        let raw = make_sampler(self.0.dev.raw, &v, false)?;
         let c = Rc::new(SamplerCso { dev: self.0.dev.clone(), raw });
         self.0.states.borrow_mut().insert(key, c.clone());
         Ok(c)
@@ -504,9 +924,65 @@ enum Source {
     Image { slot: u32, level: u32 },
     Sampler { slot: u32, key: SamplerKey },
     Combined { tex: u32, level: i32, smp: u32, key: SamplerKey },
+    /// a texture with the shader's own constexpr sampler (the device keeps the sampler state)
+    CombinedFixed { tex: u32, level: i32, smp: *mut rg_sampler },
+    /// color attachment `n` read as an input attachment (framebuffer fetch): nothing to bind, the shader reads the
+    /// attachment itself
+    Attachment,
+    /// a neutral texture (nothing bound at a slot the shader declares), with a sampler: the pipeline's own, a bound
+    /// one, or none
+    Neutral { tex: *mut rg_texture, fixed: Option<*mut rg_sampler>, smp: Option<(u32, SamplerKey)> },
 }
 
 impl Texture {
+    /// Whether this is a shadow texture of a buffer's rows (Buffer::new_texture).
+    pub fn is_shadow(&self) -> bool {
+        self.0.shadow.is_some()
+    }
+    /// A shadow texture: the buffer's rows copied in (before GPU work that uses it; gallium orders the upload before
+    /// the work submitted after it).
+    pub fn shadow_upload(&self) {
+        let (Some((offset, pitch)), Some(b)) = (self.0.shadow, self.0._backing.as_ref()) else { return };
+        let d = &self.0.desc;
+        let sum = self.shadow_rows_sum();
+        if sum == self.0.shadow_sum.get() && sum != 0 {
+            return;
+        }
+        let (origin, size) = ([0u32; 3], [d.width, d.height, 1]);
+        let src = unsafe { b.contents().add(offset as usize) };
+        unsafe { rg_texture_replace(self.0.dev.raw, self.0.raw, 0, 0, origin.as_ptr(), size.as_ptr(), src.cast(), pitch, pitch * d.height) };
+        self.0.shadow_sum.set(sum);
+    }
+    /// A hash of the buffer rows a shadow texture stands for (FNV-1a over 8-byte words; 0 for none).
+    fn shadow_rows_sum(&self) -> u64 {
+        let (Some((offset, pitch)), Some(b)) = (self.0.shadow, self.0._backing.as_ref()) else { return 0 };
+        let d = &self.0.desc;
+        let row = (d.width * self.0.bytes_per_pixel) as usize;
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for y in 0..d.height as usize {
+            let p = unsafe { std::slice::from_raw_parts(b.contents().add(offset as usize + y * pitch as usize), row) };
+            for c in p.chunks(8) {
+                let mut w = [0u8; 8];
+                w[..c.len()].copy_from_slice(c);
+                h = (h ^ u64::from_le_bytes(w)).wrapping_mul(0x100_0000_01b3);
+            }
+        }
+        h | 1
+    }
+    /// Whether GPU work may write a shadow texture (render target or shader write usage): its texels go back to the
+    /// buffer after each command buffer that uses it.
+    pub fn shadow_written(&self) -> bool {
+        self.0.shadow.is_some() && self.0.desc.usage & (USAGE_RENDER_TARGET | USAGE_SHADER_WRITE) != 0
+    }
+    /// A shadow texture: its texels copied back to the buffer's rows (after GPU work that may have written it is done).
+    pub fn shadow_download(&self) {
+        let (Some((offset, pitch)), Some(b)) = (self.0.shadow, self.0._backing.as_ref()) else { return };
+        let d = &self.0.desc;
+        let (origin, size) = ([0u32; 3], [d.width, d.height, 1]);
+        let dst = unsafe { b.contents().add(offset as usize) };
+        unsafe { rg_texture_read(self.0.dev.raw, self.0.raw, 0, 0, origin.as_ptr(), size.as_ptr(), dst.cast(), pitch, pitch * d.height) };
+        self.0.shadow_sum.set(self.shadow_rows_sum());
+    }
     /// The buffer a texture over a buffer was made on.
     pub fn backing(&self) -> Option<&Buffer> {
         self.0._backing.as_ref()
@@ -517,6 +993,52 @@ impl Texture {
     }
     pub fn descriptor(&self) -> &TextureDescriptor {
         &self.0.desc
+    }
+    /// `newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:`: a texture of its own over the same memory,
+    /// read as `pixel_format` (of the same texel size), levels `levels` and slices `slices` (each start, count) of this
+    /// one, through `swizzle` (MTLTextureSwizzle R, G, B, A; None for identity). Sampling and blits see the view; as a
+    /// render target or storage image it is the whole texture still.
+    pub fn new_view(&self, pixel_format: u32, texture_type: TextureType, levels: [u32; 2], slices: [u32; 2], swizzle: Option<[u32; 4]>) -> Result<Texture> {
+        let d = &self.0.desc;
+        let bpp = unsafe { rg_format_bytes(pixel_format) };
+        if bpp == 0 || bpp != self.0.bytes_per_pixel {
+            return Err(format!("a view as format {pixel_format} of a texture of format {}", d.pixel_format).into());
+        }
+        let raw = unsafe {
+            rg_texture_view(
+                self.0.dev.raw,
+                self.0.raw,
+                pixel_format,
+                texture_type.rg_type(),
+                levels[0],
+                levels[1],
+                slices[0],
+                slices[1],
+                swizzle.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+            )
+        };
+        if raw.is_null() {
+            return Err(format!("cannot make a view of levels {levels:?} slices {slices:?} as format {pixel_format}").into());
+        }
+        let mut desc = d.clone();
+        desc.pixel_format = pixel_format;
+        desc.texture_type = texture_type;
+        desc.width = (d.width >> levels[0]).max(1);
+        desc.height = (d.height >> levels[0]).max(1);
+        if d.texture_type == TextureType::D3 {
+            desc.depth = (d.depth >> levels[0]).max(1);
+        }
+        desc.mipmap_level_count = levels[1];
+        desc.array_length = slices[1];
+        Texture::wrap(&self.0.dev, raw, &desc, bpp, self.0._backing.clone())
+    }
+    /// A descriptor's swizzle (MTLTextureSwizzle R, G, B, A): every sampled read goes through it.
+    pub fn set_swizzle(&self, swizzle: [u32; 4]) {
+        unsafe { rg_texture_set_swizzle(self.0.dev.raw, self.0.raw, swizzle.as_ptr()) }
+    }
+    /// How many handles (and views, and recorded commands) share this texture.
+    pub fn holders(&self) -> usize {
+        Rc::strong_count(&self.0)
     }
     pub fn bytes_per_pixel(&self) -> u32 {
         self.0.bytes_per_pixel
@@ -532,7 +1054,7 @@ impl Texture {
     fn check(&self, level: u32, slice: u32, region: &Region) -> Result<()> {
         let d = &self.0.desc;
         let s = self.level_size(level);
-        let slices = if d.texture_type == TextureType::D2Array { d.array_length } else { 1 };
+        let slices = if d.texture_type.is_array() { d.array_length } else { 1 };
         if level >= d.mipmap_level_count.max(1) || slice >= slices {
             return Err(format!("level {level} / slice {slice} out of range").into());
         }
@@ -623,25 +1145,76 @@ struct PipelineInner {
     entry: CString,
     push_size: u32,
     plans: RefCell<HashMap<BindShape, Rc<PlanEntry>>>,
+    /// the kernel as created, for compiling variants of it
+    function: FunctionDescriptor,
+    /// the variant key this state was compiled under (empty: as created)
+    variant: metal2vulkan::cache::VariantKey,
+    /// variants compiled for binding shapes that asked for one, by key, and which one each shape takes
+    variants: RefCell<Vec<(metal2vulkan::cache::VariantKey, ComputePipelineState)>>,
+    variant_of: RefCell<HashMap<BindShape, Option<ComputePipelineState>>>,
 }
 
 #[derive(Clone)]
 pub struct ComputePipelineState(Rc<PipelineInner>);
 
 impl ComputePipelineState {
+    /// A number no other live compute pipeline has (its allocation's address).
+    pub fn id(&self) -> u64 {
+        Rc::as_ptr(&self.0) as u64
+    }
     fn plan_for(&self, shape: &BindShape) -> Result<Rc<PlanEntry>> {
         if let Some(p) = self.0.plans.borrow().get(shape) {
             return Ok(p.clone());
         }
         let plan = self.0.pipeline.plan(&self.0.dev.m2v, shape)?;
-        if !plan.variant.is_empty() {
-            return Err("this binding shape needs a pipeline variant (not handled yet)".into());
+        if !plan.variant.is_empty() && plan.variant != self.0.variant {
+            return Err("this binding shape needs another pipeline variant than the one compiled".into());
         }
-        let (bindings, staged) = plan_bindings(&plan)?;
+        let (dev, sets) = (&self.0.dev, &self.0.pipeline.layout.sets);
+        let (bindings, staged) =
+            plan_bindings(&plan, &|set, binding| layout_fixed_sampler(dev, sets, set, binding), &|n| neutral_texture(dev, n))?;
         let sources = staged.into_iter().map(|(_, src)| src).collect();
         let entry = Rc::new(PlanEntry { plan, bindings, sources, states: RefCell::new(HashMap::new()) });
         self.0.plans.borrow_mut().insert(shape.clone(), entry.clone());
         Ok(entry)
+    }
+
+    /// The variant of this pipeline a binding shape needs (a pixel-coordinate or cubic sampler, an sRGB view, a
+    /// storage image format, ...), compiled on first need as metal2vulkan describes: the kernel compiled under the
+    /// key's lowering inputs and linked as a compiled stage. None when the pipeline as created serves the shape.
+    /// Refused before, and the command buffer with it: every Core Image kernel of iconservicesagent (missing icons in
+    /// System Settings, 2026-12-12).
+    fn variant_for(&self, shape: &BindShape) -> Result<Option<ComputePipelineState>> {
+        if let Some(v) = self.0.variant_of.borrow().get(shape) {
+            return Ok(v.clone());
+        }
+        let plan = self.0.pipeline.plan(&self.0.dev.m2v, shape)?;
+        let out = if plan.variant.is_empty() || plan.variant == self.0.variant {
+            None
+        } else {
+            let found = self.0.variants.borrow().iter().find(|(k, _)| *k == plan.variant).map(|(_, p)| p.clone());
+            Some(match found {
+                Some(p) => p,
+                None => {
+                    let t = crate::nmb::debug_clock();
+                    let m2v = &self.0.dev.m2v;
+                    let inputs = plan.variant.lowering_inputs(Stage::Kernel);
+                    let compiled = m2v.compile_function(&self.0.function, &inputs, &Budget::standard())?;
+                    let descriptor = ComputePipelineDescriptor::new(StageSource::Compiled(compiled));
+                    let pipeline = m2v.compile_compute_pipeline(&descriptor, &Budget::standard())?;
+                    let p = Device(self.0.dev.clone()).compute_state(pipeline, self.0.function.clone(), plan.variant.clone())?;
+                    crate::nmb::slow_note(&format!(
+                        "compute pipeline variant compiled in {:.0} ms: {:?}",
+                        crate::nmb::ms_since(t),
+                        plan.variant
+                    ));
+                    self.0.variants.borrow_mut().push((plan.variant.clone(), p.clone()));
+                    p
+                }
+            })
+        };
+        self.0.variant_of.borrow_mut().insert(shape.clone(), out.clone());
+        Ok(out)
     }
 
     fn state_for(&self, entry: &PlanEntry, spec: &SpecializationKey) -> Result<Rc<ComputeState>> {
@@ -680,7 +1253,11 @@ impl ComputePipelineState {
 }
 
 /// A plan's descriptor writes as gallium bindings, and what each one reads (by Metal stage and slot).
-fn plan_bindings(plan: &BindingPlan) -> Result<(Vec<rg_binding>, Vec<(Stage, Source)>)> {
+fn plan_bindings(
+    plan: &BindingPlan,
+    fixed: &dyn Fn(u32, u32) -> Result<Option<*mut rg_sampler>>,
+    neutral: &dyn Fn(&metal2vulkan::bind::NeutralResource) -> Result<*mut rg_texture>,
+) -> Result<(Vec<rg_binding>, Vec<(Stage, Source)>)> {
     let (mut bindings, mut sources) = (Vec::new(), Vec::new());
         // gallium slots: SSBOs, constant buffers (0 is the push constants), sampler views and sampler states (one
         // numbering, so a combined image sampler takes the same index in both), shader images
@@ -698,6 +1275,9 @@ fn plan_bindings(plan: &BindingPlan) -> Result<(Vec<rg_binding>, Vec<(Stage, Sou
                 | WriteSource::Texture { slot, .. }
                 | WriteSource::Sampler { slot, .. } => slot.stage,
                 WriteSource::CombinedImageSampler { image: ImageSource::Texture { slot, .. }, .. } => slot.stage,
+                WriteSource::Attachment { .. }
+                | WriteSource::Neutral(_)
+                | WriteSource::CombinedImageSampler { image: ImageSource::Neutral(_), .. } => Stage::Fragment,
                 _ => return Err(not_yet()),
             };
             let (kind, uniform, index, source) = match &w.source {
@@ -732,6 +1312,43 @@ fn plan_bindings(plan: &BindingPlan) -> Result<(Vec<rg_binding>, Vec<(Stage, Sou
                         level: level_of(view.level),
                         smp: ss.index,
                         key: (*compare, *integer, *opaque_black, Some(view.format)),
+                    },
+                ),
+                WriteSource::CombinedImageSampler {
+                    image: ImageSource::Texture { slot: ts, view, .. },
+                    sampler: SamplerSource::Immutable,
+                    ..
+                } => (
+                    RG_BIND_COMBINED,
+                    false,
+                    next(&mut tex),
+                    Source::CombinedFixed {
+                        tex: ts.index,
+                        level: level_of(view.level),
+                        smp: fixed(w.set, w.binding)?.ok_or_else(|| format!("set {} binding {}: no immutable sampler in the layout", w.set, w.binding))?,
+                    },
+                ),
+                WriteSource::Attachment { color_index } => (RG_BIND_ATTACHMENT, false, *color_index, Source::Attachment),
+                WriteSource::Neutral(n) if w.ty == vk::DescriptorType::SAMPLED_IMAGE => {
+                    (RG_BIND_TEXTURE, false, next(&mut tex), Source::Neutral { tex: neutral(n)?, fixed: None, smp: None })
+                }
+                WriteSource::CombinedImageSampler { image: ImageSource::Neutral(n), sampler: SamplerSource::Immutable, .. } => {
+                    let smp = fixed(w.set, w.binding)?
+                        .ok_or_else(|| format!("set {} binding {}: no immutable sampler in the layout", w.set, w.binding))?;
+                    (RG_BIND_COMBINED, false, next(&mut tex), Source::Neutral { tex: neutral(n)?, fixed: Some(smp), smp: None })
+                }
+                WriteSource::CombinedImageSampler {
+                    image: ImageSource::Neutral(n),
+                    sampler: SamplerSource::Slot { slot: ss, compare, integer, opaque_black, .. },
+                    ..
+                } => (
+                    RG_BIND_COMBINED,
+                    false,
+                    next(&mut tex),
+                    Source::Neutral {
+                        tex: neutral(n)?,
+                        fixed: None,
+                        smp: Some((ss.index, (*compare, *integer, *opaque_black, None))),
                     },
                 ),
                 _ => return Err(not_yet()),
@@ -808,11 +1425,31 @@ impl CommandBuffer {
         BlitCommandEncoder { cb: self }
     }
 
+    /// Ends the context's current gallium batch here (a diagnostic: the GMEM check splits batches around a pass).
+    pub fn flush_now(&mut self) {
+        unsafe {
+            let f = rg_flush(self.dev.0.raw);
+            rg_fence_destroy(self.dev.0.raw, f);
+        }
+    }
+
     /// Submits everything recorded on the device's context since the last commit.
     pub fn commit(&mut self) {
         if !self.committed {
             self.fence = unsafe { rg_flush(self.dev.0.raw) };
             self.committed = true;
+        }
+    }
+
+    /// Hands a committed command buffer's work to the kernel now (freedreno otherwise holds it until its fence is first
+    /// asked about). The display takes a frame when WindowServer swaps, right after commit, waiting at most 4 ms for
+    /// the swapping process's drawing to reach the GPU (kernel 0169): a frame still held here was shown before it was
+    /// drawn, a black flicker (WindowServer on relish-metal, 2026-12-11).
+    pub fn submit_now(&mut self) {
+        if !self.fence.is_null() {
+            // timeout 1 ns: flushes freedreno's deferred submits, then one poll (0 returned at once without flushing:
+            // fd_pipe_wait_timeout, so this did nothing before 2026-12-13)
+            let _ = unsafe { rg_fence_wait(self.dev.0.raw, self.fence, 1) };
         }
     }
 
@@ -896,7 +1533,8 @@ struct EncState {
     /// bumped by every bind that can change the plan or the instantiation (not by new setBytes contents)
     gen: u64,
     shape: Option<(u64, BindShape)>,
-    plan: Option<(u64, *const PipelineInner, Rc<PlanEntry>)>,
+    /// the plan for (bind generation, the bound state): the plan and the state (or its variant) it is for
+    plan: Option<(u64, *const PipelineInner, Rc<PlanEntry>, ComputePipelineState)>,
     last: Option<LastDispatch>,
     /// held, so a bound compute state outlives its pipeline while gallium has it bound
     applied_state: Option<Rc<ComputeState>>,
@@ -1097,6 +1735,7 @@ impl ComputeCommandEncoder<'_> {
     fn fail(&mut self, e: Error) {
         if self.cb.error.is_none() {
             eprintln!("relish-metal: dispatch failed: {e}");
+            crate::nmb::note_refusal(&format!("dispatch failed: {e}"));
             self.cb.error = Some(e.to_string());
         }
     }
@@ -1131,6 +1770,24 @@ fn apply_texture_binding(
         let (view, smp) = match source {
             Source::Texture { slot, level } => (Some((texture(*slot)?, *level)), None),
             Source::Combined { tex, level, smp, key } => (Some((texture(*tex)?, *level)), Some(sampler(*smp)?.cso(*key)?)),
+            Source::CombinedFixed { tex, level, smp } => {
+                let t = texture(*tex)?;
+                if applied_tex.len() <= idx {
+                    applied_tex.resize(idx + 1, None);
+                }
+                if applied_tex[idx].as_ref() != Some(&(t.clone(), *level)) {
+                    unsafe { rg_set_texture(dev, b.index, t.0.raw, *level) };
+                    applied_tex[idx] = Some((t, *level));
+                }
+                // the device's own sampler state, never dropped while the device lives: set each time it is not the
+                // last one this slot was given
+                if applied_smp.len() <= idx {
+                    applied_smp.resize(idx + 1, None);
+                }
+                applied_smp[idx] = None;
+                unsafe { rg_set_sampler(dev, b.index, *smp) };
+                return Ok(());
+            }
             Source::Sampler { slot, key } => (None, Some(sampler(*slot)?.cso(*key)?)),
             Source::Image { slot, level } => {
                 let t = texture(*slot)?;
@@ -1141,6 +1798,25 @@ fn apply_texture_binding(
                     unsafe { rg_set_image(dev, b.index, t.0.raw, *level) };
                     applied_img[idx] = Some((t, *level));
                 }
+                return Ok(());
+            }
+            Source::Attachment => return Err("a kernel reads an input attachment".into()),
+            Source::Neutral { tex, fixed, smp } => {
+                unsafe { rg_set_texture(dev, b.index, *tex, -1) };
+                if let Some(s) = fixed {
+                    unsafe { rg_set_sampler(dev, b.index, *s) };
+                } else if let Some((slot, key)) = smp {
+                    let c = sampler(*slot)?.cso(*key)?;
+                    unsafe { rg_set_sampler(dev, b.index, c.raw) };
+                }
+                if applied_tex.len() <= idx {
+                    applied_tex.resize(idx + 1, None);
+                }
+                applied_tex[idx] = None;
+                if applied_smp.len() <= idx {
+                    applied_smp.resize(idx + 1, None);
+                }
+                applied_smp[idx] = None;
                 return Ok(());
             }
             Source::Buffer { .. } => unreachable!(),
@@ -1178,19 +1854,25 @@ impl EncState {
 
         // the plan: memoized per shape, the shape recomputed only after a bind
         let cached = match &self.plan {
-            Some((g, p, e)) if *g == self.gen && std::ptr::eq(*p, Rc::as_ptr(&pso.0)) => Some(e.clone()),
+            Some((g, p, e, v)) if *g == self.gen && std::ptr::eq(*p, Rc::as_ptr(&pso.0)) => Some((e.clone(), v.clone())),
             _ => None,
         };
-        let plan = match cached {
-            Some(e) => e,
+        let (plan, pso) = match cached {
+            Some(c) => c,
             None => {
                 if self.shape.as_ref().map(|s| s.0) != Some(self.gen) {
                     let shape = self.state().shape();
                     self.shape = Some((self.gen, shape));
                 }
-                let entry = pso.plan_for(&self.shape.as_ref().unwrap().1)?;
-                self.plan = Some((self.gen, Rc::as_ptr(&pso.0), entry.clone()));
-                entry
+                let shape = &self.shape.as_ref().unwrap().1;
+                let base = Rc::as_ptr(&pso.0);
+                let pso = match pso.variant_for(shape)? {
+                    Some(v) => v,
+                    None => pso,
+                };
+                let entry = pso.plan_for(shape)?;
+                self.plan = Some((self.gen, base, entry.clone(), pso.clone()));
+                (entry, pso)
             }
         };
 
@@ -1390,6 +2072,13 @@ impl BlitCommandEncoder<'_> {
         }
     }
 
+    /// `generateMipmapsForTexture:`
+    pub fn generate_mipmaps(&mut self, texture: &Texture) {
+        if !unsafe { rg_generate_mipmaps(self.cb.dev.0.raw, texture.0.raw) } {
+            self.fail(format!("cannot generate the mipmaps of a texture of format {}", texture.0.desc.pixel_format));
+        }
+    }
+
     /// `fillBuffer:range:value:`
     pub fn fill_buffer(&mut self, buffer: &Buffer, range: std::ops::Range<u64>, value: u8) {
         if range.start > range.end || range.end > buffer.0.length {
@@ -1404,6 +2093,7 @@ impl BlitCommandEncoder<'_> {
     fn fail(&mut self, e: String) {
         if self.cb.error.is_none() {
             eprintln!("relish-metal: blit failed: {e}");
+            crate::nmb::note_refusal(&format!("blit failed: {e}"));
             self.cb.error = Some(e);
         }
     }
