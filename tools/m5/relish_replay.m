@@ -105,6 +105,51 @@ static id<MTLFunction> function(id<MTLLibrary> lib, id name, NSArray *constants)
    return f;
 }
 
+/* MTLLinkedFunctions from a capture's "vertex_linked"/"fragment_linked": each function by library file and name, with
+ * its specializedName and constants, as the captured process linked it (Core Image's custom_fn pipelines) */
+static MTLLinkedFunctions *linked(id<MTLDevice> dev, NSString *libdir, NSArray *list, NSMutableDictionary *libs)
+{
+   if (![list isKindOfClass:[NSArray class]] || list.count == 0)
+      return nil;
+   NSMutableArray *pub = [NSMutableArray array], *priv = [NSMutableArray array];
+   for (NSDictionary *d in list) {
+      id<MTLLibrary> lib = library(dev, libdir, d[@"library"], libs) ?: library_with(dev, libdir, d[@"function"], libs);
+      if (!lib)
+         continue;
+      MTLFunctionDescriptor *fd = [MTLFunctionDescriptor functionDescriptor];
+      fd.name = d[@"function"];
+      if ([d[@"specialized_name"] isKindOfClass:[NSString class]])
+         fd.specializedName = d[@"specialized_name"];
+      NSArray *constants = d[@"constants"];
+      if ([constants isKindOfClass:[NSArray class]] && constants.count) {
+         MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+         for (NSDictionary *c in constants) {
+            NSData *v = hexData(c[@"hex"]);
+            MTLDataType ty = (MTLDataType)num(c[@"type"]);
+            if ([c[@"name"] isKindOfClass:[NSString class]])
+               [cv setConstantValue:v.bytes type:ty withName:c[@"name"]];
+            else
+               [cv setConstantValue:v.bytes type:ty atIndex:num(c[@"index"])];
+         }
+         fd.constantValues = cv;
+      }
+      NSError *e = nil;
+      id<MTLFunction> f = [lib newFunctionWithDescriptor:fd error:&e];
+      if (!f) {
+         printf("relish-replay: linked function %s: %s\n", [d[@"function"] description].UTF8String,
+                e.localizedDescription.UTF8String ?: "?");
+         continue;
+      }
+      [(num(d[@"private"]) ? priv : pub) addObject:f];
+   }
+   MTLLinkedFunctions *lf = [MTLLinkedFunctions linkedFunctions];
+   lf.functions = pub;
+   lf.privateFunctions = priv;
+   printf("relish-replay: %lu linked functions (%lu private)\n", (unsigned long)(pub.count + priv.count),
+          (unsigned long)priv.count);
+   return lf;
+}
+
 static NSUInteger bytes_per_pixel(NSUInteger format)
 {
    switch (format) {
@@ -145,6 +190,25 @@ static void pixel(NSUInteger format, const uint8_t *p, float out[4])
    case 125: /* RGBA32F */
       memcpy(out, p, 16);
       return;
+   case 25: /* R16F */
+      out[0] = half_to_float(((const uint16_t *)p)[0]), out[1] = out[2] = 0, out[3] = 1;
+      return;
+   case 65: /* RG16F (read as raw bytes before: tiny float differences showed as 255/255, 2026-12-13) */
+      out[0] = half_to_float(((const uint16_t *)p)[0]), out[1] = half_to_float(((const uint16_t *)p)[1]);
+      out[2] = 0, out[3] = 1;
+      return;
+   case 55: /* R32F */
+      memcpy(out, p, 4), out[1] = out[2] = 0, out[3] = 1;
+      return;
+   case 105: /* RG32F */
+      memcpy(out, p, 8), out[2] = 0, out[3] = 1;
+      return;
+   case 10: /* R8 */
+      out[0] = p[0] / 255.f, out[1] = out[2] = 0, out[3] = 1;
+      return;
+   case 30: /* RG8 */
+      out[0] = p[0] / 255.f, out[1] = p[1] / 255.f, out[2] = 0, out[3] = 1;
+      return;
    case 90: { /* RGB10A2 */
       uint32_t v;
       memcpy(&v, p, 4);
@@ -158,6 +222,592 @@ static void pixel(NSUInteger format, const uint8_t *p, float out[4])
    }
 }
 
+/* A captured compute dispatch (pipeline "kind": "compute"), again: the kernel with its constants and linked functions,
+ * every buffer, bytes, texture (as it was just before the dispatch's encoder) and sampler bound, the threadgroup memory,
+ * the same grid. The first texture the capture marks shader-writable is read back as OUT.raw and compared like a draw's
+ * target (Core Image's ci_* kernels, 2026-12-13). Buffers hold what they held after the command buffer: a kernel that
+ * reads a buffer another kernel of the same command buffer wrote reads the later contents. */
+static int replay_compute(id<MTLDevice> dev, NSDictionary *cap, NSString *dir, NSString *libdir, NSString *out,
+                          NSString *compare)
+{
+   NSDictionary *p = cap[@"pipeline"];
+   NSMutableDictionary *libs = [NSMutableDictionary dictionary];
+   id<MTLLibrary> lib = library(dev, libdir, p[@"library"], libs) ?: library_with(dev, libdir, p[@"function"], libs);
+   if (!lib)
+      return 1;
+   MTLFunctionDescriptor *fd = [MTLFunctionDescriptor functionDescriptor];
+   fd.name = p[@"function"];
+   if ([p[@"specialized_name"] isKindOfClass:[NSString class]])
+      fd.specializedName = p[@"specialized_name"];
+   NSArray *constants = p[@"constants"];
+   if ([constants isKindOfClass:[NSArray class]] && constants.count) {
+      MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+      for (NSDictionary *c in constants) {
+         NSData *v = hexData(c[@"hex"]);
+         MTLDataType ty = (MTLDataType)num(c[@"type"]);
+         if ([c[@"name"] isKindOfClass:[NSString class]])
+            [cv setConstantValue:v.bytes type:ty withName:c[@"name"]];
+         else
+            [cv setConstantValue:v.bytes type:ty atIndex:num(c[@"index"])];
+      }
+      fd.constantValues = cv;
+   }
+   NSError *e = nil;
+   id<MTLFunction> f = [lib newFunctionWithDescriptor:fd error:&e];
+   if (!f) {
+      printf("relish-replay: kernel %s: %s\n", [p[@"function"] description].UTF8String, e.localizedDescription.UTF8String ?: "?");
+      return 1;
+   }
+   MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
+   cd.computeFunction = f;
+   MTLLinkedFunctions *lf = linked(dev, libdir, p[@"linked"], libs);
+   if (lf)
+      cd.linkedFunctions = lf;
+   id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithDescriptor:cd options:0 reflection:nil error:&e];
+   if (!pso) {
+      printf("relish-replay: pipeline: %s\n", e.localizedDescription.UTF8String ?: "?");
+      return 1;
+   }
+   id<MTLCommandQueue> q = [dev newCommandQueue];
+   id<MTLCommandBuffer> cb = [q commandBuffer];
+   id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+   [enc setComputePipelineState:pso];
+   NSMutableDictionary *bufs = [NSMutableDictionary dictionary];
+   for (NSDictionary *b in cap[@"buffers"]) {
+      id<MTLBuffer> buf = bufs[b[@"file"]];
+      if (!buf) {
+         NSData *d = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:b[@"file"]]];
+         if (d.length)
+            buf = [dev newBufferWithBytes:d.bytes length:d.length options:MTLResourceStorageModeShared];
+         if (buf)
+            bufs[b[@"file"]] = buf;
+      }
+      if (!buf) {
+         printf("relish-replay: buffer %s missing\n", key(b[@"stage"], b[@"index"]).UTF8String);
+         continue;
+      }
+      [enc setBuffer:buf offset:num(b[@"offset"]) atIndex:num(b[@"index"])];
+   }
+   for (NSDictionary *b in cap[@"bytes"]) {
+      NSData *d = hexData(b[@"hex"]);
+      [enc setBytes:d.bytes length:d.length atIndex:num(b[@"index"])];
+   }
+   id<MTLTexture> target = nil;
+   NSUInteger fmt = 0, w = 0, h = 0, nt = 0;
+   for (NSDictionary *x in cap[@"textures"]) {
+      MTLTextureDescriptor *d = [MTLTextureDescriptor new];
+      d.textureType = (MTLTextureType)num(x[@"type"]);
+      d.pixelFormat = (MTLPixelFormat)num(x[@"format"]);
+      d.width = MAX(1, num(x[@"width"]));
+      d.height = MAX(1, num(x[@"height"]));
+      d.depth = MAX(1, num(x[@"depth"]));
+      d.arrayLength = MAX(1, num(x[@"array_length"]));
+      d.mipmapLevelCount = MAX(1, num(x[@"levels"]));
+      d.sampleCount = MAX(1, num(x[@"samples"]));
+      d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+      id<MTLTexture> tex = [dev newTextureWithDescriptor:d];
+      if (!tex) {
+         printf("relish-replay: texture %s (format %lu %lux%lu) could not be made\n", key(x[@"stage"], x[@"index"]).UTF8String,
+                (unsigned long)d.pixelFormat, (unsigned long)d.width, (unsigned long)d.height);
+         continue;
+      }
+      for (NSDictionary *fl in x[@"files"]) {
+         NSData *data = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:fl[@"file"]]];
+         NSUInteger l = num(fl[@"level"]);
+         NSUInteger tw = MAX(1, d.width >> l), th = MAX(1, d.height >> l);
+         NSUInteger tdp = d.textureType == MTLTextureType3D ? MAX(1, d.depth >> l) : 1;
+         if (data.length)
+            [tex replaceRegion:MTLRegionMake3D(0, 0, 0, tw, th, tdp) mipmapLevel:l slice:num(fl[@"slice"])
+                     withBytes:data.bytes bytesPerRow:num(fl[@"bytes_per_row"]) bytesPerImage:num(fl[@"bytes_per_image"])];
+      }
+      [enc setTexture:tex atIndex:num(x[@"index"])];
+      nt++;
+      if (!target && (num(x[@"usage"]) & MTLTextureUsageShaderWrite)) {
+         target = tex, fmt = d.pixelFormat, w = d.width, h = d.height;
+         printf("relish-replay: kernel output: texture %s, format %lu %lux%lu\n", key(x[@"stage"], x[@"index"]).UTF8String,
+                (unsigned long)fmt, (unsigned long)w, (unsigned long)h);
+      }
+   }
+   for (NSDictionary *x in cap[@"samplers"]) {
+      NSDictionary *sd = x[@"descriptor"];
+      MTLSamplerDescriptor *d = [MTLSamplerDescriptor new];
+      if ([sd isKindOfClass:[NSDictionary class]]) {
+         d.minFilter = (MTLSamplerMinMagFilter)num(sd[@"min_filter"]);
+         d.magFilter = (MTLSamplerMinMagFilter)num(sd[@"mag_filter"]);
+         d.mipFilter = (MTLSamplerMipFilter)num(sd[@"mip_filter"]);
+         d.sAddressMode = (MTLSamplerAddressMode)num(sd[@"s_address"]);
+         d.tAddressMode = (MTLSamplerAddressMode)num(sd[@"t_address"]);
+         d.rAddressMode = (MTLSamplerAddressMode)num(sd[@"r_address"]);
+         d.borderColor = (MTLSamplerBorderColor)num(sd[@"border_color"]);
+         d.normalizedCoordinates = num(sd[@"normalized"]) != 0;
+         d.maxAnisotropy = MAX(1, num(sd[@"max_anisotropy"]));
+         d.compareFunction = (MTLCompareFunction)num(sd[@"compare"]);
+         d.lodAverage = num(sd[@"lod_average"]) != 0;
+         d.lodMinClamp = (float)dnum(sd[@"lod_min"]);
+         d.lodMaxClamp = (float)dnum(sd[@"lod_max"]);
+      }
+      [enc setSamplerState:[dev newSamplerStateWithDescriptor:d] atIndex:num(x[@"index"])];
+   }
+   for (NSDictionary *t in cap[@"threadgroup_memory"])
+      [enc setThreadgroupMemoryLength:num(t[@"length"]) atIndex:num(t[@"index"])];
+   NSDictionary *dr = cap[@"draw"];
+   NSArray *g = dr[@"grid"], *pg = dr[@"per_group"];
+   MTLSize grid = MTLSizeMake(num(g[0]), num(g[1]), num(g[2])), per = MTLSizeMake(num(pg[0]), num(pg[1]), num(pg[2]));
+   if ([dr[@"threads"] boolValue])
+      [enc dispatchThreads:grid threadsPerThreadgroup:per];
+   else
+      [enc dispatchThreadgroups:grid threadsPerThreadgroup:per];
+   [enc endEncoding];
+   if (!target) {
+      [cb commit];
+      [cb waitUntilCompleted];
+      printf("relish-replay: the kernel writes no texture the capture marks writable (buffers only): nothing compared\n");
+      return 0;
+   }
+   NSUInteger bpp = bytes_per_pixel(fmt);
+   id<MTLBuffer> back = [dev newBufferWithLength:w * h * bpp options:MTLResourceStorageModeShared];
+   id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+   [blit copyFromTexture:target sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
+                toBuffer:back destinationOffset:0 destinationBytesPerRow:w * bpp destinationBytesPerImage:w * h * bpp];
+   [blit endEncoding];
+   [cb commit];
+   [cb waitUntilCompleted];
+   if (cb.status == MTLCommandBufferStatusError)
+      printf("relish-replay: command buffer error: %s\n", cb.error.localizedDescription.UTF8String ?: "?");
+   const uint8_t *px = back.contents;
+   [[NSData dataWithBytes:px length:w * h * bpp] writeToFile:[out stringByAppendingString:@".raw"] atomically:NO];
+   double sum[4] = {0, 0, 0, 0};
+   for (NSUInteger i = 0; i < w * h; i++) {
+      float c[4];
+      pixel(fmt, px + i * bpp, c);
+      for (int k = 0; k < 4; k++)
+         sum[k] += isnan(c[k]) ? 0 : c[k];
+   }
+   double n = (double)(w * h);
+   printf("relish-replay: %lux%lu format %lu, %lu textures bound (compute %s, grid %lux%lux%lu): mean %.3f %.3f %.3f %.3f -> %s.raw\n",
+          (unsigned long)w, (unsigned long)h, (unsigned long)fmt, (unsigned long)nt, [p[@"function"] description].UTF8String,
+          (unsigned long)grid.width, (unsigned long)grid.height, (unsigned long)grid.depth, sum[0] / n, sum[1] / n, sum[2] / n,
+          sum[3] / n, out.UTF8String);
+   if (compare) {
+      NSData *other = [NSData dataWithContentsOfFile:compare];
+      if (other.length != w * h * bpp) {
+         printf("relish-replay: compare: %s is %lu bytes, not %lu\n", compare.UTF8String, (unsigned long)other.length,
+                (unsigned long)(w * h * bpp));
+      } else {
+         const uint8_t *qq = other.bytes;
+         NSUInteger diff = 0, big = 0, firstRow = (NSUInteger)-1, lastRow = 0;
+         float worst = 0;
+         for (NSUInteger i = 0; i < w * h; i++) {
+            float a[4], b[4], dd = 0;
+            pixel(fmt, px + i * bpp, a);
+            pixel(fmt, qq + i * bpp, b);
+            for (int k = 0; k < 4; k++)
+               dd = fmaxf(dd, fabsf((isnan(a[k]) ? 0 : a[k]) - (isnan(b[k]) ? 0 : b[k])));
+            if (dd > 1.5f / 255) {
+               diff++;
+               firstRow = MIN(firstRow, i / w), lastRow = MAX(lastRow, i / w);
+            }
+            if (dd > 0.1f)
+               big++;
+            worst = fmaxf(worst, dd);
+         }
+         printf("relish-replay: compare: %s: %lu of %lu pixels differ (%lu by more than 10%%, worst %.0f/255)", diff ? "DIFFER" : "MATCH",
+                (unsigned long)diff, (unsigned long)(w * h), (unsigned long)big, worst * 255);
+         if (diff)
+            printf(", rows %lu..%lu", (unsigned long)firstRow, (unsigned long)lastRow);
+         printf("\n");
+      }
+   }
+   return 0;
+}
+
+/* A capture's render pipeline (the "pipeline" object): functions, constants, linked functions, colors, depth,
+ * samples, topology, vertex descriptor; nil (and why) when it cannot be made. */
+static id<MTLRenderPipelineState> make_pipeline(id<MTLDevice> dev, NSString *libdir, NSDictionary *p, NSMutableDictionary *libs)
+{
+   id<MTLLibrary> vl = library(dev, libdir, p[@"library"], libs) ?: library_with(dev, libdir, p[@"vertex"], libs);
+   id<MTLLibrary> fl = library(dev, libdir, p[@"fragment_library"], libs) ?: library_with(dev, libdir, p[@"fragment"], libs);
+   id<MTLFunction> vf = function(vl, p[@"vertex"], p[@"vertex_constants"]);
+   id<MTLFunction> ff = function(fl, p[@"fragment"], p[@"fragment_constants"]);
+   if (!vf) {
+      printf("relish-replay: no vertex function %s\n", [p[@"vertex"] description].UTF8String);
+      return nil;
+   }
+   MTLRenderPipelineDescriptor *rd = [MTLRenderPipelineDescriptor new];
+   rd.vertexFunction = vf;
+   rd.fragmentFunction = ff;
+   MTLLinkedFunctions *vlf = linked(dev, libdir, p[@"vertex_linked"], libs);
+   MTLLinkedFunctions *flf = linked(dev, libdir, p[@"fragment_linked"], libs);
+   if (vlf)
+      rd.vertexLinkedFunctions = vlf;
+   if (flf)
+      rd.fragmentLinkedFunctions = flf;
+   for (NSDictionary *c in p[@"colors"]) {
+      MTLRenderPipelineColorAttachmentDescriptor *a = rd.colorAttachments[num(c[@"index"])];
+      a.pixelFormat = (MTLPixelFormat)num(c[@"format"]);
+      a.writeMask = (MTLColorWriteMask)num(c[@"write_mask"]);
+      a.blendingEnabled = num(c[@"blending"]) != 0;
+      a.sourceRGBBlendFactor = (MTLBlendFactor)num(c[@"src_rgb"]);
+      a.destinationRGBBlendFactor = (MTLBlendFactor)num(c[@"dst_rgb"]);
+      a.rgbBlendOperation = (MTLBlendOperation)num(c[@"rgb_op"]);
+      a.sourceAlphaBlendFactor = (MTLBlendFactor)num(c[@"src_a"]);
+      a.destinationAlphaBlendFactor = (MTLBlendFactor)num(c[@"dst_a"]);
+      a.alphaBlendOperation = (MTLBlendOperation)num(c[@"a_op"]);
+   }
+   rd.depthAttachmentPixelFormat = (MTLPixelFormat)num(p[@"depth_format"]);
+   rd.stencilAttachmentPixelFormat = (MTLPixelFormat)num(p[@"stencil_format"]);
+   rd.rasterSampleCount = MAX(1, num(p[@"samples"]));
+   rd.inputPrimitiveTopology = (MTLPrimitiveTopologyClass)num(p[@"topology"]);
+   if (num(p[@"vertex_inputs"])) {
+      MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
+      for (NSDictionary *a in p[@"attributes"]) {
+         MTLVertexAttributeDescriptor *x = vd.attributes[num(a[@"index"])];
+         x.format = (MTLVertexFormat)num(a[@"format"]);
+         x.offset = num(a[@"offset"]);
+         x.bufferIndex = num(a[@"buffer"]);
+      }
+      for (NSDictionary *l in p[@"layouts"]) {
+         MTLVertexBufferLayoutDescriptor *x = vd.layouts[num(l[@"index"])];
+         x.stride = num(l[@"stride"]);
+         x.stepFunction = (MTLVertexStepFunction)num(l[@"step_function"]);
+         x.stepRate = MAX(1, num(l[@"step_rate"]));
+      }
+      rd.vertexDescriptor = vd;
+   }
+   NSError *e = nil;
+   id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:rd error:&e];
+   if (!pso)
+      printf("relish-replay: pipeline %s: %s\n", [p[@"fragment"] description].UTF8String, e.localizedDescription.UTF8String ?: "?");
+   return pso;
+}
+
+/* A capture's texture (an object with "id", "type", "format", ... "files"), made once per id and filled from its files. */
+static id<MTLTexture> make_texture(id<MTLDevice> dev, NSString *dir, NSDictionary *x, MTLTextureUsage usage, NSMutableDictionary *cache)
+{
+   NSNumber *tid = x[@"id"];
+   if (tid && cache[tid])
+      return cache[tid];
+   MTLTextureDescriptor *d = [MTLTextureDescriptor new];
+   d.textureType = (MTLTextureType)num(x[@"type"]);
+   d.pixelFormat = (MTLPixelFormat)num(x[@"format"]);
+   d.width = MAX(1, num(x[@"width"]));
+   d.height = MAX(1, num(x[@"height"]));
+   d.depth = MAX(1, num(x[@"depth"]));
+   d.arrayLength = MAX(1, num(x[@"array_length"]));
+   d.mipmapLevelCount = MAX(1, num(x[@"levels"]));
+   d.sampleCount = MAX(1, num(x[@"samples"]));
+   d.usage = usage;
+   id<MTLTexture> tex = [dev newTextureWithDescriptor:d];
+   if (!tex) {
+      printf("relish-replay: texture %s (format %lu %lux%lu) could not be made\n", [tid description].UTF8String,
+             (unsigned long)d.pixelFormat, (unsigned long)d.width, (unsigned long)d.height);
+      return nil;
+   }
+   for (NSDictionary *f in x[@"files"]) {
+      NSData *data = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:f[@"file"]]];
+      NSUInteger l = num(f[@"level"]);
+      NSUInteger tw = MAX(1, d.width >> l), th = MAX(1, d.height >> l);
+      NSUInteger tdp = d.textureType == MTLTextureType3D ? MAX(1, d.depth >> l) : 1;
+      if (data.length)
+         [tex replaceRegion:MTLRegionMake3D(0, 0, 0, tw, th, tdp) mipmapLevel:l slice:num(f[@"slice"])
+                  withBytes:data.bytes bytesPerRow:num(f[@"bytes_per_row"]) bytesPerImage:num(f[@"bytes_per_image"])];
+   }
+   if (tid)
+      cache[tid] = tex;
+   return tex;
+}
+
+/* A whole-pass capture (capture filter "pass:NAME"): every color attachment as it was before the pass (its contents,
+ * load action and clear color), every draw in order with its own pipeline, bindings and state; each color attachment
+ * written as OUT-cN.raw (and color 0 as OUT.raw) and, with --compare OTHER.raw, compared with OTHER-cN.raw. A depth or
+ * stencil attachment the pipelines declare gets a cleared texture of its own. */
+/* --draws N: a whole-pass replay draws only the pass's first N draws (to find the draw a difference starts at) */
+static NSUInteger g_max_draws = NSUIntegerMax;
+
+/* per channel minimum, maximum and sum of a picture, for the whole-pass compare */
+static void channel_stats(const char *who, NSUInteger fmt, const uint8_t *px, NSUInteger n, NSUInteger bpp)
+{
+   double lo[4] = {INFINITY, INFINITY, INFINITY, INFINITY}, hi[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY}, sum[4] = {0};
+   NSUInteger nz[4] = {0};
+   for (NSUInteger i = 0; i < n; i++) {
+      float c[4];
+      pixel(fmt, px + i * bpp, c);
+      for (int j = 0; j < 4; j++) {
+         if (isnan(c[j]) || isinf(c[j]))
+            continue;
+         lo[j] = fmin(lo[j], c[j]), hi[j] = fmax(hi[j], c[j]), sum[j] += c[j];
+         if (c[j] != 0)
+            nz[j]++;
+      }
+   }
+   printf("relish-replay:    %-6s", who);
+   for (int j = 0; j < 4; j++)
+      printf(" %c[%.4g..%.4g sum %.4g nonzero %lu]", "rgba"[j], lo[j], hi[j], sum[j], (unsigned long)nz[j]);
+   printf("\n");
+}
+
+static int replay_pass(id<MTLDevice> dev, NSDictionary *cap, NSString *dir, NSString *libdir, NSString *out, NSString *compare)
+{
+   NSDictionary *pd = cap[@"pass"];
+   NSArray *atts = pd[@"attachments"], *draws = pd[@"draws"];
+   NSMutableDictionary *libs = [NSMutableDictionary dictionary], *texs = [NSMutableDictionary dictionary];
+   NSMutableDictionary *psos = [NSMutableDictionary dictionary], *bufs = [NSMutableDictionary dictionary];
+   MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+   NSUInteger w = 0, h = 0;
+   NSMutableArray *targets = [NSMutableArray array];
+   for (NSDictionary *a in atts) {
+      id<MTLTexture> t = make_texture(dev, dir, a[@"texture"],
+                                      MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, texs);
+      if (!t)
+         return 1;
+      NSUInteger i = num(a[@"index"]), l = num(a[@"level"]);
+      pass.colorAttachments[i].texture = t;
+      pass.colorAttachments[i].level = l;
+      pass.colorAttachments[i].slice = num(a[@"slice"]);
+      NSString *load = a[@"load"];
+      pass.colorAttachments[i].loadAction = [load isEqual:@"Load"] ? MTLLoadActionLoad
+                                            : [load isEqual:@"Clear"] ? MTLLoadActionClear : MTLLoadActionDontCare;
+      NSArray *cc = a[@"clear"];
+      pass.colorAttachments[i].clearColor = MTLClearColorMake(dnum(cc[0]), dnum(cc[1]), dnum(cc[2]), dnum(cc[3]));
+      pass.colorAttachments[i].storeAction = MTLStoreActionStore;
+      if (!w)
+         w = MAX(1, t.width >> l), h = MAX(1, t.height >> l);
+      [targets addObject:@[@(i), t, @(l), @(num(a[@"slice"]))]];
+   }
+   /* depth/stencil from the first pipeline that declares one */
+   for (NSDictionary *dr in draws) {
+      NSDictionary *p = dr[@"pipeline"];
+      NSUInteger df = num(p[@"depth_format"]), sf = num(p[@"stencil_format"]);
+      if (!df && !sf)
+         continue;
+      MTLTextureDescriptor *zd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)(df ? df : sf)
+                                                                                   width:w height:h mipmapped:NO];
+      zd.usage = MTLTextureUsageRenderTarget;
+      zd.storageMode = MTLStorageModePrivate;
+      id<MTLTexture> z = [dev newTextureWithDescriptor:zd];
+      if (df) {
+         pass.depthAttachment.texture = z;
+         pass.depthAttachment.loadAction = MTLLoadActionClear;
+         pass.depthAttachment.clearDepth = 1.0;
+      }
+      if (sf) {
+         pass.stencilAttachment.texture = z;
+         pass.stencilAttachment.loadAction = MTLLoadActionClear;
+      }
+      break;
+   }
+   id<MTLCommandQueue> q = [dev newCommandQueue];
+   id<MTLCommandBuffer> cb = [q commandBuffer];
+   id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
+   NSUInteger drawn = 0;
+   for (NSDictionary *dr in draws) {
+      if (drawn >= g_max_draws)
+         break;
+      NSDictionary *p = dr[@"pipeline"];
+      NSData *pk = [NSJSONSerialization dataWithJSONObject:p options:NSJSONWritingSortedKeys error:nil];
+      id<MTLRenderPipelineState> pso = psos[pk];
+      if (!pso) {
+         pso = make_pipeline(dev, libdir, p, libs);
+         if (!pso)
+            continue;
+         psos[pk] = pso;
+      }
+      [enc setRenderPipelineState:pso];
+      NSArray *v = dr[@"viewport"];
+      if ([v isKindOfClass:[NSArray class]] && v.count == 6)
+         [enc setViewport:(MTLViewport){dnum(v[0]), dnum(v[1]), dnum(v[2]), dnum(v[3]), dnum(v[4]), dnum(v[5])}];
+      NSArray *sc = dr[@"scissor"];
+      if ([sc isKindOfClass:[NSArray class]] && sc.count == 4) {
+         NSUInteger x = MIN(num(sc[0]), w - 1), y = MIN(num(sc[1]), h - 1);
+         [enc setScissorRect:(MTLScissorRect){x, y, MIN(num(sc[2]), w - x), MIN(num(sc[3]), h - y)}];
+      } else {
+         [enc setScissorRect:(MTLScissorRect){0, 0, w, h}];
+      }
+      NSDictionary *r = dr[@"raster"];
+      if ([r isKindOfClass:[NSDictionary class]]) {
+         [enc setCullMode:(MTLCullMode)num(r[@"cull"])];
+         [enc setFrontFacingWinding:(MTLWinding)num(r[@"winding"])];
+         [enc setTriangleFillMode:[r[@"lines"] boolValue] ? MTLTriangleFillModeLines : MTLTriangleFillModeFill];
+      }
+      NSArray *bc = dr[@"blend_color"];
+      if ([bc isKindOfClass:[NSArray class]] && bc.count == 4)
+         [enc setBlendColorRed:dnum(bc[0]) green:dnum(bc[1]) blue:dnum(bc[2]) alpha:dnum(bc[3])];
+      for (NSDictionary *b in dr[@"buffers"]) {
+         id<MTLBuffer> buf = bufs[b[@"file"]];
+         if (!buf) {
+            NSData *d = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:b[@"file"]]];
+            if (d.length)
+               buf = [dev newBufferWithBytes:d.bytes length:d.length options:MTLResourceStorageModeShared];
+            if (buf)
+               bufs[b[@"file"]] = buf;
+         }
+         if (!buf)
+            continue;
+         if (num(b[@"stage"]) == 1)
+            [enc setVertexBuffer:buf offset:num(b[@"offset"]) atIndex:num(b[@"index"])];
+         else
+            [enc setFragmentBuffer:buf offset:num(b[@"offset"]) atIndex:num(b[@"index"])];
+      }
+      for (NSDictionary *b in dr[@"bytes"]) {
+         NSData *d = hexData(b[@"hex"]);
+         if (num(b[@"stage"]) == 1)
+            [enc setVertexBytes:d.bytes length:d.length atIndex:num(b[@"index"])];
+         else
+            [enc setFragmentBytes:d.bytes length:d.length atIndex:num(b[@"index"])];
+      }
+      for (NSDictionary *x in dr[@"textures"]) {
+         id<MTLTexture> t = make_texture(dev, dir, x, MTLTextureUsageShaderRead, texs);
+         if (!t)
+            continue;
+         if (num(x[@"stage"]) == 1)
+            [enc setVertexTexture:t atIndex:num(x[@"index"])];
+         else
+            [enc setFragmentTexture:t atIndex:num(x[@"index"])];
+      }
+      for (NSDictionary *x in dr[@"samplers"]) {
+         NSDictionary *sd = x[@"descriptor"];
+         MTLSamplerDescriptor *d = [MTLSamplerDescriptor new];
+         if ([sd isKindOfClass:[NSDictionary class]]) {
+            d.minFilter = (MTLSamplerMinMagFilter)num(sd[@"min_filter"]);
+            d.magFilter = (MTLSamplerMinMagFilter)num(sd[@"mag_filter"]);
+            d.mipFilter = (MTLSamplerMipFilter)num(sd[@"mip_filter"]);
+            d.sAddressMode = (MTLSamplerAddressMode)num(sd[@"s_address"]);
+            d.tAddressMode = (MTLSamplerAddressMode)num(sd[@"t_address"]);
+            d.rAddressMode = (MTLSamplerAddressMode)num(sd[@"r_address"]);
+            d.borderColor = (MTLSamplerBorderColor)num(sd[@"border_color"]);
+            d.normalizedCoordinates = num(sd[@"normalized"]) != 0;
+            d.maxAnisotropy = MAX(1, num(sd[@"max_anisotropy"]));
+            d.compareFunction = (MTLCompareFunction)num(sd[@"compare"]);
+            d.lodAverage = num(sd[@"lod_average"]) != 0;
+            d.lodMinClamp = (float)dnum(sd[@"lod_min"]);
+            d.lodMaxClamp = (float)dnum(sd[@"lod_max"]);
+         }
+         id<MTLSamplerState> smp = [dev newSamplerStateWithDescriptor:d];
+         if (num(x[@"stage"]) == 1)
+            [enc setVertexSamplerState:smp atIndex:num(x[@"index"])];
+         else
+            [enc setFragmentSamplerState:smp atIndex:num(x[@"index"])];
+      }
+      NSDictionary *dd = dr[@"draw"];
+      if ([dd[@"kind"] isEqual:@"indexed"]) {
+         id<MTLBuffer> ib = bufs[dd[@"index_file"]];
+         if (!ib) {
+            NSData *d = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:dd[@"index_file"]]];
+            if (d.length)
+               ib = [dev newBufferWithBytes:d.bytes length:d.length options:MTLResourceStorageModeShared];
+            if (ib)
+               bufs[dd[@"index_file"]] = ib;
+         }
+         if (!ib)
+            continue;
+         [enc drawIndexedPrimitives:(MTLPrimitiveType)num(dd[@"primitive"]) indexCount:num(dd[@"count"])
+                          indexType:(MTLIndexType)num(dd[@"index_type"]) indexBuffer:ib
+                  indexBufferOffset:num(dd[@"index_offset"]) instanceCount:MAX(1, num(dd[@"instances"]))
+                         baseVertex:[dd[@"base_vertex"] integerValue] baseInstance:num(dd[@"base_instance"])];
+      } else if ([dd[@"kind"] isEqual:@"draw"]) {
+         [enc drawPrimitives:(MTLPrimitiveType)num(dd[@"primitive"]) vertexStart:num(dd[@"start"])
+                 vertexCount:num(dd[@"count"]) instanceCount:MAX(1, num(dd[@"instances"]))
+                baseInstance:num(dd[@"base_instance"])];
+      } else {
+         continue;
+      }
+      drawn++;
+   }
+   [enc endEncoding];
+   NSMutableArray *backs = [NSMutableArray array];
+   id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+   for (NSArray *tg in targets) {
+      id<MTLTexture> t = tg[1];
+      NSUInteger l = [tg[2] unsignedIntegerValue], tw = MAX(1, t.width >> l), th = MAX(1, t.height >> l);
+      NSUInteger bpp = bytes_per_pixel(t.pixelFormat);
+      id<MTLBuffer> back = [dev newBufferWithLength:tw * th * bpp options:MTLResourceStorageModeShared];
+      [blit copyFromTexture:t sourceSlice:[tg[3] unsignedIntegerValue] sourceLevel:l sourceOrigin:MTLOriginMake(0, 0, 0)
+                 sourceSize:MTLSizeMake(tw, th, 1) toBuffer:back destinationOffset:0 destinationBytesPerRow:tw * bpp
+     destinationBytesPerImage:tw * th * bpp];
+      [backs addObject:back];
+   }
+   [blit endEncoding];
+   [cb commit];
+   [cb waitUntilCompleted];
+   if (cb.status == MTLCommandBufferStatusError)
+      printf("relish-replay: command buffer error: %s\n", cb.error.localizedDescription.UTF8String ?: "?");
+   printf("relish-replay: pass of %lu draws (%lu drawn), %lu color attachments, %lux%lu\n", (unsigned long)draws.count,
+          (unsigned long)drawn, (unsigned long)targets.count, (unsigned long)w, (unsigned long)h);
+   NSString *base = [compare hasSuffix:@".raw"] ? [compare substringToIndex:compare.length - 4] : compare;
+   NSUInteger totalDiff = 0;
+   for (NSUInteger k = 0; k < targets.count; k++) {
+      NSArray *tg = targets[k];
+      id<MTLTexture> t = tg[1];
+      NSUInteger idx = [tg[0] unsignedIntegerValue], l = [tg[2] unsignedIntegerValue];
+      NSUInteger tw = MAX(1, t.width >> l), th = MAX(1, t.height >> l), fmt = t.pixelFormat, bpp = bytes_per_pixel(fmt);
+      const uint8_t *px = [backs[k] contents];
+      NSData *mine = [NSData dataWithBytes:px length:tw * th * bpp];
+      [mine writeToFile:[out stringByAppendingFormat:@"-c%lu.raw", (unsigned long)idx] atomically:NO];
+      if (idx == 0)
+         [mine writeToFile:[out stringByAppendingString:@".raw"] atomically:NO];
+      NSUInteger nans = 0;
+      for (NSUInteger i = 0; i < tw * th; i++) {
+         float c[4];
+         pixel(fmt, px + i * bpp, c);
+         for (int j = 0; j < 4; j++)
+            if (isnan(c[j]) || isinf(c[j]))
+               nans++;
+      }
+      printf("relish-replay: c%lu %lux%lu format %lu: nan/inf %lu", (unsigned long)idx, (unsigned long)tw, (unsigned long)th,
+             (unsigned long)fmt, (unsigned long)nans);
+      if (base) {
+         NSData *other = [NSData dataWithContentsOfFile:[base stringByAppendingFormat:@"-c%lu.raw", (unsigned long)idx]];
+         if (other.length == mine.length) {
+            const uint8_t *qq = other.bytes;
+            NSUInteger diff = 0, big = 0, firstRow = (NSUInteger)-1, lastRow = 0;
+            float worst = 0;
+            for (NSUInteger i = 0; i < tw * th; i++) {
+               float a2[4], b2[4], dd = 0;
+               pixel(fmt, px + i * bpp, a2);
+               pixel(fmt, qq + i * bpp, b2);
+               for (int j = 0; j < 4; j++) {
+                  bool an = isnan(a2[j]) || isinf(a2[j]), bn = isnan(b2[j]) || isinf(b2[j]);
+                  float x = an != bn ? 1.0f : (an ? 0 : fabsf(a2[j] - b2[j]));
+                  dd = fmaxf(dd, x);
+               }
+               if (dd > 1.5f / 255) {
+                  diff++;
+                  firstRow = MIN(firstRow, i / tw), lastRow = MAX(lastRow, i / tw);
+               }
+               if (dd > 0.1f)
+                  big++;
+               worst = fmaxf(worst, dd);
+            }
+            totalDiff += diff;
+            printf(", compare: %s: %lu of %lu pixels differ (%lu by more than 10%%, worst %.0f/255)", diff ? "DIFFER" : "MATCH",
+                   (unsigned long)diff, (unsigned long)(tw * th), (unsigned long)big, worst * 255);
+            if (diff)
+               printf(", rows %lu..%lu", (unsigned long)firstRow, (unsigned long)lastRow);
+            printf("\n");
+            channel_stats("this", fmt, px, tw * th, bpp);
+            channel_stats("other", fmt, qq, tw * th, bpp);
+            for (NSUInteger i = 0, shown = 0; i < tw * th && shown < 6; i++) {
+               float a2[4], b2[4];
+               pixel(fmt, px + i * bpp, a2);
+               pixel(fmt, qq + i * bpp, b2);
+               if (memcmp(px + i * bpp, qq + i * bpp, bpp)) {
+                  printf("relish-replay:    (%lu,%lu) this %g %g %g %g | other %g %g %g %g\n", (unsigned long)(i % tw),
+                         (unsigned long)(i / tw), a2[0], a2[1], a2[2], a2[3], b2[0], b2[1], b2[2], b2[3]);
+                  shown++;
+               }
+            }
+            continue;
+         } else {
+            printf(", compare: no %s-c%lu.raw of %lu bytes", base.UTF8String, (unsigned long)idx, (unsigned long)mine.length);
+         }
+      }
+      printf("\n");
+   }
+   if (base)
+      printf("relish-replay: compare: %s (whole pass)\n", totalDiff ? "DIFFER" : "MATCH");
+   return 0;
+}
+
 int main(int argc, char **argv)
 {
    @autoreleasepool {
@@ -165,7 +815,7 @@ int main(int argc, char **argv)
       if (argc < 4) {
          fprintf(stderr, "usage: [RELISH_METAL=1|0] relish-replay CAPTURE_DIR LIB_DIR OUT [--clear R,G,B,A] "
                          "[--no-texture S:I] [--no-buffer S:I] [--zero-buffer S:I] [--full-scissor] [--as-bgra S:I] [--nearest] "
-                         "[--halve-texture S:I] [--repeat N] [--gpu-check] [--load-pattern] [--linear-target] [--compare OTHER.raw]\n");
+                         "[--halve-texture S:I] [--repeat N] [--draws N] [--gpu-check] [--load-pattern] [--linear-target] [--compare OTHER.raw]\n");
          return 2;
       }
       NSString *dir = @(argv[1]), *libdir = @(argv[2]), *out = @(argv[3]);
@@ -202,6 +852,8 @@ int main(int argc, char **argv)
             [asBgra addObject:@(argv[++i])];
          else if (!strcmp(argv[i], "--full-scissor"))
             fullScissor = true;
+         else if (!strcmp(argv[i], "--draws") && i + 1 < argc)
+            g_max_draws = (NSUInteger)atol(argv[++i]);
       }
 
       NSData *json = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:@"capture.json"]];
@@ -221,6 +873,10 @@ int main(int argc, char **argv)
 
       /* the pipeline */
       NSDictionary *p = cap[@"pipeline"];
+      if ([p[@"kind"] isEqual:@"compute"])
+         return replay_compute(dev, cap, dir, libdir, out, compare);
+      if ([cap[@"pass"] isKindOfClass:[NSDictionary class]])
+         return replay_pass(dev, cap, dir, libdir, out, compare);
       NSMutableDictionary *libs = [NSMutableDictionary dictionary];
       id<MTLLibrary> vl = library(dev, libdir, p[@"library"], libs) ?: library_with(dev, libdir, p[@"vertex"], libs);
       id<MTLLibrary> fl = library(dev, libdir, p[@"fragment_library"], libs) ?: library_with(dev, libdir, p[@"fragment"], libs);
@@ -233,6 +889,12 @@ int main(int argc, char **argv)
       MTLRenderPipelineDescriptor *rd = [MTLRenderPipelineDescriptor new];
       rd.vertexFunction = vf;
       rd.fragmentFunction = ff;
+      MTLLinkedFunctions *vlf = linked(dev, libdir, p[@"vertex_linked"], libs);
+      MTLLinkedFunctions *flf = linked(dev, libdir, p[@"fragment_linked"], libs);
+      if (vlf)
+         rd.vertexLinkedFunctions = vlf;
+      if (flf)
+         rd.fragmentLinkedFunctions = flf;
       for (NSDictionary *c in p[@"colors"]) {
          MTLRenderPipelineColorAttachmentDescriptor *a = rd.colorAttachments[num(c[@"index"])];
          a.pixelFormat = (MTLPixelFormat)num(c[@"format"]);
@@ -643,9 +1305,13 @@ int main(int argc, char **argv)
                          dataUsingEncoding:NSASCIIStringEncoding]];
       NSUInteger changed = 0, black = 0, transparent = 0;
       double sum[4] = {0, 0, 0, 0};
+      NSUInteger nans = 0;
       for (NSUInteger i = 0; i < w * h; i++) {
          float c[4];
          pixel(fmt, px + i * bpp, c);
+         for (int k = 0; k < 4; k++)
+            if (isnan(c[k]) || isinf(c[k]))
+               nans++;
          uint8_t rgb[3];
          for (int k = 0; k < 3; k++) {
             float x = isnan(c[k]) ? 0 : fminf(fmaxf(c[k], 0), 1);
@@ -665,9 +1331,10 @@ int main(int argc, char **argv)
       [ppm writeToFile:[out stringByAppendingString:@".ppm"] atomically:NO];
       double n = (double)(w * h);
       printf("relish-replay: %lux%lu format %lu, %lu textures bound: changed %.1f%%, black %.1f%%, alpha 0 %.1f%%, "
-             "mean %.3f %.3f %.3f %.3f -> %s.ppm\n",
+             "nan/inf %lu, mean %.3f %.3f %.3f %.3f -> %s.ppm\n",
              (unsigned long)w, (unsigned long)h, (unsigned long)fmt, (unsigned long)nt, 100 * changed / n,
-             100 * black / n, 100 * transparent / n, sum[0] / n, sum[1] / n, sum[2] / n, sum[3] / n, out.UTF8String);
+             100 * black / n, 100 * transparent / n, (unsigned long)nans, sum[0] / n, sum[1] / n, sum[2] / n, sum[3] / n,
+             out.UTF8String);
 
       /* --compare: this draw's picture against another run's OUT.raw (the other driver's), as 0..255 per channel */
       if (compare) {

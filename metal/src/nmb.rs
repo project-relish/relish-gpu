@@ -82,6 +82,10 @@ fn big() -> MutexGuard<'static, ()> {
 /// second, so one boot can try several things (touch / rm the file and watch the screen). A change is noted.
 pub(crate) fn runtime_flag(name: &'static str) -> bool {
     static FLAGS: Mutex<Vec<(&'static str, Instant, bool)>> = Mutex::new(Vec::new());
+    // the clock is read every 64th call only: a clock read is a trap into the kernel on the phone, and these are
+    // asked per draw and per commit (1% of backboardd in an iOS profile, 2026-12-13)
+    static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let look = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 64 == 0;
     let mut flags = FLAGS.lock().unwrap_or_else(|e| e.into_inner());
     let i = match flags.iter().position(|f| f.0 == name) {
         Some(i) => i,
@@ -94,7 +98,7 @@ pub(crate) fn runtime_flag(name: &'static str) -> bool {
             return on;
         }
     };
-    if flags[i].1.elapsed().as_millis() >= 1000 {
+    if look && flags[i].1.elapsed().as_millis() >= 1000 {
         let on = std::path::Path::new(&format!("/var/local/relish-nmb-{name}")).exists();
         if on != flags[i].2 {
             note(&format!("switch {name}: {}", if on { "on" } else { "off" }));
@@ -106,7 +110,8 @@ pub(crate) fn runtime_flag(name: &'static str) -> bool {
 
 /// /var/local/relish-nmb-sysmem-where (a test): which render passes go to memory directly instead of GMEM tiles, by
 /// the file's text: fb (targets 1920x1080 or larger), notfb, load (color 0 loaded), noload, buffer (color 0 a texture
-/// over a buffer), nobuffer, odd (height not a multiple of 4), even, all. Read at most once a second; None without it.
+/// over a buffer), nobuffer, odd (height not a multiple of 4), even, mrt (more than one color attachment: RenderBox's
+/// programmable-blending passes), nomrt, all; "MODE@NAME" applies it in the process named NAME alone. Read at most once a second; None without it.
 pub(crate) fn sysmem_where() -> Option<String> {
     static WHERE: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
     let mut w = WHERE.lock().unwrap_or_else(|e| e.into_inner());
@@ -115,7 +120,19 @@ pub(crate) fn sysmem_where() -> Option<String> {
             return v.clone();
         }
     }
-    let v = std::fs::read_to_string("/var/local/relish-nmb-sysmem-where").ok().map(|s| s.trim().to_string());
+    // "MODE@NAME": MODE in the process named NAME only, every other process as without the file (2026-12-13)
+    let v = std::fs::read_to_string("/var/local/relish-nmb-sysmem-where").ok().map(|s| s.trim().to_string()).and_then(|s| {
+        match s.split_once('@') {
+            Some((mode, who)) => {
+                unsafe extern "C" {
+                    fn getprogname() -> *const c_char;
+                }
+                let me = unsafe { CStr::from_ptr(getprogname()) }.to_string_lossy().to_string();
+                (me == who.trim()).then(|| mode.trim().to_string())
+            }
+            None => Some(s),
+        }
+    });
     if w.as_ref().map(|(_, old)| old != &v).unwrap_or(v.is_some()) {
         note(&format!("switch sysmem-where: {}", v.as_deref().unwrap_or("off")));
     }
@@ -188,6 +205,24 @@ pub(crate) fn slow_note(line: &str) {
 pub(crate) fn debug_clock() -> Option<Instant> {
     debug().then(Instant::now)
 }
+/// A clock for the compile notes: read when debug or the frametimes switch is on (a kernel call on the phone).
+pub(crate) fn slow_clock() -> Option<Instant> {
+    (debug() || runtime_flag("frametimes")).then(Instant::now)
+}
+
+/// Compiles inside the commit being replayed (frametimes, 2026-12-13): count and milliseconds of shader compiles
+/// (spirv_to_nir + ir3), render pipeline variants, compute pipeline variants and binding plans (metal2vulkan). launch
+/// clears them at its start; launch runs under the big lock, so only that commit's compiles land here.
+pub(crate) const COMPILE_NAMES: [&str; 4] = ["shaders", "render variants", "compute variants", "binding plans"];
+pub(crate) static COMPILES: Mutex<[(u32, f64); 4]> = Mutex::new([(0, 0.0); 4]);
+pub(crate) fn compile_note(kind: usize, t: Option<Instant>) {
+    if let Some(t) = t {
+        let mut c = COMPILES.lock().unwrap_or_else(|e| e.into_inner());
+        c[kind].0 += 1;
+        c[kind].1 += t.elapsed().as_secs_f64() * 1000.0;
+    }
+}
+
 pub(crate) fn ms_since(t: Option<Instant>) -> f64 {
     t.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0)
 }
@@ -490,6 +525,10 @@ struct InFlight {
     completed: Vec<Handler>,
     /// imported memory to flush from the CPU caches once the GPU is done (imported_ranges)
     ranges: Vec<(usize, u64)>,
+    /// the part of it used only as render attachments (clean after the completion flush: ATTACHMENTS_CLEAN)
+    attachment_only: Vec<(usize, u64)>,
+    /// /var/local/relish-nmb-frametimes: when commit began and when the replay was submitted (FrameTimes)
+    frame: Option<(Instant, Instant)>,
     /// when commit began and when its replay ended (RELISH_NMB_TIMING; None without it: a clock read is a kernel call)
     times: Option<(Instant, Instant)>,
     /// events the command buffer signals when the GPU is done
@@ -502,6 +541,137 @@ struct InFlight {
     mirrors: Locked<Vec<Buffer>>,
     /// GMEM checks to compare once the GPU is done (relish-nmb-gmem-check)
     checks: Vec<Locked<GmemCheck>>,
+    /// render-pass targets copied after each pass, to look for NaN/inf once the GPU is done (relish-nmb-nan-check)
+    nans: Vec<Locked<NanSnap>>,
+}
+
+/// /var/local/relish-nmb-frametimes (read live, no debug needed): every command buffer's pacing and cost, summed up
+/// in one log line every 10 s. Gap: from the previous commit's start to this one's (a frame's interval while the
+/// process animates; gaps over 250 ms are idle time and left out). CPU: commit to submit (relish's replay and the
+/// gallium flush). GPU: submit to the fence. A long gap with fast CPU and GPU is the client not asking in time, not
+/// relish. For stutter, 2026-12-13: relish's slow notes start at 50-200 ms and need debug, whose logging stutters.
+struct FrameTimes {
+    since: Option<Instant>,
+    last_start: Option<Instant>,
+    /// (gap ms, cpu ms, gpu ms) of each command buffer
+    rows: Vec<(f64, f64, f64)>,
+}
+static FRAME_TIMES: Mutex<FrameTimes> = Mutex::new(FrameTimes { since: None, last_start: None, rows: Vec::new() });
+
+fn frame_times_record(start: Instant, submitted: Instant, done: Instant) {
+    let ms = |a: Instant, b: Instant| b.saturating_duration_since(a).as_secs_f64() * 1000.0;
+    let mut f = FRAME_TIMES.lock().unwrap_or_else(|e| e.into_inner());
+    let gap = f.last_start.map_or(0.0, |l| ms(l, start));
+    f.last_start = Some(f.last_start.map_or(start, |l| l.max(start)));
+    f.rows.push((if gap > 250.0 { 0.0 } else { gap }, ms(start, submitted), ms(submitted, done)));
+    let since = *f.since.get_or_insert(done);
+    if done.saturating_duration_since(since).as_secs() < 10 {
+        return;
+    }
+    let rows = std::mem::take(&mut f.rows);
+    f.since = Some(done);
+    drop(f);
+    let pct = |mut v: Vec<f64>, q: f64| -> f64 {
+        if v.is_empty() {
+            return 0.0;
+        }
+        v.sort_by(|a, b| a.total_cmp(b));
+        v[((v.len() - 1) as f64 * q).round() as usize]
+    };
+    let gaps: Vec<f64> = rows.iter().map(|r| r.0).filter(|g| *g > 0.0).collect();
+    let cpu: Vec<f64> = rows.iter().map(|r| r.1).collect();
+    let gpu: Vec<f64> = rows.iter().map(|r| r.2).collect();
+    let over = |t: f64| gaps.iter().filter(|g| **g > t).count();
+    let mut worst = rows.clone();
+    worst.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let worst: Vec<String> = worst.iter().take(5).map(|r| format!("{:.0}/{:.1}/{:.1}", r.0, r.1, r.2)).collect();
+    note(&format!(
+        "frametimes 10 s: {} command buffers, frame gaps {} (over 12 ms {}, 25 ms {}, 50 ms {}; median {:.1}); cpu median \
+         {:.1} p95 {:.1} max {:.1} ms; gpu median {:.1} p95 {:.1} max {:.1} ms; worst gap/cpu/gpu {}",
+        rows.len(),
+        gaps.len(),
+        over(12.0),
+        over(25.0),
+        over(50.0),
+        pct(gaps.clone(), 0.5),
+        pct(cpu.clone(), 0.5),
+        pct(cpu.clone(), 0.95),
+        pct(cpu, 1.0),
+        pct(gpu.clone(), 0.5),
+        pct(gpu.clone(), 0.95),
+        pct(gpu, 1.0),
+        worst.join(" ")
+    ));
+}
+
+/// frametimes: a commit whose CPU part (commit to submit) took over 30 ms, and where its time went: before the replay
+/// (mirrors, shadow textures, the commit flush), the replay phases and the draw steps (ms, over 0.5 only), and the
+/// compiles inside it. "frametimes slow commit" in /var/local/relish-metal.log.
+/// relish_gallium.c's rg_shader_stats: linked-NIR cache hits, stores; ir3 variants created, disk cache hits, ns
+/// compiling (all threads: ir3 compiles a shader's first variants on its own queue), ns draws waited for them
+fn shader_stats() -> [u64; 6] {
+    let mut s = [0u64; 6];
+    unsafe { crate::ffi::rg_shader_stats(s.as_mut_ptr()) };
+    s
+}
+
+fn slow_commit_note(
+    start: Instant,
+    t_replay: Instant,
+    encoders: usize,
+    draws: usize,
+    p0: [f64; 8],
+    d0: [f64; 8],
+    s0: [u64; 6],
+) {
+    let total = start.elapsed().as_secs_f64() * 1000.0;
+    if total <= 30.0 {
+        return;
+    }
+    let pre = t_replay.saturating_duration_since(start).as_secs_f64() * 1000.0;
+    let p1 = *PHASES.lock().unwrap_or_else(|e| e.into_inner());
+    let d1 = *crate::render::DRAW_PHASES.lock().unwrap_or_else(|e| e.into_inner());
+    let list = |names: &[&str; 8], a: [f64; 8], b: [f64; 8]| -> String {
+        let v: Vec<String> = names
+            .iter()
+            .zip(a.iter().zip(b.iter()))
+            .map(|(n, (x, y))| (n, (y - x) / 1000.0))
+            .filter(|(_, ms)| *ms > 0.5)
+            .map(|(n, ms)| format!("{n} {ms:.1}"))
+            .collect();
+        if v.is_empty() { "-".into() } else { v.join(", ") }
+    };
+    let c = *COMPILES.lock().unwrap_or_else(|e| e.into_inner());
+    let comp: Vec<String> =
+        COMPILE_NAMES.iter().zip(c.iter()).filter(|(_, (n, _))| *n > 0).map(|(name, (n, ms))| format!("{n} {name} {ms:.1}")).collect();
+    let s1 = shader_stats();
+    let ds: Vec<u64> = s1.iter().zip(s0.iter()).map(|(a, b)| a.wrapping_sub(*b)).collect();
+    note(&format!(
+        "frametimes slow commit {total:.1} ms ({encoders} encoders, {draws} render commands): before replay {pre:.1}; replay: {}; \
+         draws: {}; compiles: {}; NIR cache {} hits {} stored; ir3 {} variants ({} from disk), {:.1} ms compiling, draws \
+         waited {:.1} ms",
+        list(&PHASE_NAMES, p0, p1),
+        list(&crate::render::DRAW_PHASE_NAMES, d0, d1),
+        if comp.is_empty() { "none".into() } else { comp.join(", ") },
+        ds[0],
+        ds[1],
+        ds[2],
+        ds[3],
+        ds[4] as f64 / 1e6,
+        ds[5] as f64 / 1e6
+    ));
+}
+
+/// Every render pass straight to memory (sysmem), no GMEM tiles. macOS: on by default (2026-12-13): WindowServer's
+/// frames are ~65 mostly full-screen passes with few draws each, where tile loads and stores cost more than they
+/// save; docked, its GPU time per frame went from ~9 ms to ~4.3 ms (median, dragging a window).
+/// /var/local/relish-nmb-gmem: tiled as freedreno chooses, as before. iOS: GMEM unless /var/local/relish-nmb-sysmem.
+fn force_sysmem() -> bool {
+    if cfg!(target_os = "macos") {
+        !runtime_flag("gmem")
+    } else {
+        runtime_flag("sysmem")
+    }
 }
 
 fn timing() -> bool {
@@ -606,6 +776,9 @@ fn completer() -> &'static Mutex<std::sync::mpsc::Sender<InFlight>> {
                     }
                     let t_gpu = debug_clock();
                     let signalled = job.words.is_none_or(|w| fence_wait_detached(w, u64::MAX));
+                    if let Some((start, submitted)) = job.frame {
+                        frame_times_record(start, submitted, Instant::now());
+                    }
                     let gpu_ms = ms_since(t_gpu);
                     if gpu_ms > 200.0 {
                         slow_note(&format!("GPU fence wait {gpu_ms:.0} ms ({} imported ranges)", job.ranges.len()));
@@ -615,6 +788,7 @@ fn completer() -> &'static Mutex<std::sync::mpsc::Sender<InFlight>> {
                     // /var/local/relish-nmb-no-complete-flush: a test (does the completion flush write stale CPU lines back?)
                     if !runtime_flag("no-complete-flush") {
                         flush_ranges(&job.ranges);
+                        note_attachments_clean(&job.attachment_only);
                     }
                     // /var/local/relish-nmb-dump: the framebuffer-sized imported surfaces (1920x1080 BGRA, 8 MB) as the GPU
                     // left them, a quarter size (480x270, every 4th pixel and row), at most one per surface per 500 ms and
@@ -681,6 +855,7 @@ fn completer() -> &'static Mutex<std::sync::mpsc::Sender<InFlight>> {
                         for c in job.checks {
                             gmem_check_compare(c.0);
                         }
+                        nan_check_compare(job.nans.into_iter().map(|n| n.0).collect());
                         // shadow textures the command buffer may have written: their texels back to the buffers' rows
                         for t in &job.shadows.0 {
                             t.shadow_download();
@@ -1133,7 +1308,8 @@ pub unsafe extern "C" fn nmb_function_release(f: *mut NmbFunction) {
     unsafe { release(f) }
 }
 
-/// MTLFunctionType: 1 vertex, 2 fragment, 3 kernel, 5 visible, 7 mesh, 8 object
+/// MTLFunctionType: 1 vertex, 2 fragment, 3 kernel, 5 visible, 7 mesh, 8 object; 4 for a Core Image kernel library's
+/// extern function, as Metal answers it (no SDK enumerator)
 #[no_mangle]
 pub unsafe extern "C" fn nmb_function_type(f: *const NmbFunction) -> u64 {
     match unsafe { f.as_ref() }.map(|f| f.stage) {
@@ -1141,6 +1317,7 @@ pub unsafe extern "C" fn nmb_function_type(f: *const NmbFunction) -> u64 {
         Some(FunctionStage::Fragment) => 2,
         Some(FunctionStage::Kernel) => 3,
         Some(FunctionStage::Visible) => 5,
+        Some(FunctionStage::Extern) => 4,
         Some(FunctionStage::Mesh) => 7,
         Some(FunctionStage::Object) => 8,
         _ => 0,
@@ -1155,6 +1332,7 @@ pub unsafe extern "C" fn nmb_compute_pipeline_new(d: *mut NmbDevice, f: *mut Nmb
         let func = unsafe { obj(f, "function") }?;
         let pso = unsafe { obj(d, "device") }?.dev.new_compute_pipeline_state_with(func.desc.clone())?;
         note_compute_pipeline(&pso, func.alias.as_deref().unwrap_or(&func.name));
+        capture_note_compute(pso.id(), func, Vec::new());
         Ok(boxed(NmbComputePipeline { pso }))
     })
 }
@@ -1206,8 +1384,35 @@ pub unsafe extern "C" fn nmb_compute_pipeline_new_with_descriptor(
         }
         let pso = unsafe { obj(d, "device") }?.dev.new_compute_pipeline_state_with(fdesc)?;
         note_compute_pipeline(&pso, &fname);
+        if debug() {
+            let linked = [
+                linked_json(desc.linked, desc.linked_count, false),
+                linked_json(desc.private_linked, desc.private_linked_count, true),
+            ]
+            .concat();
+            capture_note_compute(pso.id(), func, linked);
+        }
         Ok(boxed(NmbComputePipeline { pso }))
     })
+}
+
+/// A compute pipeline's description for a capture (debug on): its function's library file, name, specializedName,
+/// constants and linked functions; relish-replay dispatches it again (2026-12-13).
+fn capture_note_compute(id: u64, f: &NmbFunction, linked: Vec<String>) {
+    if !debug() {
+        return;
+    }
+    let lib = if f.lib.tag != 0 { jstr(&format!("relish-lib-{:016x}.metallib", f.lib.tag)) } else { "null".into() };
+    let json = format!(
+        "{{\"kind\":\"compute\",\"library\":{lib},\"function\":{},\"specialized_name\":{},\"constants\":{},\"linked\":[{}]}}",
+        jstr(&f.name),
+        f.alias.as_deref().map_or("null".into(), jstr),
+        constants_json(&f.desc),
+        linked.join(",")
+    );
+    let name = f.alias.clone().unwrap_or_else(|| f.name.clone());
+    let mut m = CAP_PIPES.lock().unwrap_or_else(|e| e.into_inner());
+    m.get_or_insert_with(HashMap::new).insert(id, (name, json));
 }
 
 /// Debug only: a compute pipeline's function, by the pipeline's id, for the dispatch lines.
@@ -1300,7 +1505,15 @@ fn linked_functions(
     let mut out = LinkedFunctions::new();
     let one = |p: *const *mut NmbFunction, i: u64| -> Result<LinkedFunction> {
         let f = unsafe { obj(*p.add(i as usize), "linked function") }?;
-        Ok(LinkedFunction::new(f.desc.function.clone()).with_constants(f.desc.constants.clone()))
+        // as the stock bridge links it (NativeMetalLibrary::linked_function): its constants and its specializedName,
+        // which is the symbol the calling shader names (Core Image's "custom_fn": com.apple.dock.extra's Apps grid was
+        // refused "needs pipeline input: LinkedFunction { symbol: custom_fn }" while only the library function's own
+        // name was passed, 2026-12-13). with_specialized_name is metal-work's local patch (m2v-specialized-name.patch).
+        let linked = LinkedFunction::new(f.desc.function.clone()).with_constants(f.desc.constants.clone());
+        Ok(match &f.alias {
+            Some(name) => linked.with_specialized_name(name.clone()),
+            None => linked,
+        })
     };
     for i in 0..count {
         out = out.with_function(one(functions, i)?);
@@ -1702,9 +1915,13 @@ fn shadow_textures(recorded: &[Recorded]) -> Vec<(Texture, bool)> {
 /// The imported memory (IOSurfaces, no-copy buffers) a recording uses, each range once: the GPU sees those pages
 /// uncached while the CPU caches them, so they are flushed from the CPU caches at commit (CPU writes reach memory
 /// before the GPU reads) and again at completion (the CPU then reads what the GPU wrote).
-fn imported_ranges(recorded: &[Recorded]) -> (Vec<(usize, u64)>, Vec<Buffer>) {
+/// The third list: the ranges this recording uses only as render-pass attachments (never bound, blitted or drawn
+/// from): the GPU writes them and nothing reads them through the CPU caches in between (see ATTACHMENTS_CLEAN).
+fn imported_ranges(recorded: &[Recorded]) -> (Vec<(usize, u64)>, Vec<Buffer>, Vec<(usize, u64)>) {
     let mut out: Vec<(usize, u64)> = Vec::new();
     let mut mirrors: Vec<Buffer> = Vec::new();
+    let mut other: Vec<(usize, u64)> = Vec::new();
+    let as_attachment = std::cell::Cell::new(false);
     let mut add = |b: &Buffer| {
         if b.is_mirror() && !mirrors.iter().any(|m| m.contents() == b.contents() && m.length() == b.length()) {
             mirrors.push(b.clone());
@@ -1713,6 +1930,9 @@ fn imported_ranges(recorded: &[Recorded]) -> (Vec<(usize, u64)>, Vec<Buffer>) {
             let r = (b.contents() as usize, b.length());
             if !out.contains(&r) {
                 out.push(r);
+            }
+            if !as_attachment.get() && !other.contains(&r) {
+                other.push(r);
             }
         }
     };
@@ -1736,6 +1956,7 @@ fn imported_ranges(recorded: &[Recorded]) -> (Vec<(usize, u64)>, Vec<Buffer>) {
                 }
             }
             Recorded::Render(pass, cmds) => {
+                as_attachment.set(true);
                 for c in pass.colors.iter().flatten() {
                     tex(&c.texture, &mut add);
                     if let Some((t, _, _)) = &c.resolve {
@@ -1745,6 +1966,7 @@ fn imported_ranges(recorded: &[Recorded]) -> (Vec<(usize, u64)>, Vec<Buffer>) {
                 if let Some(d) = &pass.depth {
                     tex(&d.texture, &mut add);
                 }
+                as_attachment.set(false);
                 for c in cmds {
                     match c {
                         RenderCmd::Bind(b) => bind(b, &mut add, &mut tex),
@@ -1777,7 +1999,46 @@ fn imported_ranges(recorded: &[Recorded]) -> (Vec<(usize, u64)>, Vec<Buffer>) {
         }
     }
     drop(add);
-    (out, mirrors)
+    let attachment_only = out.iter().copied().filter(|r| !other.contains(r)).collect();
+    (out, mirrors, attachment_only)
+}
+
+/// Imported ranges whose last CPU cache maintenance was the completion flush (clean + invalidate after the GPU was
+/// done) and that have been used only as render attachments since: no CPU lines of theirs can be dirty, so the commit
+/// flush skips them. WindowServer's framebuffers (8 MB each) were cleaned line by line on every commit: a third of
+/// its commit time (sample, 2026-12-13). A range used any other way (sampled, bound, blitted) leaves the set and is
+/// flushed at commit as before. /var/local/relish-nmb-flush-all: every range at every commit again (a diagnostic).
+static ATTACHMENTS_CLEAN: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
+
+/// The commit flush: every imported range except attachment-only ones already clean.
+fn flush_ranges_for_commit(ranges: &[(usize, u64)], attachment_only: &[(usize, u64)]) {
+    if runtime_flag("flush-all") {
+        return flush_ranges(ranges);
+    }
+    let mut clean = ATTACHMENTS_CLEAN.lock().unwrap_or_else(|e| e.into_inner());
+    // a range used other than as an attachment now: no longer known clean after this command buffer
+    clean.retain(|r| !ranges.contains(r) || attachment_only.contains(r));
+    let todo: Vec<(usize, u64)> =
+        ranges.iter().copied().filter(|r| !(attachment_only.contains(r) && clean.contains(r))).collect();
+    drop(clean);
+    flush_ranges(&todo);
+}
+
+/// After the completion flush: the job's attachment-only ranges are clean (at most 64 remembered, newest kept).
+fn note_attachments_clean(attachment_only: &[(usize, u64)]) {
+    if attachment_only.is_empty() {
+        return;
+    }
+    let mut clean = ATTACHMENTS_CLEAN.lock().unwrap_or_else(|e| e.into_inner());
+    for r in attachment_only {
+        if !clean.contains(r) {
+            clean.push(*r);
+        }
+    }
+    let n = clean.len();
+    if n > 64 {
+        clean.drain(..n - 64);
+    }
 }
 
 /// /var/local/relish-nmb-dump holding sizes ("1920x128 1920x30", texture sizes): every render target of one of those
@@ -1995,7 +2256,7 @@ fn gmem_check_after(cb: &mut CommandBuffer, pass: &RenderPassDescriptor, cmds: &
         }
     }
     cb.flush_now();
-    unsafe { crate::ffi::rg_set_force_sysmem(runtime_flag("sysmem")) };
+    unsafe { crate::ffi::rg_set_force_sysmem(force_sysmem()) };
     GMEM_CHECKS.lock().unwrap_or_else(|e| e.into_inner()).push(Locked(GmemCheck {
         gmem,
         sysmem: twin,
@@ -2006,6 +2267,230 @@ fn gmem_check_after(cb: &mut CommandBuffer, pass: &RenderPassDescriptor, cmds: &
 
 /// Once the GPU is done: the GMEM and sysmem results compared (pixels that differ, their bounding box, the largest
 /// byte difference); a difference goes to the log, with both images in /tmp (at most 24 pairs a process).
+/// Metal's answer for a `DontCare` load (metal2vulkan's measurements on an M3 Max and an M4, clear_reach.rs, which the
+/// stock driver gives): in a pass with a draw call, the tiles the draws touch start at zero (every color attachment)
+/// or at the clear value (depth, stencil); in a pass without one, the texels stay. relish passed `DontCare` to
+/// gallium, whose tiles then held what the last bin left: RenderBox's accumulators (the second and third colors of
+/// its programmable-blending pipelines, which read them back by framebuffer fetch) started as garbage and turned NaN,
+/// and the icons came out streaked (iconservicesagent, nan check, 2026-12-13). /var/local/relish-nmb-dont-care-raw:
+/// `DontCare` as it is (a test).
+fn metal_dont_care_loads(pass: &mut RenderPassDescriptor, cmds: &[RenderCmd]) {
+    let draws = cmds.iter().any(|c| {
+        matches!(c, RenderCmd::Draw(..) | RenderCmd::DrawIndexed(..) | RenderCmd::DrawIndirect(..) | RenderCmd::DrawIndexedIndirect(..))
+    });
+    let pipes: Vec<&RenderPipelineState> = cmds.iter().filter_map(|c| if let RenderCmd::Pipeline(p) = c { Some(p) } else { None }).collect();
+    for (i, c) in pass.colors.iter_mut().enumerate() {
+        let Some(c) = c else { continue };
+        if c.load_action != LoadAction::DontCare {
+            continue;
+        }
+        // every DontCare color of a pass with a draw call clears: the pipeline description relish checked first
+        // (touches_color) missed colors a pipeline's variant writes (RenderBox's third color stayed DontCare and still
+        // took NaN, 2026-12-13); the stock driver keeps DontCare only for memoryless attachments, which relish cannot
+        // tell apart here
+        let _ = (i, &pipes);
+        if !draws {
+            c.load_action = LoadAction::Load;
+        } else {
+            c.load_action = LoadAction::Clear;
+            c.clear_color = [0.0; 4];
+        }
+    }
+    if let Some(d) = pass.depth.as_mut() {
+        if d.load_action == LoadAction::DontCare {
+            d.load_action = if draws { LoadAction::Clear } else { LoadAction::Load };
+        }
+        if d.stencil_load_action == LoadAction::DontCare {
+            d.stencil_load_action = if draws { LoadAction::Clear } else { LoadAction::Load };
+        }
+    }
+}
+
+/// /var/local/relish-nmb-nan-check (a diagnostic, read live): each render pass's float color targets (R16F, RG16F,
+/// RGBA16F, R32F, RG32F, RGBA32F) are copied on the GPU right after the pass; once the GPU is done the copies are
+/// checked in order, and a pass that leaves NaN or infinity in a target that was clean before it (in this command
+/// buffer, or the last time this process checked that texture) is logged with its pipelines and the textures it
+/// sampled, and whether those held NaN. The icons' NaN green and alpha (2026-12-13): which pass writes them first.
+struct NanSnap {
+    pass: usize,
+    target: u64,
+    copy: Texture,
+    level: u32,
+    slice: u32,
+    pipes: Vec<String>,
+    samples: Vec<u64>,
+    /// false: copied just before the pass, true: just after
+    after: bool,
+    /// the color attachment's index and load action
+    index: usize,
+    load: String,
+}
+static NAN_SNAPS: Mutex<Vec<Locked<NanSnap>>> = Mutex::new(Vec::new());
+
+fn nan_snap_after(cb: &mut CommandBuffer, pass_index: usize, pass: &RenderPassDescriptor, cmds: &[RenderCmd]) {
+    nan_snap(cb, pass_index, pass, cmds, true)
+}
+
+fn nan_snap(cb: &mut CommandBuffer, pass_index: usize, pass: &RenderPassDescriptor, cmds: &[RenderCmd], after: bool) {
+    let float = |f: u32| matches!(f, 25 | 55 | 65 | 105 | 115 | 125);
+    let targets: Vec<(usize, &ColorAttachment)> = pass
+        .colors
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| c.as_ref().map(|c| (i, c)))
+        .filter(|(_, c)| float(c.texture.descriptor().pixel_format))
+        .collect();
+    if targets.is_empty() {
+        return;
+    }
+    let names = RENDER_NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut pipes: Vec<String> = Vec::new();
+    let mut samples: Vec<u64> = Vec::new();
+    for c in cmds {
+        match c {
+            RenderCmd::Pipeline(p) => {
+                let n = names.as_ref().and_then(|m| m.get(&p.id()).cloned()).unwrap_or_else(|| format!("{:#x}", p.id()));
+                if !pipes.contains(&n) {
+                    pipes.push(n);
+                }
+            }
+            RenderCmd::Bind(Bind::Texture(_, t, _)) if !samples.contains(&t.id()) => samples.push(t.id()),
+            _ => {}
+        }
+    }
+    drop(names);
+    let mut enc = cb.blit_command_encoder();
+    let mut snaps = NAN_SNAPS.lock().unwrap_or_else(|e| e.into_inner());
+    // before the pass: the float textures it samples too (index 100 + k), so a NaN that comes in shows where from
+    if !after {
+        let mut k = 0;
+        let mut seen_tex: Vec<u64> = Vec::new();
+        for c in cmds {
+            let RenderCmd::Bind(Bind::Texture(_, t, _)) = c else { continue };
+            if seen_tex.contains(&t.id()) || !float(t.descriptor().pixel_format) || t.descriptor().sample_count > 1 {
+                continue;
+            }
+            seen_tex.push(t.id());
+            let Ok(copy) = t.new_like() else { continue };
+            let size = t.level_size(0);
+            enc.copy_from_texture(t, 0, 0, [0, 0, 0], size, &copy, 0, 0, [0, 0, 0]);
+            snaps.push(Locked(NanSnap {
+                pass: pass_index,
+                target: t.id(),
+                copy,
+                level: 0,
+                slice: 0,
+                pipes: pipes.clone(),
+                samples: samples.clone(),
+                after: false,
+                index: 100 + k,
+                load: if t.is_shadow() { "shadow".into() } else if t.backing().is_some() { "over-buffer".into() } else { "texture".into() },
+            }));
+            k += 1;
+        }
+    }
+    for (index, c) in targets {
+        let t = &c.texture;
+        let Ok(copy) = t.new_like() else { continue };
+        let size = t.level_size(c.level);
+        enc.copy_from_texture(t, c.slice, c.level, [0, 0, 0], size, &copy, c.slice, c.level, [0, 0, 0]);
+        snaps.push(Locked(NanSnap {
+            pass: pass_index,
+            target: t.id(),
+            copy,
+            level: c.level,
+            slice: c.slice,
+            pipes: pipes.clone(),
+            samples: samples.clone(),
+            after,
+            index,
+            load: format!("{:?}", c.load_action),
+        }));
+    }
+    enc.end_encoding();
+}
+
+/// How many NaN/inf halves or floats a texture level holds (None: not readable).
+fn nan_count(t: &Texture, level: u32, slice: u32) -> Option<u64> {
+    let d = t.descriptor();
+    let (w, h) = ((d.width >> level).max(1), (d.height >> level).max(1));
+    let bpp = t.bytes_per_pixel();
+    let mut px = vec![0u8; (w * h * bpp) as usize];
+    t.get_bytes(&mut px, w * bpp, w * h * bpp, Region { origin: [0, 0, 0], size: [w, h, 1] }, level, slice).ok()?;
+    Some(match d.pixel_format {
+        25 | 65 | 115 => px.chunks(2).filter(|c| u16::from_le_bytes([c[0], c[1]]) & 0x7c00 == 0x7c00).count() as u64,
+        _ => px.chunks(4).filter(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) & 0x7f80_0000 == 0x7f80_0000).count() as u64,
+    })
+}
+
+fn nan_check_compare(snaps: Vec<NanSnap>) {
+    if snaps.is_empty() {
+        return;
+    }
+    static TOLD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    // per pass: each float attachment's NaN/inf count before and after it
+    let mut passes: Vec<(usize, Vec<(usize, String, String, Option<u64>, Option<u64>)>, String, String)> = Vec::new();
+    let mut last_nan: HashMap<u64, u64> = HashMap::new();
+    for s in &snaps {
+        let n = nan_count(&s.copy, s.level, s.slice);
+        if s.after {
+            if let Some(n) = n {
+                last_nan.insert(s.target, n);
+            }
+        }
+        let d = s.copy.descriptor();
+        let what = if s.index >= 100 {
+            format!("s{} {:#x} f{} {}x{}", s.index - 100, s.target, d.pixel_format, d.width, d.height)
+        } else {
+            format!("c{} f{} {}x{}", s.index, d.pixel_format, d.width >> s.level, d.height >> s.level)
+        };
+        let k = match passes.iter().position(|p| p.0 == s.pass) {
+            Some(k) => k,
+            None => {
+                let samples: Vec<String> = s
+                    .samples
+                    .iter()
+                    .map(|id| format!("{id:#x}{}", match last_nan.get(id) { Some(0) => " (clean)", Some(_) => " (NaN)", None => "" }))
+                    .collect();
+                passes.push((s.pass, Vec::new(), s.pipes.join(" | "), samples.join(" ")));
+                passes.len() - 1
+            }
+        };
+        let att = &mut passes[k].1;
+        let e = match att.iter().position(|a| a.0 == s.index) {
+            Some(e) => e,
+            None => {
+                att.push((s.index, what, s.load.clone(), None, None));
+                att.len() - 1
+            }
+        };
+        if s.after {
+            att[e].4 = n;
+        } else {
+            att[e].3 = n;
+        }
+    }
+    for (pass, att, pipes, samples) in passes {
+        // a pass that leaves NaN where there was none before it
+        let made = att.iter().any(|a| a.0 < 100 && a.4.unwrap_or(0) > 0 && a.3.unwrap_or(0) == 0);
+        if !made || TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 200 {
+            continue;
+        }
+        let a: Vec<String> = att
+            .iter()
+            .map(|a| {
+                let f = |n: Option<u64>| n.map_or("?".to_string(), |n| n.to_string());
+                if a.0 >= 100 {
+                    format!("{} ({}): {} NaN", a.1, a.2, f(a.3))
+                } else {
+                    format!("{} load {}: {} -> {}", a.1, a.2, f(a.3), f(a.4))
+                }
+            })
+            .collect();
+        note(&format!("nan check: pass {pass} makes NaN/inf: {}; pipelines: {pipes}; samples: {samples}", a.join(", ")));
+    }
+}
+
 fn gmem_check_compare(c: GmemCheck) {
     let (w, h, bpp) = c.size;
     let n = (w * h * bpp) as usize;
@@ -2084,13 +2569,45 @@ impl StepClock {
     }
 }
 
-fn replay(queue: &CommandQueue, recorded: Vec<Recorded>) -> (CommandBuffer, Vec<Recorded>) {
+fn replay(
+    queue: &CommandQueue,
+    recorded: Vec<Recorded>,
+    snap: Option<(usize, Vec<Texture>)>,
+) -> (CommandBuffer, Vec<Recorded>, Vec<(u64, Texture)>) {
     let mut step = StepClock::new();
     let mut cb = queue.command_buffer();
     let mut keep = Vec::with_capacity(recorded.len());
-    let on = timing();
+    // the frametimes switch turns the phase clock on too: launch logs a slow commit's phases
+    let on = timing() || runtime_flag("frametimes");
     let mut t = on.then(Instant::now);
-    for r in recorded {
+    let mut snaps: Vec<(u64, Texture)> = Vec::new();
+    for (ri, r) in recorded.into_iter().enumerate() {
+        if let Some((pi, texs)) = &snap {
+            if *pi == ri {
+                let mut enc = cb.blit_command_encoder();
+                for tex in texs {
+                    let d = tex.descriptor().clone();
+                    if snaps.iter().any(|(id, _)| *id == tex.id()) || d.sample_count > 1 || tex.bytes_per_pixel() == 0 {
+                        continue;
+                    }
+                    match tex.new_like() {
+                        Ok(copy) => {
+                            let slices = if d.texture_type.is_array() { d.array_length.max(1) } else { 1 };
+                            for level in 0..d.mipmap_level_count.max(1) {
+                                let size = tex.level_size(level);
+                                for slice in 0..slices {
+                                    enc.copy_from_texture(tex, slice, level, [0, 0, 0], size, &copy, slice, level, [0, 0, 0]);
+                                }
+                            }
+                            snaps.push((tex.id(), copy));
+                        }
+                        Err(e) => note(&format!("capture: snapshot of texture {:#x}: {e}", tex.id())),
+                    }
+                }
+                enc.end_encoding();
+                note(&format!("capture: {} textures copied just before encoder {ri}", snaps.len()));
+            }
+        }
         match r {
             Recorded::Compute(cmds) => {
                 let mut enc = cb.compute_command_encoder();
@@ -2113,9 +2630,15 @@ fn replay(queue: &CommandQueue, recorded: Vec<Recorded>) -> (CommandBuffer, Vec<
                 phase(on, 6, &mut t);
                 keep.push(Recorded::Compute(cmds));
             }
-            Recorded::Render(pass, cmds) => {
+            Recorded::Render(mut pass, cmds) => {
                 let mut refused = None;
+                if !runtime_flag("dont-care-raw") {
+                    metal_dont_care_loads(&mut pass, &cmds);
+                }
                 let check = gmem_check_before(&mut cb, &pass, &cmds);
+                if runtime_flag("nan-check") {
+                    nan_snap(&mut cb, ri, &pass, &cmds, false);
+                }
                 match cb.render_command_encoder(&pass) {
                     Ok(mut enc) => {
                         step.lap(|| "render pass begin".to_string());
@@ -2210,6 +2733,9 @@ fn replay(queue: &CommandQueue, recorded: Vec<Recorded>) -> (CommandBuffer, Vec<
                 if let Some(c) = check {
                     gmem_check_after(&mut cb, &pass, &cmds, c);
                 }
+                if runtime_flag("nan-check") {
+                    nan_snap_after(&mut cb, ri, &pass, &cmds);
+                }
                 keep.push(Recorded::Render(pass, cmds));
             }
             Recorded::Blit(cmds) => {
@@ -2260,7 +2786,7 @@ fn replay(queue: &CommandQueue, recorded: Vec<Recorded>) -> (CommandBuffer, Vec<
     }
     step.lap(|| "commit (gallium flush and kernel submit)".to_string());
     phase(on, 7, &mut t);
-    (cb, keep)
+    (cb, keep, snaps)
 }
 
 fn clone_bind(b: &Bind) -> Bind {
@@ -2350,39 +2876,138 @@ struct Pending {
 
 /// Replays `p` onto gallium and hands it to the completion thread (the big lock held); its scheduled handlers, for the
 /// caller to run outside the lock.
-fn launch(p: Pending) -> Result<Vec<Handler>> {
-    let (ranges, mirrors) = imported_ranges(&p.recorded);
+fn launch(mut p: Pending) -> Result<Vec<Handler>> {
+    let frame_start = runtime_flag("frametimes").then(Instant::now);
+    // frametimes: the phase sums and compile counts before this commit, for the slow-commit line below
+    let phases_before = frame_start.map(|_| {
+        *COMPILES.lock().unwrap_or_else(|e| e.into_inner()) = [(0, 0.0); 4];
+        (
+            *PHASES.lock().unwrap_or_else(|e| e.into_inner()),
+            *crate::render::DRAW_PHASES.lock().unwrap_or_else(|e| e.into_inner()),
+            shader_stats(),
+        )
+    });
+    let (ranges, mirrors, attachment_only) = imported_ranges(&p.recorded);
     // mirrored no-copy buffers: the caller's bytes in before the replay that reads them
     for m in &mirrors {
         m.mirror_in();
     }
-    // shadow textures: the buffer's rows in (when the CPU changed them), before the replay that reads them
+    // shadow textures (Buffer::new_texture over rows the a6xx cannot take): the buffer's rows copied in on the GPU at
+    // the start of the command buffer and the written ones back out at its end, in the queue's order
+    // (Texture::shadow_stage). /var/local/relish-nmb-shadow-cpu: the CPU copies at commit and completion instead, as
+    // before 2026-12-13 (a test).
     let shadows = shadow_textures(&p.recorded);
-    for (t, _) in &shadows {
-        t.shadow_upload();
+    let mut cpu_shadows: Vec<Texture> = Vec::new();
+    if runtime_flag("shadow-cpu") {
+        for (t, _) in &shadows {
+            t.shadow_upload();
+        }
+        cpu_shadows = shadows.into_iter().filter(|(_, w)| *w).map(|(t, _)| t).collect();
+    } else if !shadows.is_empty() {
+        let (mut pre, mut post) = (Vec::new(), Vec::new());
+        for (t, written) in &shadows {
+            let (Some((offset, pitch)), Some(b)) = (t.shadow_layout(), t.backing()) else { continue };
+            match t.shadow_stage() {
+                Ok((staging, rows, spitch)) => {
+                    let d = t.descriptor();
+                    let row = d.width as u64 * t.bytes_per_pixel() as u64;
+                    let extent = [d.width, d.height, 1];
+                    for y in 0..d.height as u64 {
+                        pre.push(BlitCmd::CopyBuffer(b.clone(), offset + y * pitch as u64, staging.clone(), y * spitch as u64, row));
+                    }
+                    pre.push(BlitCmd::CopyTexture(rows.clone(), 0, 0, [0, 0, 0], extent, t.clone(), 0, 0, [0, 0, 0]));
+                    if *written {
+                        post.push(BlitCmd::CopyTexture(t.clone(), 0, 0, [0, 0, 0], extent, rows.clone(), 0, 0, [0, 0, 0]));
+                        for y in 0..d.height as u64 {
+                            post.push(BlitCmd::CopyBuffer(staging.clone(), y * spitch as u64, b.clone(), offset + y * pitch as u64, row));
+                        }
+                    }
+                }
+                Err(e) => {
+                    static TOLD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                    if TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                        note(&format!("shadow texture: no staging rows ({e}); copied on the CPU"));
+                    }
+                    t.shadow_upload();
+                    if *written {
+                        cpu_shadows.push(t.clone());
+                    }
+                }
+            }
+        }
+        if !pre.is_empty() {
+            p.recorded.insert(0, Recorded::Blit(pre));
+        }
+        if !post.is_empty() {
+            p.recorded.push(Recorded::Blit(post));
+        }
     }
-    let shadows: Vec<Texture> = shadows.into_iter().filter(|(_, w)| *w).map(|(t, _)| t).collect();
+    let shadows = cpu_shadows;
     let capture = if debug() && runtime_flag("capture") { capture_scan(&p.recorded) } else { None };
     if debug() {
         dlog!("commit: {} encoders, imported memory {:?}", p.recorded.len(), ranges);
     }
     // /var/local/relish-nmb-no-commit-flush: a test (the commit flush left out)
     if !runtime_flag("no-commit-flush") {
-        flush_ranges(&ranges);
+        flush_ranges_for_commit(&ranges, &attachment_only);
     }
-    // /var/local/relish-nmb-sysmem: every render pass straight to memory, no GMEM tiles (a test: restore/resolve)
-    unsafe { crate::ffi::rg_set_force_sysmem(runtime_flag("sysmem")) };
+    // every render pass straight to memory or tiled in GMEM: force_sysmem()
+    unsafe { crate::ffi::rg_set_force_sysmem(force_sysmem()) };
     // /var/local/relish-nmb-nobin: GMEM without the hardware binning pass (every bin drawn in full; a test: whether bins
     // the visibility stream marked empty are what goes stale)
     unsafe { crate::ffi::rg_set_binning(!runtime_flag("nobin")) };
     // /var/local/relish-nmb-alias-sample-flush: pending work flushed before a texture over a buffer is sampled (a test)
     unsafe { crate::ffi::rg_set_alias_sample_flush(runtime_flag("alias-sample-flush")) };
     let encoders = p.recorded.len();
+    let draws_n = p.recorded.iter().map(|r| if let Recorded::Render(_, c) = r { c.len() } else { 0 }).sum::<usize>();
+    let t_replay = frame_start.map(|_| Instant::now());
     let t = debug_clock();
-    let (done, keep) = replay(&p.queue, p.recorded);
+    // the captured draw's textures as they are when its pass runs (not after the whole command buffer, which later
+    // passes may change): copied just before that pass; /var/local/relish-nmb-capture-late: read after, as before
+    let snap = capture.as_ref().filter(|_| !runtime_flag("capture-late")).map(|c| {
+        let mut texs: Vec<Texture> =
+            c.binds.iter().filter_map(|b| if let Bind::Texture(_, t, _) = b { Some(t.clone()) } else { None }).collect();
+        if let Some(w) = &c.whole {
+            texs.extend(w.attachments.iter().map(|a| a.1.clone()));
+            for d in &w.draws {
+                texs.extend(d.binds.iter().filter_map(|b| if let Bind::Texture(_, t, _) = b { Some(t.clone()) } else { None }));
+            }
+        }
+        (c.pass, texs)
+    });
+    let (done, keep, snaps) = replay(&p.queue, p.recorded, snap);
+    let capture = capture.map(|mut c| {
+        if let Some(w) = c.whole.as_mut() {
+            for a in w.attachments.iter_mut() {
+                if let Some((_, s)) = snaps.iter().find(|(id, _)| *id == a.1.id()) {
+                    a.1 = s.clone();
+                }
+            }
+            for d in w.draws.iter_mut() {
+                for b in d.binds.iter_mut() {
+                    if let Bind::Texture(_, t, _) = b {
+                        if let Some((_, s)) = snaps.iter().find(|(id, _)| *id == t.id()) {
+                            *t = s.clone();
+                        }
+                    }
+                }
+            }
+        }
+        for b in c.binds.iter_mut() {
+            if let Bind::Texture(_, t, _) = b {
+                if let Some((_, s)) = snaps.iter().find(|(id, _)| *id == t.id()) {
+                    *t = s.clone();
+                }
+            }
+        }
+        c
+    });
     let ms = ms_since(t);
     if ms > 50.0 {
         slow_note(&format!("replay of {encoders} encoders took {ms:.0} ms"));
+    }
+    if let (Some(start), Some(t_replay), Some((p0, d0, s0))) = (frame_start, t_replay, phases_before) {
+        slow_commit_note(start, t_replay, encoders, draws_n, p0, d0, s0);
     }
     if let Some(c) = p.t_commit_dbg {
         let total = c.elapsed().as_secs_f64() * 1000.0;
@@ -2396,12 +3021,15 @@ fn launch(p: Pending) -> Result<Vec<Handler>> {
         shared: p.shared,
         completed: p.completed,
         ranges,
+        attachment_only,
+        frame: frame_start.map(|t| (t, Instant::now())),
         times: p.t_commit.map(|t| (t, Instant::now())),
         signals: p.signals,
         capture: Locked(capture),
         shadows: Locked(shadows),
         mirrors: Locked(mirrors),
         checks: std::mem::take(&mut *GMEM_CHECKS.lock().unwrap_or_else(|e| e.into_inner())),
+        nans: std::mem::take(&mut *NAN_SNAPS.lock().unwrap_or_else(|e| e.into_inner())),
     };
     submitter().lock().unwrap_or_else(|e| e.into_inner()).send(job).map_err(|_| "the submit thread is gone")?;
     Ok(p.scheduled)
@@ -4010,6 +4638,11 @@ fn buffer_texture_copy(
     let is3d = tex.descriptor().texture_type == TextureType::D3;
     let cmds = blit_cmds(e)?;
     let bpp = unsafe { crate::ffi::rg_format_bytes(format) } as u64;
+    // a compressed texture (ASTC, ETC2) has no linear image to copy through on the a6xx: refused, so it shows if a
+    // client needs it (iOS 27 uploads its ASTC textures with replaceRegion, 2026-12-13)
+    if crate::format_block(format) != (1, 1) {
+        return Err(format!("a buffer copy to or from a compressed texture (format {format}) is not supported yet").into());
+    }
     for z in 0..size[2].max(1) {
         let base = offset + z as u64 * bytes_per_image;
         let (tslice, tz) = if is3d { (0, origin[2] + z) } else { (slice as u32 + z, 0) };
@@ -4670,9 +5303,10 @@ fn heap_texture_size(d: &NmbTextureDescriptor) -> Result<[u64; 2]> {
         return Err(format!("pixel format {} is not supported yet", desc.pixel_format).into());
     }
     let (mut w, mut h, mut z) = (desc.width as u64, desc.height as u64, desc.depth as u64);
+    let (bw, bh) = crate::format_block(desc.pixel_format);
     let mut total = 0;
     for _ in 0..desc.mipmap_level_count {
-        total += align_up(w * bpp, 64) * h * z;
+        total += align_up(w.div_ceil(bw as u64) * bpp, 64) * h.div_ceil(bh as u64) * z;
         (w, h, z) = ((w / 2).max(1), (h / 2).max(1), (z / 2).max(1));
     }
     total *= desc.array_length as u64 * desc.sample_count as u64;
@@ -4963,6 +5597,23 @@ fn constants_json(desc: &FunctionDescriptor) -> String {
     format!("[{}]", out.join(","))
 }
 
+/// Linked functions (MTLLinkedFunctions) for a capture: each one's library file, its name, its specializedName and its
+/// constants, so relish-replay links the same functions (the custom_fn pipelines could not be replayed, 2026-12-13).
+fn linked_json(p: *const *mut NmbFunction, count: u64, private: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    for i in 0..count {
+        let Some(f) = (unsafe { p.add(i as usize).as_ref() }).and_then(|f| unsafe { f.as_ref() }) else { continue };
+        let lib = if f.lib.tag != 0 { jstr(&format!("relish-lib-{:016x}.metallib", f.lib.tag)) } else { "null".into() };
+        out.push(format!(
+            "{{\"library\":{lib},\"function\":{},\"specialized_name\":{},\"constants\":{},\"private\":{private}}}",
+            jstr(&f.name),
+            f.alias.as_deref().map_or("null".into(), jstr),
+            constants_json(&f.desc)
+        ));
+    }
+    out
+}
+
 /// A render pipeline's description for a capture (debug on).
 fn capture_note_pipeline(id: u64, n: &NmbRenderPipelineDescriptor, vf: &NmbFunction, ff: Option<&NmbFunction>) {
     let lib = |f: &NmbFunction| if f.lib.tag != 0 { jstr(&format!("relish-lib-{:016x}.metallib", f.lib.tag)) } else { "null".into() };
@@ -4999,7 +5650,7 @@ fn capture_note_pipeline(id: u64, n: &NmbRenderPipelineDescriptor, vf: &NmbFunct
     }
     let fname = ff.map_or(String::new(), |f| f.name.clone());
     let json = format!(
-        "{{\"library\":{},\"vertex\":{},\"vertex_constants\":{},\"fragment_library\":{},\"fragment\":{},\"fragment_constants\":{},\"colors\":[{}],\"depth_format\":{},\"stencil_format\":{},\"samples\":{},\"topology\":{},\"vertex_inputs\":{},\"attributes\":[{}],\"layouts\":[{}]}}",
+        "{{\"library\":{},\"vertex\":{},\"vertex_constants\":{},\"fragment_library\":{},\"fragment\":{},\"fragment_constants\":{},\"colors\":[{}],\"depth_format\":{},\"stencil_format\":{},\"samples\":{},\"topology\":{},\"vertex_inputs\":{},\"attributes\":[{}],\"layouts\":[{}],\"vertex_linked\":[{}],\"fragment_linked\":[{}]}}",
         lib(vf),
         jstr(&vf.name),
         constants_json(&vf.desc),
@@ -5013,7 +5664,9 @@ fn capture_note_pipeline(id: u64, n: &NmbRenderPipelineDescriptor, vf: &NmbFunct
         n.topology,
         n.vertex_inputs,
         attrs.join(","),
-        layouts.join(",")
+        layouts.join(","),
+        [linked_json(n.vertex_linked, n.vertex_linked_count, false), linked_json(n.vertex_private_linked, n.vertex_private_linked_count, true)].concat().join(","),
+        [linked_json(n.fragment_linked, n.fragment_linked_count, false), linked_json(n.fragment_private_linked, n.fragment_private_linked_count, true)].concat().join(",")
     );
     let alias = ff.and_then(|f| f.alias.clone()).unwrap_or_default();
     let mut m = CAP_PIPES.lock().unwrap_or_else(|e| e.into_inner());
@@ -5033,6 +5686,8 @@ fn capture_note_sampler(id: u64, n: &NmbSamplerDescriptor) {
 enum CapDraw {
     Draw(PrimitiveType, u32, u32, u32, u32),
     Indexed(PrimitiveType, u32, IndexType, Buffer, u64, u32, i32, u32),
+    /// a compute dispatch: the grid, the threadgroup size, and whether the grid counts threads (not groups)
+    Dispatch([u32; 3], [u32; 3], bool),
 }
 
 struct Capture {
@@ -5049,6 +5704,95 @@ struct Capture {
     target: Option<(u32, u32, u32, String, [f64; 4])>,
     /// its number: /tmp/relish-capture-N
     index: usize,
+    /// the encoder (index in the command buffer) holding the draw: its textures are copied just before it
+    pass: usize,
+    /// a dispatch's threadgroup memory lengths, by index
+    threadgroup: Vec<(u32, u32)>,
+    /// "pass:" captures: the whole render pass the draw is in (every attachment as it was before the pass, every draw)
+    whole: Option<WholePass>,
+}
+
+/// A whole render pass for relish-replay (capture filter "pass:NAME[:N]"): its color attachments (index, texture,
+/// level, slice, load action, clear color; the textures copied just before the pass) and each draw with the state
+/// current at it, so the replay runs the pass as it ran, draws accumulating into the targets (2026-12-13: every single
+/// draw replayed matched stock while the passes they make streaked the icons).
+struct WholePass {
+    attachments: Vec<(usize, Texture, u32, u32, String, [f64; 4])>,
+    draws: Vec<PassDraw>,
+}
+
+struct PassDraw {
+    pipeline: String,
+    label: String,
+    binds: Vec<Bind>,
+    viewport: Option<[f64; 6]>,
+    scissor: Option<[u32; 4]>,
+    raster: Option<(u32, u32, bool)>,
+    blend_color: Option<[f32; 4]>,
+    draw: CapDraw,
+}
+
+/// Every draw of a pass (the ones whose pipeline a capture knows), each with the bindings and state current at it.
+fn pass_draws(pass: &RenderPassDescriptor, cmds: &[RenderCmd], pipes: &HashMap<u64, (String, String)>) -> WholePass {
+    let attachments = pass
+        .colors
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| c.as_ref().map(|c| (i, c.texture.clone(), c.level, c.slice, format!("{:?}", c.load_action), c.clear_color)))
+        .collect();
+    let mut binds: HashMap<(u32, u8, u32), Bind> = HashMap::new();
+    let mut cur: Option<u64> = None;
+    let (mut viewport, mut scissor, mut raster, mut blend_color) = (None, None, None, None);
+    let mut draws = Vec::new();
+    for c in cmds {
+        let draw = match c {
+            RenderCmd::Bind(b) => {
+                let key = match b {
+                    Bind::Buffer(s, _, _, i) | Bind::Bytes(s, _, i) => (*s, 0, *i),
+                    Bind::Texture(s, _, i) => (*s, 1, *i),
+                    Bind::Sampler(s, _, i) => (*s, 2, *i),
+                };
+                binds.insert(key, clone_bind(b));
+                None
+            }
+            RenderCmd::Pipeline(p) => {
+                cur = Some(p.id());
+                None
+            }
+            RenderCmd::Viewport(v) => {
+                viewport = Some(*v);
+                None
+            }
+            RenderCmd::Scissor(sc) => {
+                scissor = Some(*sc);
+                None
+            }
+            RenderCmd::Raster(cu, w, l) => {
+                raster = Some((*cu as u32, *w as u32, *l));
+                None
+            }
+            RenderCmd::BlendColor(b) => {
+                blend_color = Some(*b);
+                None
+            }
+            RenderCmd::Draw(p, a, b, c, d) => Some(CapDraw::Draw(*p, *a, *b, *c, *d)),
+            RenderCmd::DrawIndexed(p, n, t, ib, off, inst, bv, bi) => Some(CapDraw::Indexed(*p, *n, *t, ib.clone(), *off, *inst, *bv, *bi)),
+            _ => None,
+        };
+        let (Some(draw), Some(id)) = (draw, cur) else { continue };
+        let Some((name, json)) = pipes.get(&id) else { continue };
+        draws.push(PassDraw {
+            pipeline: json.clone(),
+            label: name.clone(),
+            binds: binds.values().map(clone_bind).collect(),
+            viewport,
+            scissor,
+            raster,
+            blend_color,
+            draw,
+        });
+    }
+    WholePass { attachments, draws }
 }
 
 /// "all" capture mode: the pipelines already captured (the first draw of each distinct pipeline is taken), and the
@@ -5062,6 +5806,11 @@ const CAP_ALL_BYTES: u64 = 512 << 20;
 fn capture_scan(recorded: &[Recorded]) -> Option<Capture> {
     let filter = std::fs::read_to_string("/var/local/relish-nmb-capture").unwrap_or_default().trim().to_string();
     let filter = if filter.is_empty() { "Xghc".to_string() } else { filter };
+    // "pass:FILTER": the whole render pass the matching draw is in (WholePass)
+    let (whole, filter) = match filter.strip_prefix("pass:") {
+        Some(f) => (true, f.to_string()),
+        None => (false, filter),
+    };
     // "all": the first draw of every distinct pipeline (Xghc once), up to CAP_ALL_MAX captures and CAP_ALL_BYTES.
     // "wide[:N]": the first draw of every distinct pipeline, target size and scissor (Xghc once), up to N captures
     // (default 128) and 1 GB: the later draws of a pipeline into other layers (the menu bar's, a lock screen's clock)
@@ -5090,7 +5839,64 @@ fn capture_scan(recorded: &[Recorded]) -> Option<Capture> {
     }
     let pipes = CAP_PIPES.lock().unwrap_or_else(|e| e.into_inner());
     let pipes = pipes.as_ref()?;
-    for r in recorded {
+    let mut seen_names: Vec<String> = Vec::new();
+    for (pass_index, r) in recorded.iter().enumerate() {
+        // compute dispatches (Core Image's ci_* kernels, 2026-12-13): the first dispatch of each matching pipeline
+        if let Recorded::Compute(cmds) = r {
+            let mut binds: HashMap<(u32, u8, u32), Bind> = HashMap::new();
+            let mut tg: Vec<(u32, u32)> = Vec::new();
+            let mut cur: Option<u64> = None;
+            for c in cmds {
+                match c {
+                    ComputeCmd::Bind(b) => {
+                        let key = match b {
+                            Bind::Buffer(s, _, _, i) | Bind::Bytes(s, _, i) => (*s, 0, *i),
+                            Bind::Texture(s, _, i) => (*s, 1, *i),
+                            Bind::Sampler(s, _, i) => (*s, 2, *i),
+                        };
+                        binds.insert(key, clone_bind(b));
+                    }
+                    ComputeCmd::Pipeline(p) => cur = Some(p.id()),
+                    ComputeCmd::Threadgroup(len, i) => {
+                        tg.retain(|(_, j)| j != i);
+                        tg.push((*len, *i));
+                    }
+                    ComputeCmd::Dispatch(n, per, threads) => {
+                        let Some(id) = cur else { continue };
+                        let Some((name, json)) = pipes.get(&id) else { continue };
+                        if !all && seen_names.len() < 16 && !seen_names.contains(name) {
+                            seen_names.push(name.clone());
+                        }
+                        if !all && !names.iter().any(|f| !f.is_empty() && name.contains(f.as_str())) {
+                            continue;
+                        }
+                        let mut seen = CAP_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                        if !seen.get_or_insert_with(Default::default).insert(id ^ 0x5eed_c0de) {
+                            continue;
+                        }
+                        drop(seen);
+                        let index = CAPTURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                        return Some(Capture {
+                            index,
+                            pass: pass_index,
+                            pipeline: json.clone(),
+                            label: name.clone(),
+                            binds: binds.values().map(clone_bind).collect(),
+                            viewport: None,
+                            scissor: None,
+                            raster: None,
+                            blend_color: None,
+                            depth_stencil: false,
+                            draw: CapDraw::Dispatch(*n, *per, *threads),
+                            target: None,
+                            threadgroup: tg.clone(),
+                            whole: None,
+                        });
+                    }
+                }
+            }
+            continue;
+        }
         let Recorded::Render(pass, cmds) = r else { continue };
         let mut binds: HashMap<(u32, u8, u32), Bind> = HashMap::new();
         let mut cur: Option<u64> = None;
@@ -5137,7 +5943,18 @@ fn capture_scan(recorded: &[Recorded]) -> Option<Capture> {
                 _ => None,
             };
             let (Some(draw), Some(id)) = (draw, cur) else { continue };
-            let Some((name, json)) = pipes.get(&id) else { continue };
+            let Some((name, json)) = pipes.get(&id) else {
+                if seen_names.len() < 16 {
+                    let n = format!("unknown pipeline {id:#x}");
+                    if !seen_names.contains(&n) {
+                        seen_names.push(n);
+                    }
+                }
+                continue;
+            };
+            if !all && seen_names.len() < 16 && !seen_names.contains(name) {
+                seen_names.push(name.clone());
+            }
             if all {
                 let mut seen = CAP_SEEN.lock().unwrap_or_else(|e| e.into_inner());
                 let seen = seen.get_or_insert_with(Default::default);
@@ -5184,6 +6001,7 @@ fn capture_scan(recorded: &[Recorded]) -> Option<Capture> {
             let index = CAPTURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             return Some(Capture {
                 index,
+                pass: pass_index,
                 pipeline: json.clone(),
                 label: name.clone(),
                 binds: binds.values().map(clone_bind).collect(),
@@ -5194,7 +6012,20 @@ fn capture_scan(recorded: &[Recorded]) -> Option<Capture> {
                 depth_stencil,
                 draw,
                 target,
+                threadgroup: Vec::new(),
+                whole: whole.then(|| pass_draws(pass, cmds, pipes)),
             });
+        }
+    }
+    // a name filter that matched nothing in this command buffer: what it saw, at most every 2 s (why a capture
+    // never comes)
+    if !all && !seen_names.is_empty() {
+        static TOLD: Mutex<Option<Instant>> = Mutex::new(None);
+        let mut t = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+        if t.is_none_or(|t| t.elapsed().as_secs() >= 2) {
+            *t = Some(Instant::now());
+            note(&format!("capture: no draw matches {names:?} ({} captures so far); pipelines seen: {}",
+                CAPTURES.load(std::sync::atomic::Ordering::Relaxed), seen_names.join(" | ")));
         }
     }
     None
@@ -5202,6 +6033,146 @@ fn capture_scan(recorded: &[Recorded]) -> Option<Capture> {
 
 /// Writes a capture once the GPU is done with its command buffer (the driver lock held: textures are read back
 /// through gallium).
+
+/// A capture's file of a buffer's bytes (each buffer once, by its contents' address).
+fn cap_buffer_file(dir: &str, b: &Buffer, files: &mut HashMap<u64, String>) -> String {
+    let key = b.contents() as u64;
+    if let Some(f) = files.get(&key) {
+        return f.clone();
+    }
+    let name = format!("buf-{}.bin", files.len());
+    let bytes = b.as_slice();
+    let bytes = &bytes[..bytes.len().min(128 << 20)];
+    CAP_BYTES.fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    if let Err(e) = std::fs::write(format!("{dir}/{name}"), bytes) {
+        note(&format!("capture: {dir}/{name}: {e}"));
+    }
+    files.insert(key, name.clone());
+    name
+}
+
+/// A capture's description of a texture and its files (each texture once, by id): `"id":..,"type":..,...,"files":[..]`.
+fn cap_texture_fields(dir: &str, t: &Texture, texs: &mut HashMap<u64, String>) -> String {
+    if let Some(f) = texs.get(&t.id()) {
+        return f.clone();
+    }
+    let k = texs.len();
+    let d = t.descriptor().clone();
+    let mtl_type = match d.texture_type {
+        TextureType::D2 => 2,
+        TextureType::D2Array => 3,
+        TextureType::D3 => 7,
+        TextureType::D2Multisample => 4,
+        TextureType::D2MultisampleArray => 8,
+    };
+    let bpp = unsafe { crate::ffi::rg_format_bytes(d.pixel_format) };
+    let mut levels = Vec::new();
+    if bpp != 0 && d.sample_count <= 1 && crate::format_block(d.pixel_format) == (1, 1) {
+        let slices = if d.texture_type.is_array() { d.array_length.max(1) } else { 1 };
+        for level in 0..d.mipmap_level_count.max(1) {
+            let (w, h) = ((d.width >> level).max(1), (d.height >> level).max(1));
+            let depth = if d.texture_type == TextureType::D3 { (d.depth >> level).max(1) } else { 1 };
+            let (bpr, bpi) = (w * bpp, w * bpp * h);
+            let size = bpi as usize * depth as usize;
+            if size > 64 << 20 {
+                continue;
+            }
+            for slice in 0..slices {
+                let mut data = vec![0u8; size];
+                let region = Region { origin: [0, 0, 0], size: [w, h, depth] };
+                let name = format!("ptex-{k}-l{level}-s{slice}.bin");
+                if t.get_bytes(&mut data, bpr, bpi, region, level, slice).is_ok() {
+                    CAP_BYTES.fetch_add(data.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    let _ = std::fs::write(format!("{dir}/{name}"), &data);
+                    levels.push(format!(
+                        "{{\"level\":{level},\"slice\":{slice},\"file\":{},\"bytes_per_row\":{bpr},\"bytes_per_image\":{bpi}}}",
+                        jstr(&name)
+                    ));
+                }
+            }
+        }
+    }
+    let f = format!(
+        "\"id\":{k},\"type\":{mtl_type},\"format\":{},\"width\":{},\"height\":{},\"depth\":{},\"array_length\":{},\"levels\":{},\"usage\":{},\"samples\":{},\"files\":[{}]",
+        d.pixel_format, d.width, d.height, d.depth.max(1), d.array_length.max(1), d.mipmap_level_count.max(1), d.usage,
+        d.sample_count.max(1), levels.join(",")
+    );
+    texs.insert(t.id(), f.clone());
+    f
+}
+
+fn cap_draw_json(dir: &str, draw: &CapDraw, files: &mut HashMap<u64, String>) -> String {
+    match draw {
+        CapDraw::Draw(p, start, count, inst, base) => format!(
+            "{{\"kind\":\"draw\",\"primitive\":{},\"start\":{start},\"count\":{count},\"instances\":{inst},\"base_instance\":{base}}}",
+            *p as u32
+        ),
+        CapDraw::Indexed(p, count, it, ib, off, inst, bv, bi) => {
+            let f = cap_buffer_file(dir, ib, files);
+            format!(
+                "{{\"kind\":\"indexed\",\"primitive\":{},\"count\":{count},\"index_type\":{},\"index_file\":{},\"index_offset\":{off},\"instances\":{inst},\"base_vertex\":{bv},\"base_instance\":{bi}}}",
+                *p as u32,
+                *it as u32,
+                jstr(&f)
+            )
+        }
+        CapDraw::Dispatch(..) => "null".into(),
+    }
+}
+
+/// The "pass" object of a whole-pass capture.
+fn cap_pass_json(dir: &str, w: &WholePass, files: &mut HashMap<u64, String>) -> String {
+    let samplers = CAP_SAMPLERS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().cloned().unwrap_or_default();
+    let mut texs: HashMap<u64, String> = HashMap::new();
+    let opt = |o: Option<String>| o.unwrap_or_else(|| "null".into());
+    let atts: Vec<String> = w
+        .attachments
+        .iter()
+        .map(|(i, t, level, slice, load, cc)| {
+            format!(
+                "{{\"index\":{i},\"level\":{level},\"slice\":{slice},\"load\":{},\"clear\":[{},{},{},{}],\"texture\":{{{}}}}}",
+                jstr(load), jnum(cc[0]), jnum(cc[1]), jnum(cc[2]), jnum(cc[3]),
+                cap_texture_fields(dir, t, &mut texs)
+            )
+        })
+        .collect();
+    let mut draws = Vec::new();
+    for d in &w.draws {
+        let (mut bufs, mut bytes, mut tx, mut smps) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for b in &d.binds {
+            match b {
+                Bind::Buffer(st, buf, off, i) => {
+                    let f = cap_buffer_file(dir, buf, files);
+                    bufs.push(format!("{{\"stage\":{st},\"index\":{i},\"file\":{},\"offset\":{off}}}", jstr(&f)));
+                }
+                Bind::Bytes(st, v, i) => bytes.push(format!("{{\"stage\":{st},\"index\":{i},\"hex\":\"{}\"}}", hex(v))),
+                Bind::Texture(st, t, i) => {
+                    tx.push(format!("{{\"stage\":{st},\"index\":{i},{}}}", cap_texture_fields(dir, t, &mut texs)))
+                }
+                Bind::Sampler(st, smp, i) => {
+                    let desc = samplers.get(&smp.id()).cloned().unwrap_or_else(|| "null".into());
+                    smps.push(format!("{{\"stage\":{st},\"index\":{i},\"descriptor\":{desc}}}"));
+                }
+            }
+        }
+        draws.push(format!(
+            "{{\"label\":{},\"pipeline\":{},\"viewport\":{},\"scissor\":{},\"raster\":{},\"blend_color\":{},\"buffers\":[{}],\"bytes\":[{}],\"textures\":[{}],\"samplers\":[{}],\"draw\":{}}}",
+            jstr(&d.label),
+            d.pipeline,
+            opt(d.viewport.map(|v| format!("[{},{},{},{},{},{}]", jnum(v[0]), jnum(v[1]), jnum(v[2]), jnum(v[3]), jnum(v[4]), jnum(v[5])))),
+            opt(d.scissor.map(|s| format!("[{},{},{},{}]", s[0], s[1], s[2], s[3]))),
+            opt(d.raster.map(|(cu, wi, l)| format!("{{\"cull\":{cu},\"winding\":{wi},\"lines\":{l}}}"))),
+            opt(d.blend_color.map(|b| format!("[{},{},{},{}]", jnum(b[0] as f64), jnum(b[1] as f64), jnum(b[2] as f64), jnum(b[3] as f64)))),
+            bufs.join(","),
+            bytes.join(","),
+            tx.join(","),
+            smps.join(","),
+            cap_draw_json(dir, &d.draw, files)
+        ));
+    }
+    format!("{{\"attachments\":[{}],\"draws\":[{}]}}", atts.join(","), draws.join(","))
+}
+
 fn capture_write(c: Capture) {
     let n = c.index;
     // the process id in the name: with every process on relish-metal, each captures its own (replay-all.sh takes all)
@@ -5244,7 +6215,7 @@ fn capture_write(c: Capture) {
                 };
                 let bpp = unsafe { crate::ffi::rg_format_bytes(d.pixel_format) };
                 let mut levels = Vec::new();
-                if bpp != 0 && d.sample_count <= 1 {
+                if bpp != 0 && d.sample_count <= 1 && crate::format_block(d.pixel_format) == (1, 1) {
                     let slices = if d.texture_type.is_array() { d.array_length.max(1) } else { 1 };
                     for level in 0..d.mipmap_level_count.max(1) {
                         let (w, h) = ((d.width >> level).max(1), (d.height >> level).max(1));
@@ -5290,6 +6261,10 @@ fn capture_write(c: Capture) {
             "{{\"kind\":\"draw\",\"primitive\":{},\"start\":{start},\"count\":{count},\"instances\":{inst},\"base_instance\":{base}}}",
             *p as u32
         ),
+        CapDraw::Dispatch(n, per, threads) => format!(
+            "{{\"kind\":\"dispatch\",\"grid\":[{},{},{}],\"per_group\":[{},{},{}],\"threads\":{threads}}}",
+            n[0], n[1], n[2], per[0], per[1], per[2]
+        ),
         CapDraw::Indexed(p, count, it, ib, off, inst, bv, bi) => {
             let f = buffer_file(ib, &mut files);
             format!(
@@ -5302,8 +6277,10 @@ fn capture_write(c: Capture) {
     };
     let opt = |o: Option<String>| o.unwrap_or_else(|| "null".into());
     let json = format!(
-        "{{\"label\":{},\"pipeline\":{},\"target\":{},\"viewport\":{},\"scissor\":{},\"raster\":{},\"blend_color\":{},\"depth_stencil\":{},\"buffers\":[{}],\"bytes\":[{}],\"textures\":[{}],\"samplers\":[{}],\"draw\":{}}}\n",
+        "{{\"label\":{},\"pass\":{},\"threadgroup_memory\":[{}],\"pipeline\":{},\"target\":{},\"viewport\":{},\"scissor\":{},\"raster\":{},\"blend_color\":{},\"depth_stencil\":{},\"buffers\":[{}],\"bytes\":[{}],\"textures\":[{}],\"samplers\":[{}],\"draw\":{}}}\n",
         jstr(&c.label),
+        c.whole.as_ref().map_or("null".to_string(), |w| cap_pass_json(&dir, w, &mut files)),
+        c.threadgroup.iter().map(|(l, i)| format!("{{\"index\":{i},\"length\":{l}}}")).collect::<Vec<_>>().join(","),
         c.pipeline,
         opt(c.target.map(|(f, w, h, l, cc)| format!(
             "{{\"format\":{f},\"width\":{w},\"height\":{h},\"load\":{},\"clear\":[{},{},{},{}]}}",

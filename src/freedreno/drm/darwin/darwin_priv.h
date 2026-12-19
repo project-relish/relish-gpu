@@ -29,6 +29,7 @@ struct darwin_device {
    uint32_t inflight[8];
    unsigned inflight_count;
    uint32_t last_fence;        /* the newest kernel fence this client was given (under submit_lock) */
+   uint32_t passed_fence;      /* the newest kernel fence known to have passed (a wait or a check said so; atomic) */
    /* BOs freed while GPU work submitted before their free could still use them: the kernel unmaps and unwires (or
     * hands the pages back to the pool) at BoFree, and its submits hold no BO references, so the BoFree and the
     * address waits until that work's fence has passed (darwin_reap) */

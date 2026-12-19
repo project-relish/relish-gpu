@@ -10,6 +10,11 @@
 
 #include "darwin_priv.h"
 
+#include <stdio.h>
+#include "util/os_time.h"
+
+extern void relish_note_c(const char *line) __attribute__((weak));
+
 static uint64_t
 alloc_iova(struct fd_device *dev, uint32_t size)
 {
@@ -147,6 +152,22 @@ darwin_bo_close_handle(struct fd_bo *bo)
    darwin_free_later(bo->dev, db->kernel_handle, bo->iova, bo->size);
 }
 
+/* A refused allocation goes to relish-metal's log too (ERROR_MSG reaches only stderr, which a system process has
+ * nowhere): WindowServer died on one with nothing logged (2026-12-13). At most one line a second. */
+static void
+note_refused(const char *what, uint32_t size, unsigned kr)
+{
+   static uint64_t last_ns;
+   uint64_t now = os_time_get_nano();
+   if (!relish_note_c || now - last_ns < 1000000000ull)
+      return;
+   last_ns = now;
+   char line[200];
+   snprintf(line, sizeof(line), "darwin: %s of %u KB refused (0x%x)%s", what, size >> 10, kr,
+            kr == 0xe00002bd ? ": the kernel's GPU pool policy (cap, or the compositor's reserve)" : "");
+   relish_note_c(line);
+}
+
 struct fd_bo *
 darwin_bo_new(struct fd_device *dev, uint32_t size, uint32_t flags)
 {
@@ -157,8 +178,10 @@ darwin_bo_new(struct fd_device *dev, uint32_t size, uint32_t flags)
       darwin_reap(dev, true);
       iova = alloc_iova(dev, size);
    }
-   if (!iova)
+   if (!iova) {
+      note_refused("GPU address range for a buffer", size, 0);
       return NULL;
+   }
 
    struct NativeAdrenoAbiBoAlloc alloc = {.bytes = size, .align_log2 = 12, .contiguous = 0};
    struct NativeAdrenoAbiBoAllocReply reply = {0};
@@ -170,6 +193,7 @@ darwin_bo_new(struct fd_device *dev, uint32_t size, uint32_t flags)
    }
    if (kr != KERN_SUCCESS) {
       ERROR_MSG("BoAlloc(%u) failed: 0x%x", size, kr);
+      note_refused("BoAlloc", size, kr);
       darwin_free_iova(dev, iova, size);
       return NULL;
    }
@@ -184,6 +208,7 @@ darwin_bo_new(struct fd_device *dev, uint32_t size, uint32_t flags)
    kr = darwin_call(dev, NativeAdrenoMethodBoMap, &map, sizeof(map), &mapped, sizeof(mapped));
    if (kr != KERN_SUCCESS) {
       ERROR_MSG("BoMap(%u at 0x%llx) failed: 0x%x", size, (unsigned long long)iova, kr);
+      note_refused("BoMap", size, kr);
       struct NativeAdrenoAbiBoFree undo = {.handle = reply.handle};
       darwin_call(dev, NativeAdrenoMethodBoFree, &undo, sizeof(undo), NULL, 0);
       darwin_free_iova(dev, iova, size);

@@ -229,6 +229,9 @@ extern "C" {
     pub fn rg_fill_buffer(dev: *mut rg_device, buf: *mut rg_buffer, offset: u64, size: u64, value: u8);
 
     pub fn rg_format_bytes(mtl_pixel_format: u32) -> u32;
+    pub fn rg_format_block(mtl_pixel_format: u32, w: *mut u32, h: *mut u32);
+    /// linked-NIR cache hits, stores; ir3 variants created, disk cache hits, ns compiling, ns draws waited
+    pub fn rg_shader_stats(out: *mut u64);
     pub fn rg_texture_create(
         dev: *mut rg_device,
         mtl_pixel_format: u32,

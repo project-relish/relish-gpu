@@ -10,8 +10,16 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #ifdef __APPLE__
+#include <TargetConditionals.h>
 #include <mach/mach.h>
+#if TARGET_OS_OSX
 #include <mach/mach_vm.h>
+#else
+/* the iPhoneOS SDK's mach_vm.h is an #error; the call itself is in libsystem_kernel on iOS too */
+extern kern_return_t mach_vm_region(vm_map_read_t target_task, mach_vm_address_t *address, mach_vm_size_t *size,
+                                    vm_region_flavor_t flavor, vm_region_info_t info, mach_msg_type_number_t *infoCnt,
+                                    mach_port_t *object_name);
+#endif
 #endif
 
 #include "compiler/glsl_types.h"
@@ -35,11 +43,26 @@
 #include "relish_gallium.h"
 #include "util/disk_cache.h"
 #include "util/disk_cache_os.h"
+#include "compiler/nir/nir_serialize.h"
+#include "util/blob.h"
+#include "util/mesa-blake3.h"
+/* build-m2.sh writes it: a hash of Mesa's sources, our patches and this file (the linked-NIR cache's identity) */
+#if __has_include("relish_nir_cache_id.h")
+#include "relish_nir_cache_id.h"
+#else
+#define RELISH_NIR_CACHE_ID "unversioned"
+#endif
 /* relish-metal's log (librelish_nmb.dylib defines it) */
 extern void relish_note_c(const char *line) __attribute__((weak));
 #define rg_note_c relish_note_c
 #include "freedreno/freedreno_screen.h"
 #include "ir3/ir3_nir.h"
+/* from gallium freedreno's ir3/ir3_gallium.h, which needs freedreno's own folder on the include path */
+struct ir3_shader_state;
+struct util_debug_callback;
+struct ir3_shader *ir3_get_shader(struct ir3_shader_state *hwcso);
+struct ir3_shader_variant *ir3_shader_variant(struct ir3_shader *shader, struct ir3_shader_key key, bool binning_pass,
+                                              struct util_debug_callback *debug);
 
 struct renderonly;
 struct pipe_screen *fd_screen_create(int fd, const struct pipe_screen_config *config, struct renderonly *ro);
@@ -414,6 +437,11 @@ lower_input_attachments(nir_shader *nir, const rg_binding *bindings, uint32_t n)
             out->data.location = FRAG_RESULT_DATA0 + color;
          }
          out->data.fb_fetch_output = true;
+         /* raster order (Metal programmable blending: each fragment sees the ones drawn before it). On the variable,
+          * not only in info: nir_gather_info recomputes info.fs.fbfetch_coherent from ACCESS_COHERENT, and without it
+          * freedreno's GMEM path left overlapping fragments unordered (GRAS_SC_CNTL NO_FLUSH): RenderBox's uber path
+          * draws lost their coverage sums row by row, the striped gradient icons (sysmem always orders, 2026-12-13) */
+         out->data.access |= ACCESS_COHERENT;
          b.cursor = nir_before_instr(instr);
          nir_def *v = nir_load_var(&b, out);
          unsigned bits = in->def.bit_size, comps = in->def.num_components;
@@ -437,7 +465,7 @@ lower_input_attachments(nir_shader *nir, const rg_binding *bindings, uint32_t n)
    }
    if (progress) {
       nir->info.fs.uses_fbfetch_output = true;
-      nir->info.fs.fbfetch_coherent = true; /* rasterization order: each fragment sees the ones drawn before it */
+      nir->info.fs.fbfetch_coherent = true; /* also ACCESS_COHERENT on the variable above, which gather_info keeps */
    }
    return nir_progress(progress, impl, nir_metadata_none);
 }
@@ -603,8 +631,9 @@ shared_var_info(const struct glsl_type *type, unsigned *size, unsigned *align)
 /* SSBO loads narrower than 32 bits, as 32-bit loads (the bytes shifted out). ir3 reads a 16-bit SSBO element with a
  * U16 ldib, whose offset is in 16-bit units of a 16-bit (R16_UINT) descriptor: Turnip makes one, gallium freedreno makes
  * only R32_UINT buffer descriptors, through which a 16-bit load reads the wrong address. Core Animation's general
- * shader (VfxXgh / Xghc) reads its storage buffers as u16[] too, and drew black (WindowServer, 2026-12-11). Stores and
- * every other access are left as they are. */
+ * shader (VfxXgh / Xghc) reads its storage buffers as u16[] too, and the icon services agent's uber_fragment its
+ * uniforms' 16-bit fields: green and alpha came out garbage, so Settings' icons drew black (2026-12-13, capture 733-8).
+ * Stores and every other access are left as they are. */
 static nir_mem_access_size_align
 ssbo_loads_32(nir_intrinsic_op intrin, uint8_t bytes, uint8_t bit_size, uint32_t align_mul, uint32_t align_offset,
               bool offset_is_const, enum gl_access_qualifier access, const void *data)
@@ -615,6 +644,28 @@ ssbo_loads_32(nir_intrinsic_op intrin, uint8_t bytes, uint8_t bit_size, uint32_t
                                           .shift = nir_mem_access_shift_method_scalar};
    return (nir_mem_access_size_align){.num_components = bytes / (bit_size / 8), .bit_size = bit_size, .align = 1,
                                        .shift = nir_mem_access_shift_method_scalar};
+}
+
+/* nir_lower_explicit_io takes ir3's max_offset_shift (relish compiles with ir3's NIR options), so a 16-bit SSBO load
+ * arrives with offset_shift 1: its offset counts 16-bit units. nir_lower_mem_access_bit_sizes does not handle
+ * offset_shift ("TODO add support for offset_shift", an assert release builds drop) and read such a load's 32-bit
+ * replacement at half its byte offset: the Dec 11 lowering then drew WindowServer black, and the uber_fragment's green
+ * and alpha stayed wrong (2026-12-13). The loads ssbo_loads_32 rewrites get their offset back in bytes first; ir3's
+ * lower_io_offsets picks its own units again later. */
+static bool
+ssbo_load_offset_in_bytes(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_ssbo)
+      return false;
+   unsigned shift = nir_intrinsic_offset_shift(intr);
+   uint32_t align = nir_combined_align(nir_intrinsic_align_mul(intr), nir_intrinsic_align_offset(intr));
+   if (!shift || (intr->def.bit_size >= 32 && align >= 4))
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_src *offset = nir_get_io_offset_src(intr);
+   nir_src_rewrite(offset, nir_ishl_imm(b, offset->ssa, shift));
+   nir_intrinsic_set_offset_shift(intr, 0);
+   return true;
 }
 
 /* metal2vulkan SPIR-V of one stage -> NIR in gallium's model (Vulkan set/binding -> gallium slots), not yet finalized */
@@ -671,10 +722,10 @@ compile_nir(rg_device *dev, mesa_shader_stage stage, const uint32_t *words, uint
    }
    NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_uniform | nir_var_image, NULL);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ubo | nir_var_mem_ssbo, nir_address_format_32bit_index_offset);
-   /* off by default: on, WindowServer drew only black (2026-12-11, boot 23); /var/local/relish-nmb-ssbo32 turns it on for
-    * shaders compiled from then on (a test) */
-   if (access("/var/local/relish-nmb-ssbo32", F_OK) == 0) {
+   /* narrow SSBO loads as 32-bit loads, their offsets in bytes first (ssbo_load_offset_in_bytes) */
+   {
       const nir_lower_mem_access_bit_sizes_options ssbo32 = {.callback = ssbo_loads_32, .modes = nir_var_mem_ssbo};
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, ssbo_load_offset_in_bytes, nir_metadata_control_flow, NULL);
       NIR_PASS(_, nir, nir_lower_mem_access_bit_sizes, &ssbo32);
    }
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const, nir_address_format_32bit_offset);
@@ -682,8 +733,6 @@ compile_nir(rg_device *dev, mesa_shader_stage stage, const uint32_t *words, uint
    NIR_PASS(_, nir, nir_lower_vars_to_explicit_types, nir_var_mem_shared, shared_var_info);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_shared, nir_address_format_32bit_offset);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global, nir_address_format_64bit_global);
-   if (stage == MESA_SHADER_COMPUTE)
-      NIR_PASS(_, nir, nir_lower_compute_system_values, NULL);
    /* [[point_coord]] (SPIR-V PointCoord) is a system value to spirv_to_nir and ir3 has no load_point_coord: as the
     * PNTC varying it is the a6xx's sprite-coordinate replacement (the rasterizer's sprite_coord_enable bit 8). Core
     * Animation's fragment shaders read it (WindowServer, 2026-12-11: "Unhandled intrinsic type: load_point_coord"). */
@@ -692,6 +741,13 @@ compile_nir(rg_device *dev, mesa_shader_stage stage, const uint32_t *words, uint
       NIR_PASS(_, nir, nir_lower_sysvals_to_varyings, &sysvals);
    }
    NIR_PASS(_, nir, nir_lower_system_values);
+   /* after nir_lower_system_values, which is what turns SPIR-V's system-value variables into intrinsics: the
+    * compute ones in terms of what ir3 has, local_invocation_index from local_invocation_id among them (ir3 has no
+    * load_local_invocation_index: "Unhandled intrinsic type", iOS 27's backboardd compute kernels, 2026-12-13) */
+   if (stage == MESA_SHADER_COMPUTE) {
+      const nir_lower_compute_system_values_options csv = {.lower_local_invocation_index = true};
+      NIR_PASS(_, nir, nir_lower_compute_system_values, &csv);
+   }
    NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp | nir_var_shader_temp, NULL);
    NIR_PASS(_, nir, nir_opt_dce);
 
@@ -763,9 +819,35 @@ rg_compute_create(rg_device *dev, const uint32_t *words, uint32_t nwords, const 
    cs->block[1] = nir->info.workgroup_size[1];
    cs->block[2] = nir->info.workgroup_size[2];
    screen->finalize_nir(screen, nir, true);
+   /* ir3 finalization can introduce load_local_invocation_index while lowering subgroup
+    * intrinsics. Lower it again after finalization; the earlier pass in compile_nir cannot
+    * see those newly introduced loads. */
+   {
+      const nir_lower_compute_system_values_options csv = {.lower_local_invocation_index = true};
+      NIR_PASS(_, nir, nir_lower_compute_system_values, &csv);
+   }
    struct pipe_compute_state state = {.ir_type = PIPE_SHADER_IR_NIR, .prog = nir, .static_shared_mem = nir->info.shared_size};
    cs->cso = dev->ctx->create_compute_state(dev->ctx, &state);
    if (!cs->cso) {
+      free(cs);
+      return NULL;
+   }
+   /* Compile the kernel now: freedreno compiles a compute shader at its first dispatch and, when ir3 cannot, used
+    * the NULL variant anyway (fd6_launch_grid: cp->v->shader_id; iOS 27's backboardd died there with SIGSEGV at 0xc
+    * a few seconds into every start and the watchdog rebooted the phone, 2026-12-13). A kernel ir3 refuses is now a
+    * refused pipeline, logged with its entry point; the variant is ir3's cached one, so the first dispatch no longer
+    * stalls on the compile either. The a6xx compute CSO (fd6_compute.h, C++) starts with the ir3 hwcso pointer. */
+   struct ir3_shader_state *hwcso = *(struct ir3_shader_state **)cs->cso;
+   struct ir3_shader_key key = {0};
+   struct ir3_shader_variant *v = hwcso ? ir3_shader_variant(ir3_get_shader(hwcso), key, false, NULL) : NULL;
+   if (!v) {
+      char line[300];
+      snprintf(line, sizeof(line), "refused: compute kernel %s does not compile in ir3 (its pipeline is refused)",
+               entry ? entry : "?");
+      fprintf(stderr, "relish_gallium: %s\n", line);
+      if (rg_note_c)
+         rg_note_c(line);
+      dev->ctx->delete_compute_state(dev->ctx, cs->cso);
       free(cs);
       return NULL;
    }
@@ -982,6 +1064,46 @@ mtl_format(uint32_t f)
    case 253: return PIPE_FORMAT_S8_UINT;             /* Stencil8 */
    case 255: return PIPE_FORMAT_Z24_UNORM_S8_UINT;   /* Depth24Unorm_Stencil8 */
    case 260: return PIPE_FORMAT_Z32_FLOAT_S8X24_UINT; /* Depth32Float_Stencil8 */
+   /* block-compressed formats the a6xx samples (iOS 27's backboardd: "pixel format 204", ASTC 4x4, 2026-12-13): ETC2 /
+    * EAC and ASTC LDR. Sampled only (no render target); rows of a region are rows of blocks (rg_format_block). */
+   case 170: return PIPE_FORMAT_ETC2_R11_UNORM;      /* EAC_R11Unorm */
+   case 172: return PIPE_FORMAT_ETC2_R11_SNORM;      /* EAC_R11Snorm */
+   case 174: return PIPE_FORMAT_ETC2_RG11_UNORM;     /* EAC_RG11Unorm */
+   case 176: return PIPE_FORMAT_ETC2_RG11_SNORM;     /* EAC_RG11Snorm */
+   case 178: return PIPE_FORMAT_ETC2_RGBA8;          /* EAC_RGBA8 */
+   case 179: return PIPE_FORMAT_ETC2_SRGBA8;         /* EAC_RGBA8_sRGB */
+   case 180: return PIPE_FORMAT_ETC2_RGB8;           /* ETC2_RGB8 */
+   case 181: return PIPE_FORMAT_ETC2_SRGB8;          /* ETC2_RGB8_sRGB */
+   case 182: return PIPE_FORMAT_ETC2_RGB8A1;         /* ETC2_RGB8A1 */
+   case 183: return PIPE_FORMAT_ETC2_SRGB8A1;        /* ETC2_RGB8A1_sRGB */
+   case 186: return PIPE_FORMAT_ASTC_4x4_SRGB;       /* ASTC_4x4_sRGB */
+   case 187: return PIPE_FORMAT_ASTC_5x4_SRGB;
+   case 188: return PIPE_FORMAT_ASTC_5x5_SRGB;
+   case 189: return PIPE_FORMAT_ASTC_6x5_SRGB;
+   case 190: return PIPE_FORMAT_ASTC_6x6_SRGB;
+   case 192: return PIPE_FORMAT_ASTC_8x5_SRGB;
+   case 193: return PIPE_FORMAT_ASTC_8x6_SRGB;
+   case 194: return PIPE_FORMAT_ASTC_8x8_SRGB;
+   case 195: return PIPE_FORMAT_ASTC_10x5_SRGB;
+   case 196: return PIPE_FORMAT_ASTC_10x6_SRGB;
+   case 197: return PIPE_FORMAT_ASTC_10x8_SRGB;
+   case 198: return PIPE_FORMAT_ASTC_10x10_SRGB;
+   case 199: return PIPE_FORMAT_ASTC_12x10_SRGB;
+   case 200: return PIPE_FORMAT_ASTC_12x12_SRGB;
+   case 204: return PIPE_FORMAT_ASTC_4x4;            /* ASTC_4x4_LDR */
+   case 205: return PIPE_FORMAT_ASTC_5x4;
+   case 206: return PIPE_FORMAT_ASTC_5x5;
+   case 207: return PIPE_FORMAT_ASTC_6x5;
+   case 208: return PIPE_FORMAT_ASTC_6x6;
+   case 210: return PIPE_FORMAT_ASTC_8x5;
+   case 211: return PIPE_FORMAT_ASTC_8x6;
+   case 212: return PIPE_FORMAT_ASTC_8x8;
+   case 213: return PIPE_FORMAT_ASTC_10x5;
+   case 214: return PIPE_FORMAT_ASTC_10x6;
+   case 215: return PIPE_FORMAT_ASTC_10x8;
+   case 216: return PIPE_FORMAT_ASTC_10x10;
+   case 217: return PIPE_FORMAT_ASTC_12x10;
+   case 218: return PIPE_FORMAT_ASTC_12x12;
    default: return PIPE_FORMAT_NONE;
    }
 }
@@ -991,6 +1113,15 @@ rg_format_bytes(uint32_t f)
 {
    enum pipe_format pf = mtl_format(f);
    return pf == PIPE_FORMAT_NONE ? 0 : util_format_get_blocksize(pf);
+}
+
+/* the format's block in pixels (1x1 for every uncompressed format; rg_format_bytes is the bytes of one block) */
+void
+rg_format_block(uint32_t f, uint32_t *w, uint32_t *h)
+{
+   enum pipe_format pf = mtl_format(f);
+   *w = pf == PIPE_FORMAT_NONE ? 1 : util_format_get_blockwidth(pf);
+   *h = pf == PIPE_FORMAT_NONE ? 1 : util_format_get_blockheight(pf);
 }
 
 rg_texture *
@@ -1258,9 +1389,12 @@ rg_sampler_create(rg_device *dev, const rg_sampler_desc *d)
    st.mag_img_filter = d->mag_filter == 1 ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST;
    st.min_img_filter = d->min_filter == 1 ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST;
    st.min_mip_filter = d->mipmap_mode == 1 ? PIPE_TEX_MIPFILTER_LINEAR : PIPE_TEX_MIPFILTER_NEAREST;
-   st.lod_bias = d->lod_bias;
-   st.min_lod = d->min_lod;
-   st.max_lod = d->max_lod;
+   /* the a6xx holds these as fixed point (TEX_SAMP_0 LOD_BIAS, TEX_SAMP_1 MIN_LOD/MAX_LOD: 4.8 bits), and fd6's packing
+    * masks without clamping: a maxLod of 16 or more (metal2vulkan hands up to 64, or the descriptor's FLT_MAX) wrapped
+    * to a small value or 0, so mipmapped samples read the base level. Clamped as Turnip does (tu_CreateSampler). */
+   st.lod_bias = CLAMP(d->lod_bias, -16.0f, 4095.0f / 256.0f);
+   st.min_lod = CLAMP(d->min_lod, 0.0f, 4095.0f / 256.0f);
+   st.max_lod = CLAMP(d->max_lod, 0.0f, 4095.0f / 256.0f);
    st.max_anisotropy = d->max_anisotropy > 1 ? MIN2((unsigned)d->max_anisotropy, 16) : 0;
    if (d->compare >= 0) {
       st.compare_mode = PIPE_TEX_COMPARE_R_TO_TEXTURE;
@@ -1431,6 +1565,150 @@ rg_link_optimize(nir_shader *s, void *data)
    ir3_optimize_loop((struct ir3_compiler *)data, &options, s);
 }
 
+/* The linked-NIR cache (2026-12-13): a render pipeline's two shaders as rg_shaders_create_linked leaves them
+ * (spirv_to_nir, relish's lowering, finalize and linking done), serialized in
+ * /var/local/relish-shader-cache/nir/<blake3>.nir. Every process redid that work for every pipeline it made: 20-700 ms
+ * per backboardd commit after a restart, 2-3 s for one of iconservicesagent's, and each app launch again. A cached
+ * pair goes to gallium as is; ir3 then finds its variants in its own disk cache (the same NIR, so the same key).
+ * Keyed by RELISH_NIR_CACHE_ID, the SPIR-V, entry points, specialization values and binding table.
+ * /var/local/relish-nmb-no-nir-cache: compile every time (a test). */
+uint64_t rg_nir_cache_stats[2]; /* hits, stores */
+
+static const char *
+rg_nir_cache_dir(void)
+{
+   static char dir[512];
+   static int state; /* 0 not yet, 1 usable, -1 not */
+   if (!state) {
+      const char *base = getenv("RELISH_SHADER_CACHE_DIR") ?: "/var/local/relish-shader-cache";
+      snprintf(dir, sizeof(dir), "%s/nir", base);
+      if (mkdir(dir, 01777) == 0)
+         chmod(dir, 01777);
+      state = !getenv("RELISH_NO_SHADER_CACHE") && access(dir, W_OK | X_OK) == 0 ? 1 : -1;
+   }
+   return state > 0 ? dir : NULL;
+}
+
+static void
+rg_nir_cache_words(blake3_hasher *h, const uint32_t *words, uint32_t nwords, const char *entry)
+{
+   _mesa_blake3_update(h, &nwords, sizeof(nwords));
+   _mesa_blake3_update(h, words, (size_t)nwords * 4);
+   const char *e = entry ? entry : "";
+   _mesa_blake3_update(h, e, strlen(e) + 1);
+}
+
+static void
+rg_nir_cache_key(char hex[BLAKE3_HEX_LEN], const uint32_t *vs_words, uint32_t vs_nwords, const char *vs_entry,
+                 const uint32_t *fs_words, uint32_t fs_nwords, const char *fs_entry, const rg_spec *spec, uint32_t nspec,
+                 const rg_binding *bindings, uint32_t nbindings)
+{
+   blake3_hasher h;
+   _mesa_blake3_init(&h);
+   _mesa_blake3_update(&h, RELISH_NIR_CACHE_ID, strlen(RELISH_NIR_CACHE_ID));
+   rg_nir_cache_words(&h, vs_words, vs_nwords, vs_entry);
+   rg_nir_cache_words(&h, fs_words, fs_nwords, fs_entry);
+   /* field by field: rg_binding has padding after `uniform` */
+   for (uint32_t i = 0; i < nspec; i++) {
+      uint64_t v[3] = {spec[i].id, spec[i].size, spec[i].value};
+      _mesa_blake3_update(&h, v, sizeof(v));
+   }
+   for (uint32_t i = 0; i < nbindings; i++) {
+      uint32_t v[5] = {bindings[i].set, bindings[i].binding, bindings[i].index, bindings[i].uniform, bindings[i].kind};
+      _mesa_blake3_update(&h, v, sizeof(v));
+   }
+   unsigned char key[BLAKE3_KEY_LEN];
+   _mesa_blake3_final(&h, key);
+   _mesa_blake3_format(hex, key);
+}
+
+/* file: "RGN1", vertex size, fragment size (uint32 each), then the two nir_serialize blobs */
+static bool
+rg_nir_cache_load(rg_device *dev, const char *dir, const char *hex, nir_shader **v, nir_shader **f)
+{
+   char path[640];
+   snprintf(path, sizeof(path), "%s/%s.nir", dir, hex);
+   FILE *fp = fopen(path, "rb");
+   if (!fp)
+      return false;
+   bool ok = false;
+   uint8_t *data = NULL;
+   struct stat st;
+   if (fstat(fileno(fp), &st) == 0 && st.st_size > 12 && (data = malloc(st.st_size)) &&
+       fread(data, 1, st.st_size, fp) == (size_t)st.st_size && memcmp(data, "RGN1", 4) == 0) {
+      uint32_t vn, fn;
+      memcpy(&vn, data + 4, 4);
+      memcpy(&fn, data + 8, 4);
+      if ((uint64_t)12 + vn + fn == (uint64_t)st.st_size) {
+         struct blob_reader r;
+         blob_reader_init(&r, data + 12, vn);
+         *v = nir_deserialize(NULL, dev->screen->nir_options[MESA_SHADER_VERTEX], &r);
+         bool vok = *v && !r.overrun;
+         blob_reader_init(&r, data + 12 + vn, fn);
+         *f = vok ? nir_deserialize(NULL, dev->screen->nir_options[MESA_SHADER_FRAGMENT], &r) : NULL;
+         ok = vok && *f && !r.overrun;
+         if (!ok) {
+            ralloc_free(*v);
+            ralloc_free(*f);
+            *v = *f = NULL;
+         }
+      }
+   }
+   free(data);
+   fclose(fp);
+   if (!ok) {
+      static int told;
+      if (told++ < 4 && relish_note_c) {
+         char line[700];
+         snprintf(line, sizeof(line), "linked-NIR cache: %s unreadable, compiled again", path);
+         relish_note_c(line);
+      }
+   }
+   return ok;
+}
+
+static void
+rg_nir_cache_store(const char *dir, const char *hex, const nir_shader *v, const nir_shader *f)
+{
+   struct blob bv, bf;
+   blob_init(&bv);
+   blob_init(&bf);
+   nir_serialize(&bv, v, false);
+   nir_serialize(&bf, f, false);
+   if (!bv.out_of_memory && !bf.out_of_memory) {
+      char path[640], tmp[700];
+      snprintf(path, sizeof(path), "%s/%s.nir", dir, hex);
+      snprintf(tmp, sizeof(tmp), "%s.%d.tmp", path, (int)getpid());
+      FILE *fp = fopen(tmp, "wb");
+      if (fp) {
+         uint32_t vn = (uint32_t)bv.size, fn = (uint32_t)bf.size;
+         bool ok = fwrite("RGN1", 1, 4, fp) == 4 && fwrite(&vn, 4, 1, fp) == 1 && fwrite(&fn, 4, 1, fp) == 1 &&
+                   fwrite(bv.data, 1, bv.size, fp) == bv.size && fwrite(bf.data, 1, bf.size, fp) == bf.size;
+         ok = fclose(fp) == 0 && ok;
+         if (ok && rename(tmp, path) == 0) {
+            chmod(path, 0666);
+            __atomic_fetch_add(&rg_nir_cache_stats[1], 1, __ATOMIC_RELAXED);
+         } else {
+            unlink(tmp);
+         }
+      }
+   }
+   blob_finish(&bv);
+   blob_finish(&bf);
+}
+
+/* for relish's slow-commit notes: linked-NIR cache hits and stores, then ir3's variants created, disk cache hits,
+ * ms compiling, ms draws waited (patches/mesa/0027) */
+extern uint64_t ir3_relish_stats[4];
+void
+rg_shader_stats(uint64_t out[6])
+{
+   out[0] = __atomic_load_n(&rg_nir_cache_stats[0], __ATOMIC_RELAXED);
+   out[1] = __atomic_load_n(&rg_nir_cache_stats[1], __ATOMIC_RELAXED);
+   for (int i = 0; i < 4; i++)
+      out[2 + i] = __atomic_load_n(&ir3_relish_stats[i], __ATOMIC_RELAXED);
+}
+
 static rg_shader *
 rg_shader_wrap(rg_device *dev, mesa_shader_stage st, nir_shader *nir)
 {
@@ -1480,6 +1758,26 @@ rg_shaders_create_linked(rg_device *dev, const uint32_t *vs_words, uint32_t vs_n
          return false;
       }
       return true;
+   }
+   /* the linked-NIR cache (rg_nir_cache_dir): only for the default compile (no test switches) */
+   const char *cdir = nozero || nopntc || rg_link_switch("no-nir-cache") ? NULL : rg_nir_cache_dir();
+   char hex[BLAKE3_HEX_LEN];
+   if (cdir) {
+      rg_nir_cache_key(hex, vs_words, vs_nwords, vs_entry, fs_words, fs_nwords, fs_entry, spec, nspec, bindings,
+                       nbindings);
+      nir_shader *cv = NULL, *cf = NULL;
+      if (rg_nir_cache_load(dev, cdir, hex, &cv, &cf)) {
+         __atomic_fetch_add(&rg_nir_cache_stats[0], 1, __ATOMIC_RELAXED);
+         *vs_out = rg_shader_wrap(dev, MESA_SHADER_VERTEX, cv);
+         *fs_out = rg_shader_wrap(dev, MESA_SHADER_FRAGMENT, cf);
+         if (!*vs_out || !*fs_out) {
+            rg_shader_destroy(dev, *vs_out);
+            rg_shader_destroy(dev, *fs_out);
+            *vs_out = *fs_out = NULL;
+            return false;
+         }
+         return true;
+      }
    }
    nir_shader *v = compile_nir(dev, MESA_SHADER_VERTEX, vs_words, vs_nwords, vs_entry, spec, nspec, bindings, nbindings);
    nir_shader *f = compile_nir(dev, MESA_SHADER_FRAGMENT, fs_words, fs_nwords, fs_entry, spec, nspec, bindings, nbindings);
@@ -1565,6 +1863,8 @@ rg_shaders_create_linked(rg_device *dev, const uint32_t *vs_words, uint32_t vs_n
          relish_note_c(line);
       }
    }
+   if (cdir)
+      rg_nir_cache_store(cdir, hex, v, f);
    *vs_out = rg_shader_wrap(dev, MESA_SHADER_VERTEX, v);
    *fs_out = rg_shader_wrap(dev, MESA_SHADER_FRAGMENT, f);
    if (!*vs_out || !*fs_out) {
@@ -2091,6 +2391,19 @@ rg_bind_render(rg_device *dev, rg_shader *vs, rg_shader *fs, rg_render_state *rs
 static const enum mesa_prim rg_prims[] = {MESA_PRIM_POINTS, MESA_PRIM_LINES, MESA_PRIM_LINE_STRIP,
                                           MESA_PRIM_TRIANGLES, MESA_PRIM_TRIANGLE_STRIP, MESA_PRIM_TRIANGLE_FAN};
 
+/* Metal restarts every indexed strip at the all-ones index (0xffff / 0xffffffff), always; Vulkan's translation enables
+ * primitiveRestart for strips. Without it freedreno draws 0xffff as a vertex and joins each strip to the next: long
+ * slivers across RenderBox's path_exterior strips (its signed coverage spikes: the streaked app icons, 2026-12-13). */
+static void
+rg_index_restart(struct pipe_draw_info *info, uint32_t mode, uint32_t index_size)
+{
+   if (rg_prims[mode] == MESA_PRIM_LINE_STRIP || rg_prims[mode] == MESA_PRIM_TRIANGLE_STRIP ||
+       rg_prims[mode] == MESA_PRIM_TRIANGLE_FAN) {
+      info->primitive_restart = true;
+      info->restart_index = index_size == 2 ? 0xffffu : 0xffffffffu;
+   }
+}
+
 void
 rg_draw(rg_device *dev, uint32_t mode, uint32_t first_vertex, uint32_t vertex_count, uint32_t instance_count,
         uint32_t base_instance)
@@ -2120,6 +2433,7 @@ rg_draw_indirect(rg_device *dev, uint32_t mode, rg_buffer *args, uint64_t offset
       info.index_size = index_size;
       info.index.resource = indices->res;
       info.max_index = ~0u;
+      rg_index_restart(&info, mode, index_size);
    }
    struct pipe_draw_indirect_info ind = {0};
    ind.buffer = args->res;
@@ -2144,6 +2458,7 @@ rg_draw_indexed(rg_device *dev, uint32_t mode, rg_buffer *indices, uint32_t inde
    info.start_instance = base_instance;
    info.index_bounds_valid = false;
    info.max_index = ~0u;
+   rg_index_restart(&info, mode, index_size);
    struct pipe_draw_start_count_bias draw = {.start = first_index, .count = index_count, .index_bias = base_vertex};
    dev->ctx->draw_vbo(dev->ctx, &info, 0, NULL, &draw, 1);
 }

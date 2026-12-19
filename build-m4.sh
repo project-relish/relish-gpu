@@ -4,14 +4,32 @@
 #   sh build-m4.sh 2>&1 | tee out/build-m4.log
 # Rust for arm64e (UniXNU's recipe): no prebuilt std, so cargo +1.98.0 -Z build-std from rust-src (RUSTC_BOOTSTRAP).
 #   DEBUG=1   the debugoptimized Mesa build (asserts on) instead of the release one
+#   TARGET=ios27   the iOS 27 build (arm64e-apple-ios): librelish_nmb.dylib alone, in out/ios27 (build-m5-plugin.sh
+#                  TARGET=ios27 puts it in the iOS bundle); macos27, the default, as before
+# metal2vulkan: ../../metal-work/metal2vulkan (metal/Cargo.toml) at 720ef1c (Oct 14) with local patches beside it in
+# metal-work/: m2v-local-2026-12-13.patch (constant folding, compile caching), m2v-specialized-name.patch (linked
+# functions by MTLFunctionDescriptor.specializedName) and m2v-linked-specialize.patch (linked functions from modules with
+# function constants or static initializers) and m2v-core-image-library.patch (Core Image kernel libraries, file
+# type 1). Newer metal2vulkan dropped the binding plans relish uses.
+# relish_gallium.c lowers narrow storage-buffer loads to 32-bit ones itself (offsets back in bytes first); no switch.
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 top=$(dirname "$here")
-B=$top/build/relish-gpu; OUT=$here/out
+TARGET=${TARGET:-macos27}
+case "$TARGET" in
+	macos27) B=$top/build/relish-gpu; OUT=$here/out; RTARGET=arm64e-apple-darwin
+		DEPLOY="MACOSX_DEPLOYMENT_TARGET=27.0"; M2TARGETS="relish-metalbench librelish_nmb.dylib" ;;
+	ios27) B=$top/build/relish-gpu-ios27; OUT=$here/out/ios27; RTARGET=arm64e-apple-ios
+		DEPLOY="IPHONEOS_DEPLOYMENT_TARGET=27.0"; M2TARGETS="librelish_nmb.dylib" ;;
+	*) echo "build-m4.sh: TARGET is macos27 or ios27"; exit 1 ;;
+esac
+export TARGET
 mkdir -p "$OUT/m4" "$B"
 
-echo "== kernels.air"
-xcrun -sdk macosx metal -c "$here/tools/m3/kernels.metal" -o "$OUT/m4/kernels.air"
+if [ "$TARGET" = macos27 ]; then
+	echo "== kernels.air"
+	xcrun -sdk macosx metal -c "$here/tools/m3/kernels.metal" -o "$OUT/m4/kernels.air"
+fi
 
 # cargo 1.98.0: rustup's cargo proxy (PATH or ~/.cargo/bin) with +1.98.0, else Homebrew's rustup (no proxies linked)
 # through `rustup run 1.98.0 cargo`. sh does not read the shell profile, so PATH may lack ~/.cargo/bin.
@@ -23,10 +41,10 @@ elif command -v rustup >/dev/null 2>&1; then
 	export PATH="$TC_BIN:$PATH" RUSTC="$TC_BIN/rustc"
 	CARGO_CMD="$TC_BIN/cargo"
 else echo "build-m4.sh: neither cargo nor rustup found"; exit 1; fi
-echo "== cargo (relish-metal, arm64e-apple-darwin) with: $CARGO_CMD"
-RUSTC_BOOTSTRAP=1 MACOSX_DEPLOYMENT_TARGET=27.0 $CARGO_CMD -Z build-std=std,panic_unwind build --release \
-	--manifest-path "$here/metal/Cargo.toml" --target arm64e-apple-darwin --target-dir "$B/metal-target"
-cp "$B/metal-target/arm64e-apple-darwin/release/librelish_metal.a" "$OUT/librelish_metal.a"
+echo "== cargo (relish-metal, $RTARGET) with: $CARGO_CMD"
+env RUSTC_BOOTSTRAP=1 $DEPLOY $CARGO_CMD -Z build-std=std,panic_unwind build --release \
+	--manifest-path "$here/metal/Cargo.toml" --target $RTARGET --target-dir "$B/metal-target"
+cp "$B/metal-target/$RTARGET/release/librelish_metal.a" "$OUT/librelish_metal.a"
 ls -la "$OUT/librelish_metal.a"
 # for librelish_nmb.dylib (tools/m5/relish_pac.c): the imports that take a Rust callback, renamed to the wrappers that
 # sign it, so the callbacks work in the plugin's arm64e platform processes
@@ -41,8 +59,8 @@ cmp -s "$OUT/librelish_metal_pac.a.new" "$OUT/librelish_metal_pac.a" 2>/dev/null
 
 echo "== mesa + relish-metalbench"
 # librelish_nmb.dylib: the same library behind the nmb_* interface, for the Metal plugin (build-m5-plugin.sh)
-if [ -n "$DEBUG" ]; then TARGETS="relish-metalbench librelish_nmb.dylib" sh "$here/build-m2.sh"
-else RELEASE=1 TARGETS="relish-metalbench librelish_nmb.dylib" sh "$here/build-m2.sh"; fi
+if [ -n "$DEBUG" ]; then TARGETS="$M2TARGETS" sh "$here/build-m2.sh"
+else RELEASE=1 TARGETS="$M2TARGETS" sh "$here/build-m2.sh"; fi
 # the dylib's Rust calls function pointers through the PAC trampolines (tools/m5/relish_pac.c), then it is signed again
 if [ -n "$DEBUG" ]; then NB=$B/build-macos; else NB=$B/build-macos-release; fi
 python3 "$here/tools/m5/pac-rewrite.py" "$OUT/librelish_nmb.dylib" "$NB/src/gallium/targets/relish/relish_nmb.map" librelish_metal_pac.a
@@ -52,7 +70,8 @@ codesign -f -s - "$OUT/librelish_nmb.dylib"
 # (relish-shim tools/pac/lower-macho.py; ProjectRelish docs/arm64e-lowering.md). It refreshes the page hashes itself.
 LOWER=${LOWER_MACHO:-$here/../relish-shim/tools/pac/lower-macho.py}
 [ -f "$LOWER" ] || { echo "build-m4.sh: no $LOWER (set LOWER_MACHO)"; exit 1; }
-python3 "$LOWER" "$OUT/librelish_nmb.dylib" "$here/out/relish-metalbench-release"
+if [ "$TARGET" = macos27 ]; then python3 "$LOWER" "$OUT/librelish_nmb.dylib" "$here/out/relish-metalbench-release"
+else python3 "$LOWER" "$OUT/librelish_nmb.dylib"; fi
 codesign --verify --strict "$OUT/librelish_nmb.dylib"
 nm -gU "$OUT/librelish_nmb.dylib" | grep -c " _nmb_" | sed 's/^/librelish_nmb.dylib: exported nmb_ entry points: /'
 echo "build-m4.sh: done"

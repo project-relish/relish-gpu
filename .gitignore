@@ -15,3 +15,7 @@ samples[0-9]*/
 native-prof*.txt
 native-run*.txt
 ws-*.txt
+pa[0-9]*/
+dump[0-9]*-*.png
+uber[0-9]*.txt
+ssbo[0-9]*.txt

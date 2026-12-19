@@ -229,6 +229,29 @@ darwin_note_slow(const char *what, uint64_t start_ns, unsigned count)
    relish_note_c(line);
 }
 
+/* The newest fence known to have passed only grows (one ring: fences pass in order). Lets the free path skip a
+ * WaitFence call per freed BO (2026-12-13: two kernel calls per BO free on WindowServer's commit path). */
+static void
+darwin_note_passed(struct fd_device *dev, uint32_t fence)
+{
+   struct darwin_device *d = to_darwin_device(dev);
+   uint32_t cur = p_atomic_read(&d->passed_fence);
+   while ((int32_t)(fence - cur) > 0) {
+      uint32_t prev = p_atomic_cmpxchg(&d->passed_fence, cur, fence);
+      if (prev == cur)
+         break;
+      cur = prev;
+   }
+}
+
+static bool
+darwin_known_passed(struct fd_device *dev, uint32_t fence)
+{
+   struct darwin_device *d = to_darwin_device(dev);
+   uint32_t cur = p_atomic_read(&d->passed_fence);
+   return cur && (int32_t)(fence - cur) <= 0;
+}
+
 /* Waits for a kernel fence in short kernel waits (the connection is never held for long). 0 = done, -ETIME = timed out. */
 static int darwin_wait_kfence_inner(struct fd_device *dev, uint32_t fence, uint64_t timeout_ns);
 
@@ -242,19 +265,28 @@ darwin_wait_kfence(struct fd_device *dev, uint32_t fence, uint64_t timeout_ns)
    return r;
 }
 
+/* 100 ms a kernel wait. The kernel's WaitFence holds no lock while it waits (SweetAccelerator v2Method), spins up to
+ * 2 ms for a fence about to land, then sleeps until the GPU's fence interrupt. Slices of 1 ms (before 2026-12-13)
+ * never got past the spin: relish's completion thread spun on a CPU for as long as the GPU worked, 20% of
+ * backboardd's samples in an iOS profile (kern.sweet_profile), plus a clock read every slice. */
+#define DARWIN_WAIT_SLICE_NS 100000000ull
+
 static int
 darwin_wait_kfence_inner(struct fd_device *dev, uint32_t fence, uint64_t timeout_ns)
 {
    const uint64_t end = timeout_ns == UINT64_MAX ? UINT64_MAX : os_time_get_nano() + timeout_ns;
    for (;;) {
-      uint64_t now = os_time_get_nano();
-      uint64_t slice = 1000000;
-      if (end != UINT64_MAX && end <= now)
-         slice = 0;
+      uint64_t slice = DARWIN_WAIT_SLICE_NS;
+      if (end != UINT64_MAX) {
+         uint64_t now = os_time_get_nano();
+         slice = end <= now ? 0 : MIN2(end - now, DARWIN_WAIT_SLICE_NS);
+      }
       struct NativeAdrenoAbiWaitFence req = {.fence = fence, .timeout_ns = slice};
       kern_return_t kr = darwin_call(dev, NativeAdrenoMethodWaitFence, &req, sizeof(req), NULL, 0);
-      if (kr == KERN_SUCCESS)
+      if (kr == KERN_SUCCESS) {
+         darwin_note_passed(dev, fence);
          return 0;
+      }
       if (kr != kIOReturnTimeout) {
          ERROR_MSG("wait fence %u failed: 0x%x", fence, kr);
          return -EIO;
@@ -281,14 +313,17 @@ bo_free_now(struct fd_device *dev, uint64_t handle, uint64_t iova, uint32_t size
 static bool
 fence_passed(struct fd_device *dev, uint32_t fence, bool wait)
 {
-   if (!fence)
+   if (!fence || darwin_known_passed(dev, fence))
       return true;
    if (wait) {
       darwin_wait_why("a freed BO: waits for the GPU work submitted before the free");
       return darwin_wait_kfence(dev, fence, 5000000000ull) == 0;
    }
    struct NativeAdrenoAbiWaitFence req = {.fence = fence, .timeout_ns = 0};
-   return darwin_call(dev, NativeAdrenoMethodWaitFence, &req, sizeof(req), NULL, 0) == KERN_SUCCESS;
+   if (darwin_call(dev, NativeAdrenoMethodWaitFence, &req, sizeof(req), NULL, 0) != KERN_SUCCESS)
+      return false;
+   darwin_note_passed(dev, fence);
+   return true;
 }
 
 static void
@@ -315,7 +350,9 @@ darwin_free_later(struct fd_device *dev, uint64_t handle, uint64_t iova, uint32_
    static int free_now = -1;
    if (free_now < 0)
       free_now = getenv("RELISH_DARWIN_FREE_NOW") != NULL;
-   if (free_now || fence_passed(dev, fence, false)) {
+   /* no kernel call to find out: a fence not known to have passed goes on the list, which darwin_reap frees in a
+    * batch at the next submit (one WaitFence for all of them) */
+   if (free_now || !fence || darwin_known_passed(dev, fence)) {
       bo_free_now(dev, handle, iova, size);
       return;
    }

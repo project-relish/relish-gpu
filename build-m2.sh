@@ -9,14 +9,24 @@
 #   CROSS      meson cross file (default UniXNU's mesa-tu-macos27.cross: arm64e, macOS 27 SDK)
 #   ABI_DIR    the folder holding NativeAdrenoABI.h (default ../relish-userland/macos/turnip)
 #   TOOLS      a folder with bison >= 3 (default UniXNU's .cache/mesa-tools/bin)
+#   TARGET     macos27 (default) or ios27: iOS 27 (arm64e, iPhoneOS SDK) gets its own Mesa copy and build under
+#              ../build/relish-gpu-ios27 and its products in out/ios27, so the two never share objects
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 top=$(dirname "$here"); work=$(dirname "$top")
 MESA_SRC=${MESA_SRC:-$work/metal-work/turnip/mesa}
 MESON=${MESON:-$work/ios-sweet-latest/work/UniXNU/.cache/mesa-venv/bin/meson}
-CROSS=${CROSS:-$work/ios-sweet-latest/work/UniXNU/build/mesa-tu-macos27.cross}
-ABI_DIR=${ABI_DIR:-$top/relish-userland/macos/turnip}
-B=$top/build/relish-gpu; TREE=$B/mesa; OUT=$here/out
+TARGET=${TARGET:-macos27}
+case "$TARGET" in
+	macos27) CROSS=${CROSS:-$work/ios-sweet-latest/work/UniXNU/build/mesa-tu-macos27.cross}
+		ABI_DIR=${ABI_DIR:-$top/relish-userland/macos/turnip}
+		B=$top/build/relish-gpu; OUT=$here/out ;;
+	ios27) CROSS=${CROSS:-$work/ios-sweet-latest/work/UniXNU/build/mesa-tu-ios27.cross}
+		ABI_DIR=${ABI_DIR:-$top/relish-userland/ios/turnip}
+		B=$top/build/relish-gpu-ios27; OUT=$here/out/ios27 ;;
+	*) echo "build-m2.sh: TARGET is macos27 or ios27"; exit 1 ;;
+esac
+TREE=$B/mesa
 # RELEASE=1: a separate optimized build without assertions (build-macos-release), for timing
 if [ -n "$RELEASE" ]; then BUILD=$B/build-macos-release; BTYPE="-Dbuildtype=release -Db_ndebug=true"; SUFFIX=-release
 else BUILD=$B/build-macos; BTYPE="-Dbuildtype=debugoptimized -Db_ndebug=false"; SUFFIX=; fi
@@ -55,6 +65,19 @@ done
 
 # our code, every run
 mkdir -p "$TREE/src/freedreno/drm/darwin/compat" "$TREE/src/gallium/targets/relish"
+# shader cache identities (2026-12-13), written only when they change so ninja rebuilds nothing otherwise:
+#   ir3's disk cache (patches/mesa/0027): Mesa's commit, its local changes and our patches, in place of the binary's
+#     LC_UUID, which every Rust frontend change renewed (each install recompiled every shader from scratch)
+#   relish's linked-NIR cache (relish_gallium.c): that, plus relish_gallium.c itself, whose passes shape the NIR
+setid() {
+	printf '#define %s "%s"\n' "$2" "$3" > "$1.new"
+	if cmp -s "$1.new" "$1"; then rm -f "$1.new"; else mv -f "$1.new" "$1"; fi
+}
+IR3ID=$( { git -C "$MESA_SRC" rev-parse HEAD; cat "$B/mesa-local.diff" 2>/dev/null; cat "$here"/patches/mesa/*.patch; echo "$TARGET $BTYPE"; } | shasum -a 256 | cut -c1-32)
+NIRID=$( { echo "$IR3ID"; cat "$here/src/gallium/relish_gallium.c" "$here/src/gallium/relish_gallium.h"; } | shasum -a 256 | cut -c1-32)
+setid "$TREE/src/freedreno/ir3/relish_ir3_cache_id.h" RELISH_IR3_CACHE_ID "$IR3ID"
+setid "$TREE/src/gallium/targets/relish/relish_nir_cache_id.h" RELISH_NIR_CACHE_ID "$NIRID"
+echo "   shader cache ids: ir3 $IR3ID, linked NIR $NIRID"
 cp "$here"/src/freedreno/drm/darwin/*.c "$here"/src/freedreno/drm/darwin/*.h "$TREE/src/freedreno/drm/darwin/"
 cp "$here"/src/freedreno/drm/darwin/compat/*.h "$TREE/src/freedreno/drm/darwin/compat/"
 cp "$here/tools/m2test.c" "$here/tools/m3run.c" "$here/tools/m4/galliumbench.c" "$here/tools/relish_renderonly.c" "$TREE/src/gallium/targets/relish/"

@@ -60,6 +60,8 @@ typedef struct rg_spec {
    uint64_t value;
 } rg_spec;
 
+/* linked-NIR cache hits and stores, ir3 variants created, ir3 disk cache hits, ns compiling, ns draws waited */
+void rg_shader_stats(uint64_t out[6]);
 rg_device *rg_device_create(void);
 void rg_device_destroy(rg_device *dev);
 const char *rg_device_name(rg_device *dev);
@@ -105,6 +107,7 @@ void rg_dispatch(rg_device *dev, const uint32_t groups[3], const uint32_t block[
 /* Textures. Formats are MTLPixelFormat values; rg_format_supported says which this layer maps (and its bytes per
  * pixel). Contents go in and out through gallium transfers, which wait for the GPU work that uses the texture. */
 uint32_t rg_format_bytes(uint32_t mtl_pixel_format); /* 0: not supported */
+void rg_format_block(uint32_t mtl_pixel_format, uint32_t *w, uint32_t *h);
 rg_texture *rg_texture_create(rg_device *dev, uint32_t mtl_pixel_format, uint32_t type, uint32_t width, uint32_t height,
                               uint32_t depth, uint32_t array_length, uint32_t mip_levels, uint32_t usage,
                               uint32_t samples);

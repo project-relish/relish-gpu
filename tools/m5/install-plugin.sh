@@ -30,7 +30,7 @@ ssh -t $H guacmac "sudo sh -c 'set -e; E=/System/Library/Extensions; \
 	chmod 0755 \$E/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal \$E/NativeAdrenoMetal.bundle/Contents/MacOS/libvulkan_freedreno.dylib \$E/NativeAdrenoMetal.bundle/Contents/MacOS/librelish_nmb.dylib; \
 	[ -f \$E/NativeAdrenoMetal.publish ] || install -o 0 -g 0 -m 0644 /dev/null \$E/NativeAdrenoMetal.publish; \
 	[ -f /var/local/relish-metal-clients ] || install -o 0 -g 0 -m 0644 /dev/null /var/local/relish-metal-clients; \
-	install -d -o 0 -g 0 -m 1777 /var/local/relish-shader-cache; C=/var/local/relish-shader-cache/mesa_shader_cache; \
+	install -d -o 0 -g 0 -m 1777 /var/local/relish-shader-cache /var/local/relish-shader-cache/m2v /var/local/relish-shader-cache/nir; C=/var/local/relish-shader-cache/mesa_shader_cache; \
 	mkdir -p \$C; chmod 1777 \$C; [ -f \$C/index ] || : > \$C/index; chmod 0666 \$C/index; \
 	for a in 0 1 2 3 4 5 6 7 8 9 a b c d e f; do for b in 0 1 2 3 4 5 6 7 8 9 a b c d e f; do mkdir -p \$C/\$a\$b; chmod 1777 \$C/\$a\$b; done; done; \
 	[ -f /var/local/relish-metal.log ] || install -o 0 -g 0 -m 0666 /dev/null /var/local/relish-metal.log; \

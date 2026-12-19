@@ -1,0 +1,103 @@
+diff -ru a/src/freedreno/ir3/ir3_disk_cache.c b/src/freedreno/ir3/ir3_disk_cache.c
+--- a/src/freedreno/ir3/ir3_disk_cache.c	2026-12-14 03:40:48.498010782 +0000
++++ b/src/freedreno/ir3/ir3_disk_cache.c	2026-12-14 03:40:48.510010782 +0000
+@@ -4,6 +4,10 @@
+  */
+ 
+ #include "nir_serialize.h"
++/* relish: build-m2.sh writes this (a hash of Mesa's sources and relish's Mesa patches) */
++#if __has_include("relish_ir3_cache_id.h")
++#include "relish_ir3_cache_id.h"
++#endif
+ 
+ #include "ir3_compiler.h"
+ #include "ir3_nir.h"
+@@ -34,6 +38,13 @@
+       return;
+ 
+    const char *renderer = fd_dev_name(compiler->dev_id);
++#ifdef RELISH_IR3_CACHE_ID
++   /* relish: the compiler's own sources identify the cache, not the binary's LC_UUID: the plugin links ir3 together
++    * with relish's Rust frontend, so every frontend change made a new UUID and every install recompiled every
++    * shader from scratch (15 s commits in iconservicesagent, 2026-12-13) */
++   const uint8_t *id_sha1 = (const uint8_t *)RELISH_IR3_CACHE_ID;
++   unsigned build_id_len = strlen(RELISH_IR3_CACHE_ID);
++#else
+    const struct build_id_note *note =
+       build_id_find_nhdr_for_addr(ir3_disk_cache_init);
+    unsigned build_id_len = build_id_length(note);
+@@ -42,6 +53,7 @@
+ 
+    const uint8_t *id_sha1 = build_id_data(note);
+    assert(id_sha1);
++#endif
+ 
+    blake3_hasher ctx;
+    uint8_t blake3[BLAKE3_KEY_LEN];
+diff -ru a/src/freedreno/ir3/ir3_shader.c b/src/freedreno/ir3/ir3_shader.c
+--- a/src/freedreno/ir3/ir3_shader.c	2026-12-14 03:40:48.499010782 +0000
++++ b/src/freedreno/ir3/ir3_shader.c	2026-12-14 03:40:48.511010782 +0000
+@@ -8,6 +8,7 @@
+ 
+ #include "util/format/u_format.h"
+ #include "util/u_atomic.h"
++#include "util/os_time.h"
+ #include "util/u_math.h"
+ #include "util/u_memory.h"
+ #include "util/u_string.h"
+@@ -576,11 +577,16 @@
+    return false;
+ }
+ 
++/* relish: variants created, of them found in the disk cache, nanoseconds spent compiling the rest, and nanoseconds
++ * draw threads waited for a shader's initial variants (ir3_gallium.c); read by relish's slow-commit notes */
++uint64_t ir3_relish_stats[4];
++
+ static struct ir3_shader_variant *
+ create_variant(struct ir3_shader *shader, const struct ir3_shader_key *key,
+                bool write_disasm, void *mem_ctx)
+ {
+    struct ir3_shader_variant *v = alloc_variant(shader, key, NULL, mem_ctx);
++   __atomic_fetch_add(&ir3_relish_stats[0], 1, __ATOMIC_RELAXED);
+ 
+    if (!v)
+       goto fail;
+@@ -594,8 +600,11 @@
+       v->binning->disasm_info.write_disasm = write_disasm;
+    }
+ 
+-   if (ir3_disk_cache_retrieve(shader, v))
++   if (ir3_disk_cache_retrieve(shader, v)) {
++      __atomic_fetch_add(&ir3_relish_stats[1], 1, __ATOMIC_RELAXED);
+       return v;
++   }
++   int64_t relish_t0 = os_time_get_nano();
+ 
+    if (!shader->nir_finalized) {
+       ir3_nir_post_finalize(shader);
+@@ -632,6 +641,7 @@
+       goto fail;
+ 
+    ir3_disk_cache_store(shader, v);
++   __atomic_fetch_add(&ir3_relish_stats[2], (uint64_t)(os_time_get_nano() - relish_t0), __ATOMIC_RELAXED);
+ 
+    return v;
+ 
+diff -ru a/src/gallium/drivers/freedreno/ir3/ir3_gallium.c b/src/gallium/drivers/freedreno/ir3/ir3_gallium.c
+--- a/src/gallium/drivers/freedreno/ir3/ir3_gallium.c	2026-12-14 03:40:48.500010782 +0000
++++ b/src/gallium/drivers/freedreno/ir3/ir3_gallium.c	2026-12-14 03:40:48.511010782 +0000
+@@ -408,7 +408,13 @@
+               shader->nir->info.name,
+               shader->nir->info.label) {
+       /* wait for initial variants to compile: */
+-      util_queue_fence_wait(&hwcso->ready);
++      if (!util_queue_fence_is_signalled(&hwcso->ready)) {
++         /* relish: the time a draw waited (ir3_relish_stats in ir3_shader.c) */
++         extern uint64_t ir3_relish_stats[4];
++         int64_t t0 = os_time_get_nano();
++         util_queue_fence_wait(&hwcso->ready);
++         __atomic_fetch_add(&ir3_relish_stats[3], (uint64_t)(os_time_get_nano() - t0), __ATOMIC_RELAXED);
++      }
+    }
+ 
+    return shader;

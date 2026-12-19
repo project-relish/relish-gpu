@@ -93,9 +93,64 @@ fn add_a6xx_formats(d: &mut DeviceDescription) {
         // RG32Float with blending: Core Animation's path and mask pipelines render it (ControlCenter,
         // com.apple.dock.extra, 2026-12-12: "needs Format { VK_FORMAT_R32G32_SFLOAT, ColorAttachmentBlend }")
         vk::Format::R32G32_SFLOAT,
+        // R32Float and RGBA32Float the same: iOS 27's backboardd blends into an R32Float attachment (color 2 of a
+        // render pipeline; "needs Format { VK_FORMAT_R32_SFLOAT, ColorAttachmentBlend }", a crash loop, 2026-12-13).
+        // freedreno blends every format that is not pure integer (fd6_screen.cc PIPE_BIND_BLENDABLE), as Turnip says.
+        vk::Format::R32_SFLOAT,
+        vk::Format::R32G32B32A32_SFLOAT,
     ] {
         let p = d.formats.formats.entry(fmt).or_insert_with(FormatProperties::default);
         p.optimal_tiling |= color;
+    }
+    // block-compressed formats the a6xx samples and filters (relish_gallium.c mtl_format: ASTC LDR, ETC2 / EAC); not
+    // render targets. iOS 27's backboardd samples ASTC 4x4 ("needs Format { VK_FORMAT_ASTC_4x4_UNORM_BLOCK,
+    // SampledImage }", 2026-12-13).
+    let compressed = vk::FormatFeatureFlags2::SAMPLED_IMAGE
+        | vk::FormatFeatureFlags2::SAMPLED_IMAGE_FILTER_LINEAR
+        | vk::FormatFeatureFlags2::TRANSFER_SRC
+        | vk::FormatFeatureFlags2::TRANSFER_DST;
+    for fmt in [
+        vk::Format::ETC2_R8G8B8_UNORM_BLOCK,
+        vk::Format::ETC2_R8G8B8_SRGB_BLOCK,
+        vk::Format::ETC2_R8G8B8A1_UNORM_BLOCK,
+        vk::Format::ETC2_R8G8B8A1_SRGB_BLOCK,
+        vk::Format::ETC2_R8G8B8A8_UNORM_BLOCK,
+        vk::Format::ETC2_R8G8B8A8_SRGB_BLOCK,
+        vk::Format::EAC_R11_UNORM_BLOCK,
+        vk::Format::EAC_R11_SNORM_BLOCK,
+        vk::Format::EAC_R11G11_UNORM_BLOCK,
+        vk::Format::EAC_R11G11_SNORM_BLOCK,
+        vk::Format::ASTC_4X4_UNORM_BLOCK,
+        vk::Format::ASTC_4X4_SRGB_BLOCK,
+        vk::Format::ASTC_5X4_UNORM_BLOCK,
+        vk::Format::ASTC_5X4_SRGB_BLOCK,
+        vk::Format::ASTC_5X5_UNORM_BLOCK,
+        vk::Format::ASTC_5X5_SRGB_BLOCK,
+        vk::Format::ASTC_6X5_UNORM_BLOCK,
+        vk::Format::ASTC_6X5_SRGB_BLOCK,
+        vk::Format::ASTC_6X6_UNORM_BLOCK,
+        vk::Format::ASTC_6X6_SRGB_BLOCK,
+        vk::Format::ASTC_8X5_UNORM_BLOCK,
+        vk::Format::ASTC_8X5_SRGB_BLOCK,
+        vk::Format::ASTC_8X6_UNORM_BLOCK,
+        vk::Format::ASTC_8X6_SRGB_BLOCK,
+        vk::Format::ASTC_8X8_UNORM_BLOCK,
+        vk::Format::ASTC_8X8_SRGB_BLOCK,
+        vk::Format::ASTC_10X5_UNORM_BLOCK,
+        vk::Format::ASTC_10X5_SRGB_BLOCK,
+        vk::Format::ASTC_10X6_UNORM_BLOCK,
+        vk::Format::ASTC_10X6_SRGB_BLOCK,
+        vk::Format::ASTC_10X8_UNORM_BLOCK,
+        vk::Format::ASTC_10X8_SRGB_BLOCK,
+        vk::Format::ASTC_10X10_UNORM_BLOCK,
+        vk::Format::ASTC_10X10_SRGB_BLOCK,
+        vk::Format::ASTC_12X10_UNORM_BLOCK,
+        vk::Format::ASTC_12X10_SRGB_BLOCK,
+        vk::Format::ASTC_12X12_UNORM_BLOCK,
+        vk::Format::ASTC_12X12_SRGB_BLOCK,
+    ] {
+        let p = d.formats.formats.entry(fmt).or_insert_with(FormatProperties::default);
+        p.optimal_tiling |= compressed;
     }
     // linear filtering of 32-bit float textures: the a6xx filters them (Turnip reports it, and the stock plugin answers
     // supports32BitFloatFiltering yes); the Vulkan 1.2 floor lists them sampled but not filtered. Core Animation's glass
@@ -182,6 +237,8 @@ struct DeviceInner {
     /// metal2vulkan's neutral images (a slot the shader declares and nothing is bound at): one zero-filled 1x1 texture
     /// per Metal pixel format, made on first use
     neutral: RefCell<Vec<(u32, *mut rg_texture)>>,
+    /// The shared immutable table used by emulated sRGB fragment writes.
+    color_write_table: Cell<*mut rg_buffer>,
 }
 
 impl Drop for DeviceInner {
@@ -193,7 +250,38 @@ impl Drop for DeviceInner {
         for (_, raw) in self.fixed_samplers.borrow_mut().drain(..) {
             unsafe { rg_sampler_destroy(self.raw, raw) };
         }
+        let color_write_table = self.color_write_table.replace(std::ptr::null_mut());
+        if !color_write_table.is_null() {
+            unsafe { rg_buffer_destroy(self.raw, color_write_table) };
+        }
         unsafe { rg_device_destroy(self.raw) }
+    }
+}
+
+impl DeviceInner {
+    fn color_write_table(&self) -> Result<*mut rg_buffer> {
+        let cached = self.color_write_table.get();
+        if !cached.is_null() {
+            return Ok(cached);
+        }
+
+        let bytes = metal2vulkan::bind::color_write_table();
+        let raw = unsafe { rg_buffer_create(self.raw, bytes.len() as u64) };
+        if raw.is_null() {
+            return Err(format!(
+                "cannot allocate the {}-byte sRGB color-write table",
+                bytes.len()
+            )
+            .into());
+        }
+        let contents = unsafe { rg_buffer_contents(raw) }.cast::<u8>();
+        if contents.is_null() {
+            unsafe { rg_buffer_destroy(self.raw, raw) };
+            return Err("cannot map the sRGB color-write table".into());
+        }
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), contents, bytes.len()) };
+        self.color_write_table.set(raw);
+        Ok(raw)
     }
 }
 
@@ -371,6 +459,7 @@ impl Device {
             fixed_samplers: RefCell::new(Vec::new()),
             shaders: RefCell::new(HashMap::new()),
             neutral: RefCell::new(Vec::new()),
+            color_write_table: Cell::new(std::ptr::null_mut()),
         })))
     }
 
@@ -445,7 +534,7 @@ impl Device {
     /// `newComputePipelineStateWithFunction:` for a function with its constant values.
     pub fn new_compute_pipeline_state_with(&self, function: FunctionDescriptor) -> Result<ComputePipelineState> {
         let descriptor = ComputePipelineDescriptor::new(StageSource::Function(function.clone()));
-        let pipeline = self.0.m2v.compile_compute_pipeline(&descriptor, &Budget::standard())?;
+        let pipeline = m2v_cache::compute(&self.0.m2v, &descriptor)?;
         self.compute_state(pipeline, function, metal2vulkan::cache::VariantKey::new())
     }
 
@@ -544,7 +633,7 @@ impl Texture {
         facts.mipmap_level_count = desc.mipmap_level_count.max(1);
         facts.sample_count = desc.sample_count.max(1);
         let inner =
-            TextureInner { dev: dev.clone(), raw, desc: desc.clone(), bytes_per_pixel: bpp, facts, _backing: backing, shadow: None, shadow_sum: Cell::new(0) };
+            TextureInner { dev: dev.clone(), raw, desc: desc.clone(), bytes_per_pixel: bpp, facts, _backing: backing, shadow: None, shadow_sum: Cell::new(0), shadow_stage: RefCell::new(None) };
         live::add(&live::TEXTURES, &live::TEXTURE_BYTES, inner.bytes());
         Ok(Texture(Rc::new(inner)))
     }
@@ -846,6 +935,9 @@ struct TextureInner {
     /// a shadow texture: a hash of the buffer's rows when they were last copied in or out (an upload only when the CPU
     /// changed them since: a command buffer still in flight that drew into the texture is not overwritten)
     shadow_sum: Cell<u64>,
+    /// a shadow texture: its staging buffer with rows the a6xx takes, and the linear texture over it (made on first
+    /// use), through which the GPU copies the buffer's rows in and out in the queue's order (Texture::shadow_stage)
+    shadow_stage: RefCell<Option<(Buffer, Texture, u32)>>,
 }
 
 impl TextureInner {
@@ -932,6 +1024,8 @@ enum Source {
     /// a neutral texture (nothing bound at a slot the shader declares), with a sampler: the pipeline's own, a bound
     /// one, or none
     Neutral { tex: *mut rg_texture, fixed: Option<*mut rg_sampler>, smp: Option<(u32, SamplerKey)> },
+    /// the immutable table used by metal2vulkan's emulated sRGB fragment writes
+    ColorWriteTable,
 }
 
 impl Texture {
@@ -982,6 +1076,39 @@ impl Texture {
         let dst = unsafe { b.contents().add(offset as usize) };
         unsafe { rg_texture_read(self.0.dev.raw, self.0.raw, 0, 0, origin.as_ptr(), size.as_ptr(), dst.cast(), pitch, pitch * d.height) };
         self.0.shadow_sum.set(self.shadow_rows_sum());
+    }
+    /// A shadow texture: the offset and bytes per row of the buffer rows it stands for.
+    pub fn shadow_layout(&self) -> Option<(u64, u32)> {
+        self.0.shadow
+    }
+    /// A shadow texture: a staging buffer of the same texels with rows the a6xx takes as a linear image (64-byte
+    /// aligned, 128 for 8-byte texels, 256 for 16), the linear texture over it, and its bytes per row. The GPU copies
+    /// the buffer's rows through it (row by row, buffer to buffer, then texture to texture) at the start of each
+    /// command buffer that uses the shadow and back at the end of each that may write it, so another texture over the
+    /// same rows sees the writes in the queue's order, as Metal does. The CPU copies at commit and completion did not:
+    /// a texture sampled in the next command buffer took the rows before the GPU had drawn them (iconservicesagent's
+    /// icons, streaked with older content, 2026-12-13).
+    pub fn shadow_stage(&self) -> Result<(Buffer, Texture, u32)> {
+        if let Some(s) = self.0.shadow_stage.borrow().as_ref() {
+            return Ok(s.clone());
+        }
+        let b = self.0._backing.as_ref().ok_or("not a texture over a buffer")?;
+        let d = &self.0.desc;
+        let bpp = self.0.bytes_per_pixel;
+        let align = match bpp {
+            8 => 128,
+            16 => 256,
+            _ => 64,
+        };
+        let pitch = (d.width * bpp).div_ceil(align) * align;
+        let staging = b.device().new_buffer(pitch as u64 * d.height.max(1) as u64)?;
+        let rows = staging.new_texture(&TextureDescriptor::new_2d(d.pixel_format, d.width, d.height, false), 0, pitch)?;
+        if rows.is_shadow() {
+            return Err("the staging rows are not a linear image either".into());
+        }
+        let s = (staging, rows, pitch);
+        *self.0.shadow_stage.borrow_mut() = Some(s.clone());
+        Ok(s)
     }
     /// The buffer a texture over a buffer was made on.
     pub fn backing(&self) -> Option<&Buffer> {
@@ -1045,6 +1172,13 @@ impl Texture {
     }
 
     /// The size of mip `level` (width, height, depth).
+    /// A new texture of this one's descriptor, shader-readable (a capture's draw-time snapshot of it).
+    pub fn new_like(&self) -> Result<Texture> {
+        let mut d = self.0.desc.clone();
+        d.usage |= 1; // MTLTextureUsageShaderRead
+        Device(self.0.dev.clone()).new_texture(&d)
+    }
+
     pub fn level_size(&self, level: u32) -> [u32; 3] {
         let d = &self.0.desc;
         let depth = if d.texture_type == TextureType::D3 { (d.depth >> level).max(1) } else { 1 };
@@ -1069,9 +1203,7 @@ impl Texture {
     /// `replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:`
     pub fn replace_region(&self, region: Region, level: u32, slice: u32, bytes: &[u8], bytes_per_row: u32, bytes_per_image: u32) -> Result<()> {
         self.check(level, slice, &region)?;
-        let need = (region.size[2] as u64 - 1) * bytes_per_image as u64
-            + (region.size[1] as u64 - 1) * bytes_per_row as u64
-            + region.size[0] as u64 * self.0.bytes_per_pixel as u64;
+        let need = region_bytes(self.0.desc.pixel_format, self.0.bytes_per_pixel, &region, bytes_per_row, bytes_per_image);
         if (bytes.len() as u64) < need {
             return Err(format!("{} bytes given, the region needs {need}", bytes.len()).into());
         }
@@ -1094,9 +1226,7 @@ impl Texture {
     /// `getBytes:bytesPerRow:bytesPerImage:fromRegion:mipmapLevel:slice:`
     pub fn get_bytes(&self, bytes: &mut [u8], bytes_per_row: u32, bytes_per_image: u32, region: Region, level: u32, slice: u32) -> Result<()> {
         self.check(level, slice, &region)?;
-        let need = (region.size[2] as u64 - 1) * bytes_per_image as u64
-            + (region.size[1] as u64 - 1) * bytes_per_row as u64
-            + region.size[0] as u64 * self.0.bytes_per_pixel as u64;
+        let need = region_bytes(self.0.desc.pixel_format, self.0.bytes_per_pixel, &region, bytes_per_row, bytes_per_image);
         if (bytes.len() as u64) < need {
             return Err(format!("{} bytes of room, the region needs {need}", bytes.len()).into());
         }
@@ -1196,13 +1326,14 @@ impl ComputePipelineState {
             Some(match found {
                 Some(p) => p,
                 None => {
-                    let t = crate::nmb::debug_clock();
+                    let t = crate::nmb::slow_clock();
                     let m2v = &self.0.dev.m2v;
                     let inputs = plan.variant.lowering_inputs(Stage::Kernel);
                     let compiled = m2v.compile_function(&self.0.function, &inputs, &Budget::standard())?;
                     let descriptor = ComputePipelineDescriptor::new(StageSource::Compiled(compiled));
                     let pipeline = m2v.compile_compute_pipeline(&descriptor, &Budget::standard())?;
                     let p = Device(self.0.dev.clone()).compute_state(pipeline, self.0.function.clone(), plan.variant.clone())?;
+                    crate::nmb::compile_note(2, t);
                     crate::nmb::slow_note(&format!(
                         "compute pipeline variant compiled in {:.0} ms: {:?}",
                         crate::nmb::ms_since(t),
@@ -1277,6 +1408,7 @@ fn plan_bindings(
                 WriteSource::CombinedImageSampler { image: ImageSource::Texture { slot, .. }, .. } => slot.stage,
                 WriteSource::Attachment { .. }
                 | WriteSource::Neutral(_)
+                | WriteSource::ColorWriteTable
                 | WriteSource::CombinedImageSampler { image: ImageSource::Neutral(_), .. } => Stage::Fragment,
                 _ => return Err(not_yet()),
             };
@@ -1329,6 +1461,21 @@ fn plan_bindings(
                     },
                 ),
                 WriteSource::Attachment { color_index } => (RG_BIND_ATTACHMENT, false, *color_index, Source::Attachment),
+                WriteSource::ColorWriteTable => {
+                    let uniform = match w.ty {
+                        vk::DescriptorType::UNIFORM_BUFFER => true,
+                        vk::DescriptorType::STORAGE_BUFFER => false,
+                        _ => {
+                            return Err(format!(
+                                "set {} binding {}: color-write table has descriptor type {:?}",
+                                w.set, w.binding, w.ty
+                            )
+                            .into())
+                        }
+                    };
+                    let index = if uniform { next(&mut cbuf) } else { next(&mut ssbo) };
+                    (RG_BIND_BUFFER, uniform, index, Source::ColorWriteTable)
+                }
                 WriteSource::Neutral(n) if w.ty == vk::DescriptorType::SAMPLED_IMAGE => {
                     (RG_BIND_TEXTURE, false, next(&mut tex), Source::Neutral { tex: neutral(n)?, fixed: None, smp: None })
                 }
@@ -1820,6 +1967,7 @@ fn apply_texture_binding(
                 return Ok(());
             }
             Source::Buffer { .. } => unreachable!(),
+            Source::ColorWriteTable => return Err("the color-write table is only valid in render bindings".into()),
         };
         if let Some((t, level)) = view {
             if applied_tex.len() <= idx {
@@ -2096,5 +2244,126 @@ impl BlitCommandEncoder<'_> {
             crate::nmb::note_refusal(&format!("blit failed: {e}"));
             self.cb.error = Some(e);
         }
+    }
+}
+
+
+/// A pixel format's block in pixels: 1x1 for every uncompressed format, 4x4 for ASTC 4x4 and ETC2, and so on
+/// (rg_format_bytes is the bytes of one block). 2026-12-13: iOS 27's backboardd samples ASTC textures.
+pub fn format_block(pixel_format: u32) -> (u32, u32) {
+    let (mut w, mut h) = (1u32, 1u32);
+    unsafe { rg_format_block(pixel_format, &mut w, &mut h) };
+    (w.max(1), h.max(1))
+}
+
+/// The bytes a region of a texture covers in client memory: Metal's bytesPerRow / bytesPerImage count rows of blocks
+/// for a compressed format, so the last row holds width / block-width blocks.
+fn region_bytes(pixel_format: u32, bytes_per_block: u32, region: &Region, bytes_per_row: u32, bytes_per_image: u32) -> u64 {
+    let (bw, bh) = format_block(pixel_format);
+    let blocks_x = (region.size[0] as u64).div_ceil(bw as u64);
+    let rows = (region.size[1] as u64).div_ceil(bh as u64);
+    (region.size[2] as u64 - 1) * bytes_per_image as u64 + (rows.max(1) - 1) * bytes_per_row as u64 + blocks_x * bytes_per_block as u64
+}
+
+
+/// metal2vulkan's compiled pipelines, kept (2026-12-13). The translation from Metal (AIR) to SPIR-V ran again for every
+/// pipeline object, even one identical to the last: iOS 27's backboardd spent ~400 ms on each of six identical glass
+/// pipelines after a restart and ~360 ms on each Core Animation uber variant with every ir3 shader already in the disk
+/// cache (13 s of pipeline creation in its first 30 s). metal2vulkan keys a pipeline before compiling (SHA-256 over the
+/// functions, specialization, descriptor and device profile) and encodes / decodes a compiled one with its own checks
+/// (versions, key, device, checksum: any mismatch is a miss); it leaves the storage to us. Kept in memory for the
+/// process and on disk in /var/local/relish-shader-cache/m2v (shared by every process, like ir3's cache beside it).
+/// /var/local/relish-nmb-no-m2v-cache: compile every time (a diagnostic).
+pub(crate) mod m2v_cache {
+    use super::{Budget, Result};
+    use metal2vulkan::cache::{PipelineArtifact, PipelineKey, VariantKey};
+    use metal2vulkan::device::Device;
+    use metal2vulkan::pipeline::{
+        ComputePipeline, ComputePipelineDescriptor, RenderPipeline, RenderPipelineDescriptor, StageEntries,
+    };
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    const DIR: &str = "/var/local/relish-shader-cache/m2v";
+    static RENDER: Mutex<Option<HashMap<PipelineKey, RenderPipeline>>> = Mutex::new(None);
+    static COMPUTE: Mutex<Option<HashMap<PipelineKey, ComputePipeline>>> = Mutex::new(None);
+
+    fn path(key: &PipelineKey) -> String {
+        let hex: String = key.0.iter().map(|b| format!("{b:02x}")).collect();
+        format!("{DIR}/{hex}.m2v")
+    }
+
+    fn off() -> bool {
+        crate::nmb::runtime_flag("no-m2v-cache")
+    }
+
+    /// The disk copy (written to a temporary name and renamed: a reader never sees half a file). Best effort: a
+    /// process that may not write there just compiles again next time.
+    fn store(key: &PipelineKey, bytes: &[u8]) {
+        if std::fs::metadata(DIR).is_err() && std::fs::create_dir(DIR).is_ok() {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(DIR, std::fs::Permissions::from_mode(0o1777));
+        }
+        let final_path = path(key);
+        let tmp = format!("{final_path}.{}.tmp", std::process::id());
+        if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, &final_path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
+    fn load<T: PipelineArtifact>(key: &PipelineKey, dev: &Device) -> Option<T> {
+        let bytes = std::fs::read(path(key)).ok()?;
+        T::from_bytes_for_key(&bytes, key, dev).ok()
+    }
+
+    pub(crate) fn render(dev: &Device, d: &RenderPipelineDescriptor, variant: &VariantKey) -> Result<RenderPipeline> {
+        let compile = || -> Result<RenderPipeline> {
+            Ok(if variant.is_empty() {
+                dev.compile_render_pipeline(d, &Budget::standard())?
+            } else {
+                dev.compile_render_variant(d, variant, &Budget::standard())?
+            })
+        };
+        if off() {
+            return compile();
+        }
+        let key = match dev.render_variant_key(d, variant, &Budget::standard(), &StageEntries::new()) {
+            Ok(k) => k.pipeline,
+            Err(_) => return compile(), // the compile gives the real error
+        };
+        if let Some(p) = RENDER.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).get(&key) {
+            return Ok(p.clone());
+        }
+        let p = match load::<RenderPipeline>(&key, dev) {
+            Some(p) => p,
+            None => {
+                let p = compile()?;
+                store(&key, &p.to_bytes());
+                p
+            }
+        };
+        RENDER.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(key, p.clone());
+        Ok(p)
+    }
+
+    pub(crate) fn compute(dev: &Device, d: &ComputePipelineDescriptor) -> Result<ComputePipeline> {
+        let compile = || -> Result<ComputePipeline> { Ok(dev.compile_compute_pipeline(d, &Budget::standard())?) };
+        if off() {
+            return compile();
+        }
+        let key = dev.compute_pipeline_key(d);
+        if let Some(p) = COMPUTE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).get(&key) {
+            return Ok(p.clone());
+        }
+        let p = match load::<ComputePipeline>(&key, dev) {
+            Some(p) => p,
+            None => {
+                let p = compile()?;
+                store(&key, &p.to_bytes());
+                p
+            }
+        };
+        COMPUTE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(key, p.clone());
+        Ok(p)
     }
 }

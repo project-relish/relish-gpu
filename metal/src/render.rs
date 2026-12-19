@@ -18,7 +18,6 @@ use metal2vulkan::pipeline::{
     VertexBufferLayoutDescriptor, VertexDescriptor as M2vVertexDescriptor, VertexStride,
 };
 use metal2vulkan::vk;
-use metal2vulkan::Budget;
 
 use crate::ffi::*;
 use crate::{
@@ -250,11 +249,7 @@ impl Device {
     /// A render pipeline from metal2vulkan's description, as created (an empty variant) or under the variant a binding
     /// shape asked for.
     fn build_render(&self, d: M2vRenderPipelineDescriptor, variant: VariantKey) -> Result<RenderPipelineState> {
-        let pipeline = if variant.is_empty() {
-            self.0.m2v.compile_render_pipeline(&d, &Budget::standard())?
-        } else {
-            self.0.m2v.compile_render_variant(&d, &variant, &Budget::standard())?
-        };
+        let pipeline = crate::m2v_cache::render(&self.0.m2v, &d, &variant)?;
         let code = |stage: vk::ShaderStage| -> Result<Option<StageCode>> {
             match pipeline.stages.iter().find(|s| s.stage == stage) {
                 Some(s) => Ok(Some(StageCode { spirv: s.spirv.to_vec(), entry: CString::new(s.entry_point.to_string())? })),
@@ -301,6 +296,17 @@ impl Device {
             variants: RefCell::new(Vec::new()),
             variant_of: RefCell::new(HashMap::new()),
         })))
+    }
+}
+
+impl RenderPipelineState {
+    /// Whether a draw through this pipeline writes color attachment `index` (a write mask) or reads it (framebuffer
+    /// fetch, as an input or storage attachment): a `DontCare` load of an attachment no draw touches is left as it is.
+    pub fn touches_color(&self, index: usize) -> bool {
+        let g = &self.0.pipeline.graphics;
+        g.color_attachments.get(index).and_then(|c| c.as_ref()).is_some_and(|c| c.write_mask.as_raw() != 0)
+            || g.input_attachments.iter().any(|a| a.color_index as usize == index)
+            || g.storage_attachments.iter().any(|a| a.color_index as usize == index)
     }
 }
 
@@ -355,8 +361,9 @@ impl RenderPipelineState {
             Some(match found {
                 Some(p) => p,
                 None => {
-                    let t = crate::nmb::debug_clock();
+                    let t = crate::nmb::slow_clock();
                     let p = Device(self.0.dev.clone()).build_render(self.0.desc.clone(), plan.variant.clone())?;
+                    crate::nmb::compile_note(1, t);
                     crate::nmb::slow_note(&format!(
                         "render pipeline variant compiled in {:.0} ms: {:?}",
                         crate::nmb::ms_since(t),
@@ -375,8 +382,9 @@ impl RenderPipelineState {
         if let Some(p) = self.0.plans.borrow().get(shape) {
             return Ok(p.clone());
         }
-        let t = crate::nmb::debug_clock();
+        let t = crate::nmb::slow_clock();
         let plan = self.0.pipeline.plan(&self.0.dev.m2v, shape)?;
+        crate::nmb::compile_note(3, t);
         let ms = crate::nmb::ms_since(t);
         if ms > 20.0 {
             crate::nmb::slow_note(&format!("binding plan (metal2vulkan) {ms:.0} ms"));
@@ -452,7 +460,7 @@ impl RenderPipelineState {
                 }
             }
         }
-        let t = crate::nmb::debug_clock();
+        let t = crate::nmb::slow_clock();
         // with a fragment shader the two are compiled together and linked (rg_shaders_create_linked): compiled alone,
         // a fragment input the vertex shader leaves undefined read stale varying slots, a different picture each draw
         let (vs, fs) = match &self.0.fragment {
@@ -480,6 +488,7 @@ impl RenderPipelineState {
             }
             None => (make(0, &self.0.vertex), std::ptr::null_mut()),
         };
+        crate::nmb::compile_note(0, t);
         let ms = crate::nmb::ms_since(t);
         if ms > 20.0 {
             crate::nmb::slow_note(&format!(
@@ -690,7 +699,8 @@ pub(crate) static DRAW_PHASES: std::sync::Mutex<[f64; 8]> = std::sync::Mutex::ne
 
 fn draw_timing() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("RELISH_NMB_TIMING").is_some())
+    // the frametimes switch too: nmb's slow-commit line shows these steps
+    *ON.get_or_init(|| std::env::var_os("RELISH_NMB_TIMING").is_some()) || crate::nmb::runtime_flag("frametimes")
 }
 
 /// `since` is None while timing is off: a clock read is a kernel call on the phone (no EL0 timer access), ~0.4 us
@@ -798,7 +808,10 @@ impl CommandBuffer {
             let load = c0.is_some_and(|c| c.load_action == LoadAction::Load);
             let buffer = c0.is_some_and(|c| c.texture.backing().is_some());
             let fb = w >= 1920 && h >= 1080;
+            let mrt = pass.colors.iter().flatten().count() > 1;
             let on = match mode.as_str() {
+                "mrt" => mrt,
+                "nomrt" => !mrt,
                 "all" => true,
                 "fb" => fb,
                 "notfb" => !fb,
@@ -1299,6 +1312,18 @@ impl RenderCommandEncoder<'_> {
                 (None, _) => return Err(unbound("buffer", *slot)),
                 _ => return Err(format!("{stage:?} slot {slot}: the plan and the binding disagree on setBytes").into()),
             },
+            Source::ColorWriteTable => {
+                let raw = self.cb.dev.0.color_write_table()?;
+                let range = metal2vulkan::bind::color_write_table().len() as u64;
+                let key = if b.uniform { b.index + 1000 } else { b.index };
+                self.once(b.kind, key, Applied::Buffer(raw as usize, 0, range, b.uniform), || unsafe {
+                    if b.uniform {
+                        rg_set_cbuf(dev, b.index, raw, 0, range);
+                    } else {
+                        rg_set_ssbo(dev, b.index, raw, 0, range, false);
+                    }
+                });
+            }
             Source::Texture { slot, level } => {
                 let t = texture(*slot)?;
                 let raw = t.0.raw;
