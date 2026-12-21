@@ -27,6 +27,14 @@ plugin answers except argument buffers tier 2, 128 textures, 2 GB buffers and th
 window's glass background (see-through edges around an opaque middle where the stock plugin frosts it all over; being
 narrowed down with skip-sweep.sh), the battery icon (a solid cyan block) and iconservicesagent's Core Image refusals.
 
+## The frontend's local changes (`patches/frontend/`)
+The Metal frontend (UniXNU's `drivers/AdrenoMetal`, a submodule tracking upstream `UniXNU/AdrenoMetal`) is changed
+locally for this driver (NativeBridgeMetalFrontend.mm, NativeAdrenoMetalPlugin.mm, PrimeShaders.h, the bridge). Those
+changes cannot be pushed upstream, so they are kept here as one diff against the submodule's checked-out commit:
+`patches/frontend/adrenometal-local-YYYY-MM-DD.diff` (the newest is the current state; the earlier ones up to
+2026-11-29 are in ios-guacamole's `xnu/ios27/adrenometal-*.diff`). Apply to a fresh checkout of that commit with
+`git apply`.
+
 ## M1: freedreno's drm layer on Darwin
 
 - `src/freedreno/drm/darwin/`: the backend (device, BOs, pipe, submits) on the NativeAdreno IOKit user client
@@ -346,6 +354,10 @@ textures (no-copy buffer over the surface, linear texture over the buffer): samp
   10 s with its command buffers' pacing and cost: frame gaps (commit to commit; over 12 / 25 / 50 ms), CPU (commit to
   submit) and GPU (submit to fence) medians, 95th percentiles and maxima, and the five worst frames as gap/cpu/gpu. A
   long gap with a fast CPU and GPU is the client not asking in time, not relish.
+  Since 2026-12-19 the CPU figure also says how much of it the committing thread actually ran ("of it running"; the
+  rest it was blocked in the kernel or waiting for a core), and a second line ("frametimes kernel calls") gives each
+  GPU kernel call's count, total and longest wall time over the same 10 s (the darwin backend's call stats, on when
+  the switch exists as the process opens the GPU, or with FD_DARWIN_STATS=1).
   **macOS renders every pass straight to memory** (`force_sysmem` in nmb.rs, 2026-12-13): WindowServer's frames are ~65
   mostly full-screen passes with few draws, and GMEM tiles cost more than they save there: docked, its GPU time per
   frame fell from ~9 ms to ~4.3 ms (median, dragging a window). `/var/local/relish-nmb-gmem` tiles as freedreno
@@ -357,6 +369,484 @@ textures (no-copy buffer over the surface, linear texture over the buffer): samp
   metal2vulkan binding plans: count and ms). The switch turns on the phase clock, a kernel call per step on the phone,
   so leave it off when not measuring. Each slow-commit line ends with the linked-NIR cache's hits and stores and ir3's
   variants (from disk), compile ms and draw wait ms during that commit.
+  **GPU time per render pass** (`/var/local/relish-nmb-gputrace`, 2026-12-19): freedreno's own GPU tracepoints (Mesa
+  u_trace, GPU timestamps) for every render pass and its binning, tile loads, draws, tile stores, clears and blits, to
+  `/var/local/relish-gputrace/NAME-PID.csv` (a folder with mode 1777). Read when a process starts (respring after making or removing the file);
+  the file may hold one process name (`backboardd`). `python3 tools/gputrace-summary.py FILE` sums it per kind of pass.
+  Since relish22 a clock read is no kernel call on iOS (audio off), so the frame-time switch above costs little there.
+  **Half precision without the rounding** (2026-12-19): metal2vulkan, without shaderFloat16 in our profile, computes
+  Metal `half` in f32 and rounds every result back to the half grid (a quantize, a compare, a denormal arm and a
+  select). relish_gallium.c drops that rounding (`drop_half_rounding_alu`): the f32 value is kept. iOS 27's glass and
+  blur shaders are half throughout (glass_background_sdf_cr_lph: 7,234 ir3 instructions; skipping it alone halved
+  Control Center's GPU time at the 95th percentile). `/var/local/relish-nmb-exact-half` keeps the rounding (a test; it
+  turns the linked-NIR cache off). The first run after this change compiles every shader again (new NIR).
+  **CPU per draw** (2026-12-19): each binding goes to the one stage that reads it (its plan source's stage) instead of
+  both, so freedreno stops rebuilding vertex-stage texture/sampler/buffer state nobody reads
+  (`/var/local/relish-nmb-bind-both-stages`: both, as before). The cache flush keeps its `mach_vm_region` walk: a
+  `mincore` shortcut (292-304) crashed backboardd, as an imported range can span a no-access guard region.
+  **Draw culling** (2026-12-19, after ios-redfin's HM_CULL=3 in hakios-metal, MIT): in a render pass, a draw that a
+  later opaque rectangle (Core Animation's quads: iOS 16's `fixed_vert_lph_spc`, and iOS 27's generated `Vfx*` vertex
+  functions assumed of the same layout, the box checks refusing any that is not; one axis-aligned rectangle, blending off,
+  full write mask, no discard / sample mask / framebuffer read / memory writes) covers completely is neither replayed
+  nor drawn, unless a draw in between reads an attachment there (nmb.rs `cull_pass`; pipeline facts in render.rs
+  `CullInfo`, from the SPIR-V and the color attachments). Passes with depth, several viewports or MSAA are left
+  alone. `/var/local/relish-nmb-no-cull`: every draw drawn (read per pass); the frametimes kernel-calls line counts
+  the draws culled, and a "frametimes cull" line why quad boxes could not be worked out (the first 16 such draws are
+  logged as data, "cull sample"). Viewports and scissors equal to the last ones given are no longer set again.
+  **Replay step times** (2026-12-19): the frametimes switch logs "frametimes replay 10 s (ms)", every replay step's
+  total over 10 s (eager encoders included) and the draw steps inside, plus the culling analysis. 307 measured
+  backboardd's Control Center: render pass ~1.4 s, draws ~2.9 s (binder ~1.0, bindings ~0.55, gallium draw ~1.0),
+  cull analysis ~0.5 s a 10 s; sysmem and GMEM the same. 308: culling skips passes with no opaque quad pipeline and
+  borrows instead of copying, and a draw reuses the last draw's variant and binding plan when the pipeline and the
+  binding shape are the same (one shape comparison instead of two shape hashes).
+  **half16** (2026-12-19): metal2vulkan holds every `half` widened in an f32 and rounds each result with
+  OpQuantizeToF16; relish now keeps each quantize as a 16-bit value (f2f32(f2f16(x))) and does the operations that
+  round once (+ * fma min max neg abs sat select) on such values in 16 bits, so half shaders use half registers
+  (more waves) instead of full ones. Exact for + - *; fma rounds once instead of twice. The log says how many
+  operations went to 16 bits per shader (first few). Off by default since 311: on 310 it narrowed only 2-12
+  operations a shader and its added conversions made the shaders longer (celosia 410 -> 758 instructions, still 24
+  full registers; glass 40-80% longer). `/var/local/relish-nmb-half16` turns it on (NIR cache off while it exists).
+  **AIR shadow mode** (2026-12-19): `src/compiler/air` is Darwin on redwood's AIR (Metal bitcode) to NIR frontend
+  (MIT, from ios-redfin, ported to Mesa 26.2: `src/compiler/air/README.relish.md`), copied into the Mesa tree by
+  build-m2.sh and built by patches/mesa/0030. With `/var/local/relish-nmb-air-shadow` holding process names (one a
+  line, `*` for all), every render pipeline's vertex and fragment functions are ALSO translated from their AIR
+  (`Function::air_bitcode`, metal-work/m2v-air-bitcode.patch) with the pipeline's function constants and compiled by
+  ir3, then thrown away; metal2vulkan's shaders still draw. The work is queued to a background-priority thread
+  (relish-air-shadow) and ir3 is run directly (`ir3_shader_create_variant`), so pipeline creation never waits for it
+  and every function is really compiled. The frontend's allocas (scratch) go back to registers first. One log line per
+  function and constant set: `air shadow vs|fs NAME: ok: N instrs (N nops), regs full N, waves N, pvtmem N, constlen
+  N; ... NIR a -> b; translate, finalize, ir3 ms` or `...: refused: CATEGORY: reason` (reader, stage, interface,
+  instruction, intrinsic, ir3). Compare with metal2vulkan's `shaderstats` line for the same function. First results
+  (312): every backboardd and poster function taken; celosia's fragment shader 248 instructions / 6 registers / 16
+  waves against metal2vulkan's 410 / 24 / 8. Diagnostics (314): `/var/local/relish-nmb-air-dump` lists Metal function names (`*` for all)
+  whose NIR is written to `/var/local/relish-gputrace/air-NAME-PID-N-lowered|final.nir` (Apple-derived: never into
+  a repo); shadow-mode processes send Mesa's own log (ir3's `compile failed!`, RA failures) to
+  `/var/local/relish-gputrace/mesa-NAME-PID.log`; each line counts output stores before and after finalize. Fixes from 313's refusals: `[[point_coord]]` becomes the PNTC varying (as in the SPIR-V path),
+  and the frontend's `nir_ffma` is `nir_ffma_weak` (Mesa 26's `ffma` is strictly fused; ir3 has none: "Unhandled ALU
+  op: ffma" in every glass and downsample shader).
+  **AIR draw** (2026-12-19, 315): `/var/local/relish-nmb-air-draw` (process names, `*` for all) draws render pipelines
+  with the AIR frontend's shaders instead of metal2vulkan's. metal2vulkan still plans each draw's bindings; render.rs
+  hands the plan's gallium slots (`rg_air_slot`: stage, kind, gallium index, Metal buffer/texture/image and sampler
+  index) to `rg_air_render`, which translates both functions on the background worker with the pipeline's constants,
+  rewrites their Metal indices to those slots (constexpr samplers to the plan's fixed-sampler slot), ranks the vertex
+  attributes as relish's vertex elements are (sorted by location), links fragment inputs to vertex outputs by AIR
+  name, marks framebuffer fetch coherent, and finalizes. Until then the draw uses metal2vulkan's shaders; then the AIR
+  ones, also stored in the linked-NIR cache (air1 entries) and loaded at once from then on. Stays on metal2vulkan,
+  logged once (`air draw V / F: stays on metal2vulkan: why`): a refusal, a resource without a slot in the plan, a
+  neutral texture or the sRGB write table, a device address, `[[point_coord]]`, a vertex descriptor that does not match
+  the attributes read, a pipeline variant, or a function listed in `/var/local/relish-nmb-air-skip`. 316: the
+  branches the pipeline's constants switch off are removed first (copy-prop, constant folding, dead control flow and
+  code), so the live vertex attributes are the ones metal2vulkan's plan fetches, ranked by Metal attribute index (its
+  locations are compacted); narrow UBO/SSBO loads become 32-bit ones (gallium freedreno's R32 buffer descriptors; 315
+  drew the blur and glass with missing textures); each `built` line lists the slot rewrites (`fs:t3+s0->c2`: Metal
+  texture 3 with sampler 0 to combined slot 2; `cb`/`sb`/`img` buffers and images). 317: `[[point_coord]]` as the
+  SPIR-V path has it (the TEX7 varying, written 0 by the vertex stage, sprite-replaced for points), so Core Animation's
+  general fragment shader can be drawn with AIR; coord::pixel constexpr samplers divide by the texture size (relish's
+  constexpr samplers are metal2vulkan's normalized ones); the frontend's notes are logged (`air draw note`); functions
+  in `/var/local/relish-nmb-air-dump` get their drawn NIR written (`air-NAME-PID-N-draw.nir`). 318: metal2vulkan
+  binds each buffer at its aligned descriptor base and pushes the rest of the Metal offset (PushField::SlotBindOffset,
+  push block = constant buffer 0); the AIR shaders now add that residual to every access of the buffer (`cb1+push16` in
+  the slot log), without which 317's blur read its parameters from the wrong place and the backdrop came out black;
+  a residual spilled to the argument table stays on metal2vulkan. 319: a buffer, texture or image the AIR shader
+  reaches that the plan binds nothing for (a branch metal2vulkan's specialization removed and the frontend leaves, or
+  the frontend's null texture, slot 15) reads zero (`fs:cb1=0`, `fs:t15+s4=0` in the slot log) instead of refusing the
+  pipeline, so Core Animation's general shader is taken; neutral textures and metal2vulkan's sRGB write table (exact
+  Metal codes; the attachment converts either way) no longer refuse it either, so the poster is taken; the push fields
+  metal2vulkan's shaders read and the AIR ones do not are named once per pipeline. 320: vertex attributes are matched to
+  relish's vertex elements through the Metal vertex descriptor (each metal2vulkan attribute's buffer and offset name
+  one Metal attribute index): metal2vulkan numbers its locations in the function's parameter order, so 319's ranking by
+  attribute index fed Core Animation's colors from its positions (saturated green and red fills); a vertex function's
+  buffer without a slot (the poster's, read by vertex id) keeps the pipeline on metal2vulkan. 321: 16-bit varyings
+  (Core Animation's `color_lin` is an f16vec4) are passed as 32-bit ones, the vertex stage widening its stores and the
+  fragment stage narrowing its loads, as metal2vulkan's shaders pass them: gallium freedreno's varying linking is fed
+  only 32-bit varyings by its other frontends, and 319/320 drew every vertex-coloured fill in saturated garbage colours
+  (GMEM and sysmem alike); cache entries `air7`.
+  **AIR native layout** (2026-12-20, 322): AIR pipelines no longer go through metal2vulkan's binding plan at all. One
+  build per pipeline (not per binding shape) gives each Metal resource a fixed gallium slot: constant buffer n at
+  constant buffer 1 + n (n < 15), device buffer n at SSBO n, texture t at sampler view t, sampler s at sampler state s
+  (t, s < 16), image n at image n; each buffer is bound at its offset rounded down to 64 bytes (a constant buffer's
+  window capped at 64 KiB) and the remainder goes in the push block (constant buffer 0, stage * 128 + 4 * n), which the
+  shaders add. `render.rs draw_native` binds straight from the encoder's tables: no binding shape, no plan lookup, no
+  `instantiate_draw` (the binder was ~1.1 s of every 10 s of Control Center in 321). Bound samplers are made as Metal
+  states them (`SamplerState::air_cso`, pixel coordinates by the hardware's unnormalized mode); the shaders' constexpr
+  samplers become sampler states of their own (`rg_air_make_sampler`); the frontend's null texture reads zero. What the
+  shaders read is kept beside the cached NIR (`NAME.air`, `rg_air_meta`); cache entries `air8n`/`air8p`. Indirect and
+  patch draws, and an index range past its buffer, take the planned path; a pipeline the native layout refuses (a
+  texture or sampler index past 15, a buffer past the layout, pulled or per-bind-stride vertex input) uses the plan-based
+  AIR shaders, then metal2vulkan's. `/var/local/relish-nmb-air-plan`: never native (321's behaviour).
+  A slot the shaders read with nothing bound gets zeros (a null texture view or image, 256 zero bytes for a buffer) and a
+  one-time `air native: ... read with nothing bound` note; 322 left such a slot alone, and the wallpaper poster's
+  texture 11 sampled an earlier draw's texture (a grainy wallpaper; 323). The build thread runs at utility QoS (at
+  background, builds took 2-3 s each while backboardd was busy), the `applied` map hashes with a small multiply-rotate
+  hasher instead of SipHash, and the frametimes `draws:` list times the native path's textures, samplers and images
+  apart (`native textures`; `bindings` is then its buffers).
+  `/var/local/relish-nmb-air-f32` (a test, 324): functions listed there (one a line) do their 16-bit float arithmetic
+  at 32 bits (`rg_air_widen_f16`: each half ALU result and the moves, vectors and selects carrying one are rebuilt at
+  32 bits, and only what still wants 16 bits gets a conversion back), as metal2vulkan's SPIR-V computed it; part of the
+  AIR cache key, noted as `air draw NAME: half arithmetic at 32 bits`. The built line now says where a build's time went
+  per stage: translation, the constants' pruning (rounds, instructions before and after) and the rest. The AIR cache is
+  keyed by relish_gallium.c's hash too (build-m2.sh's linked-NIR id), so a build that changes that file builds every
+  AIR pipeline once again.
+  Constexpr samplers' compare codes are Metal's (less 1 ... always 7; 0 and 8, "never or none stated", are no
+  comparison) and go to gallium as VkCompareOp order; 322-324 passed them through, so every ordinary constexpr sampler
+  compared (325). 16-bit derivatives (ddx/ddy, fine and coarse) are taken at 32 bits (`rg_air_derivs_32`): ir3 emits
+  dsx/dsy typed f32 whatever the value's size, which GLSL and SPIR-V never reach with a half but Metal's half code
+  does, and the wallpaper poster's film grain (ddx + ddy of a noise texture) came out as per-pixel garbage (326).
+
+- **Precompile** (2026-12-20, 327): every pipeline a relish process creates leaves a recipe in
+  `/var/local/relish-shader-cache/air-recipes` (`NAME.rcp`: an AIR pipeline as `rg_air_render` was given it;
+  `NAME.lrcp`: a metal2vulkan linked pipeline as `rg_shaders_create_linked` was; the bitcode and SPIR-V once each in
+  `bc/`), named without the build's id so it outlives builds. `relish-air-warm` (tools/m5/relish_air_warm.c, in the
+  bundle beside librelish_nmb.dylib; `nmb_air_warm`) builds every recipe into the installed build's linked-NIR cache
+  and every shader's initial ir3 variants (ir3_gallium.c's create_initial_variants keys, the vertex binning one too)
+  into ir3's disk cache, on several threads, and returns when done:
+  `ssh guac /System/Library/Extensions/NativeAdrenoMetal.bundle/relish-air-warm [THREADS]` after the install and
+  before the respring. Why: each install's new cache id made every process compile on first use (backboardd drew
+  through metal2vulkan meanwhile), and iconservicesagent, which iOS quits whenever it is idle, compiled or loaded its
+  shaders again every time the App Library or a folder asked for icons. The recipes hold Apple's shader code (AIR
+  bitcode, metal2vulkan's SPIR-V of it): they stay on the phone and never go into a repository.
+  `/var/local/relish-nmb-air-no-recipes`: none written. A drawing process builds AIR pipelines on one worker thread;
+  the tool on THREADS (default 4, at most 8).
+  328: AIR shaders get `nir_lower_undef_to_zero` after finalize, as the linked metal2vulkan path always has (an
+  undefined value reads whatever its register held: the glass flickered in 327); the built line's slots say
+  `fs:undef=0` / `vs:undef=0` where it found any. The frontend takes `air.get_read_sampler` (src/compiler/air,
+  air_intrinsics.c): the iOS 27 sampler-less `read()` passes that handle and an offset (`air.read_texture_2d(tex,
+  read sampler, coord, offset, lod, access)`); a read fetches and addresses nothing through it, and the offset is
+  added (txf's offset source, or to an image load's coordinate). Another sampler there (Metal 4.1's
+  `read(sampler, ...)`) is refused. brim_jump_lph and brim_outline_lph build on AIR with it.
+- **Imported-memory flushes, 329**: a profile of backboardd in the app switcher (kern.sweet_profile, 2026-12-20) had
+  CPU cache maintenance of imported memory (`rg_cpu_cache_flush_mapped`) as its largest item, 1269 of 17018 samples:
+  on Core Animation's render thread at every commit (`flush_ranges_for_commit`) and on the completion thread before
+  every completion handler. `imported_ranges` now also says which ranges the GPU may write (attachments, blit
+  destinations, bound buffers, textures with MTLTextureUsageShaderWrite, anything a compute pass binds) and reads the
+  surface seed of those over IOSurfaces (the frontend's `nmb_buffer_set_surface_seed_source` reader, kept on the
+  Buffer). The completion flush covers only what the GPU may have written; the commit flush skips a read-only surface
+  whose seed has not changed since relish last cleaned it (`SEED_CLEAN`; IOSurface CPU access is through
+  IOSurfaceLock/Unlock, which moves the seed; a released buffer's entry is forgotten).
+  `/var/local/relish-nmb-flush-read`: as before (every range at completion, no seeds), a diagnostic.
+  330: the `frametimes replay` line ends with what the flushes did in those 10 s (`flush MB`: commit, split into
+  GPU-written, no seed and seed moved; skipped by seed and by ATTACHMENTS_CLEAN; completion flushed and skipped) and
+  the render pipelines the process made (`pipelines N made (M made before), T ms`: M counts descriptors, by their bytes,
+  this process had made before). The profile after 329 still had the flush at 1018 samples and pipeline creation
+  (metal2vulkan's specialize_dynamic / render_variant_key on Core Animation's thread) at ~515.
+  331 (from 330's counters, flush330.txt: 5-8 GB of commit flush and ~3 GB of completion flush per 10 s in the
+  switcher; 22-52 new pipelines per 10 s at ~20 ms each, none made before): (1) a GPU-written surface keeps its seed in
+  `SEED_CLEAN` (a GPU write does not move it; before, it was forgotten and the next frame sampling it flushed it again
+  as "first", as many bytes as were written), and its own commit flush is skipped while the seed is unchanged;
+  (2) the completion flush of a render attachment over a buffer, loaded (Load) and drawn only in some rows, covers only
+  those rows (`drawn_rows`: the union of each draw's viewport within its scissor, 8 rows of margin; Clear, DontCare,
+  views, resolves and several viewports keep the whole range; `/var/local/relish-nmb-flush-rows-off`: whole ranges);
+  (3) render pipelines get a front key (`front_key`: SHA-256 of the stage functions' content hashes, names and
+  constants, formats, blending, vertex descriptor, samples, and the dylib's build), kept on disk in
+  `/var/local/relish-shader-cache/m2v/front` as front key -> metal2vulkan pipeline key, so a pipeline made before in
+  any process skips `render_variant_key` (`/var/local/relish-nmb-no-front-key`: off). The frametimes line adds
+  `written skipped seed`, `rows not drawn` and `front keys N (found F, new M)`.
+  332: 331 took the commit flush from 5-8 GB to 0.05-0.9 GB and the completion flush from ~3 GB to mostly under 0.3 GB
+  per 10 s (flush331.txt), but its row limiting left out nearly the whole range of almost every attachment (1.9-3.4 GB
+  "rows not drawn", 4-50 completion flushes per 10 s), more than the switcher's redraws should allow. Notes to check
+  it: `drawn rows Y0..Y1 of WxH` (the first 40 passes per process not drawn in every row: draws, the viewports and
+  scissors they had, each color's load action and format), `completion rows` (the first 20 shortened flushes), and
+  `no-seed commit flush` (the first 30 ranges flushed for having no surface seed: the remaining 0.7-0.9 GB).
+  332 also times where relish blocks, toward a locked 90 fps (the long frame gaps, 117-232 ms with almost no CPU or GPU
+  in them, are waits the kernel profiler cannot see): the `frametimes replay` line ends with `waits:` (count, total
+  and longest per 10 s) for the driver lock on other threads and on the completion thread, entries over 2 ms (the
+  longest named), command buffer waits, event waits, the kernel submit, commit to handlers done, and the completion
+  handlers; and a `frame gap N ms:` note (first 30 per process) lists the waits over 5 ms that ended inside each gap
+  over 50 ms, or says none did (the app or Core Animation waited outside relish).
+  333 (from waits332.txt and rows332.txt): (1) 331's row limiting took Texture::rows_in_backing's offsets for addresses
+  and subtracted the range's address, so every loaded attachment over a buffer got an empty span and no completion
+  flush ("flushed only bytes 0..0" for backboardd's two 828x1792 surfaces); the span is now the offsets, and the
+  drawn-rows notes show the rows themselves were right (e.g. rows 258..1051 of 1792 for the switcher card).
+  (2) A new render pipeline's metal2vulkan work (key, cache lookup, compile on a miss) runs before the driver lock is
+  taken (`prewarm_render_pipeline`: the descriptor is read under the lock, metal2vulkan's shared immutable objects are
+  used without it), then the pipeline is made under the lock from metal2vulkan's cache. In backboardd, pipeline
+  creation under the lock (40-76 ms each) was the longest wait inside the long frame gaps, with Core Animation's
+  encoder calls waiting behind it (lock waits 2.2 s per 10 s). `/var/local/relish-nmb-pipeline-under-lock`: as before.
+  334 (waits333.txt): pipeline creation left the long gaps, but `nmb_encoder_end` (the early replay of an encoder, under
+  the driver lock) still held it for up to 86 ms, with Core Animation's other calls waiting behind (lock waits 1.8 s per
+  10 s in the switcher), and some command buffers took 90-280 ms from submit to done. The row limiting found every
+  command buffer drawing full height into backboardd's surfaces somewhere ("rows not drawn 0"), so it saves nothing
+  there. Notes to find the cause: `slow entry NAME N ms: kernel fence waits M ms` (entries over 20 ms, first 60 a
+  process; `darwin_thread_wait_ns`, a per-thread total in the darwin backend); `slow: darwin fence` waits now from 20 ms
+  (first 60 a process, the completion thread's still from 100 ms) with the thread's name and its return addresses
+  (`+OFFSET` in librelish_nmb.dylib, symbolized against out/ios27/librelish_nmb.dylib); `slow GPU job N ms` (command
+  buffers over 40 ms from submit to done, first 40 a process: each encoder's target, load action, draws and pipelines).
+  From those notes (slow334.txt, celosia334.txt): the system-wide freezes were MercuryPosterExtension's wallpaper
+  (celosia, one 828x1792 pass of 6 draws) taking 183-312 ms of GPU in sysmem while every other process's frame queued
+  behind it on the one ring; `/var/local/relish-nmb-gmem-for` (GMEM per process, 2026-12-19) was no longer on the phone.
+  With it back the wallpaper's slow jobs stopped and backboardd's worst GPU job went from 196-268 ms to 20-51 ms
+  (gmem334.txt). `tools/m5/install-plugin-ios.sh` now puts MercuryPosterExtension in that file at every install.
+  335: (1) a texture pool (`TexturePool` in lib.rs): a texture made by Device::new_texture (its own memory, not a view
+  or over a buffer) that nothing holds any more is kept, at most 48 or 96 MB, 3 s, and the next texture of the same
+  description takes it instead of a new kernel allocation (backboardd: 729 BoAlloc per 10 s in the switcher, up to
+  38 ms; new_texture 218 and freedreno's sampler-view teardown ~320 of its profile samples, prof334-switcher.txt). A new
+  texture's contents are undefined in Metal. `/var/local/relish-nmb-no-texture-pool`: as before. The frametimes replay
+  line adds `texture pool: reused N, new M, put back K`. (2) `slow entry` notes for nmb_encoder_end and
+  nmb_command_buffer_commit add the thread's CPU time in them (`on the CPU N ms`): whether a 20-139 ms encoder end
+  with no fence waits ran or was off the CPU.
+  336 (pool335.txt: the texture pool reused 1-40%, Core Animation's textures change size every frame of an animation;
+  kernel BoAlloc still 400-800 per 10 s although freedreno's BO cache rounds sizes into buckets; 1.2-2.7 s of lock
+  waits per 10 s, the long ones heap queries behind an encoder end; 15-48 gaps over 50 ms with nothing in relish):
+  (1) patch 0031 counts what freedreno's BO cache does (`fd_bo_cache_stats_take`: hits; misses with the bucket's oldest
+  BO busy, with no flags match, with no bucket; frees kept and refused; expired) and the last fence it saw not passed
+  against the pipe's completed fence (`pipe->control->fence`): if that one never moves, every cached BO looks busy and
+  the cache can never hand one back (patch 0032 declares the counters in freedreno_priv.h). On the frametimes replay
+  line as `bo cache: ...`. (2) `nmb_heap_size`,
+  `nmb_heap_allocated_size`, `nmb_heap_set_purgeable_state` (now an atomic) and the heap texture size queries run
+  without the driver lock (`entry_unlocked`; `/var/local/relish-nmb-heap-queries-locked`: as before). (3) A `frame
+  gap` note adds how many kernel submits other processes made during the gap (`darwin_others_between`: the kernel's
+  fences are one sequence for every process, so the ones between two of this process's own are other processes'):
+  many means another process's frames, none means the whole system was idle.
+  337 (bocache336.txt, compiles336.txt): the BO cache works (6-15 k hits per 10 s, almost no busy misses; the pipe's
+  completed fence keeps up), its misses were BOs of the right size with the other buffer/image hint: patch 0033 matches
+  regardless of the hints (`_FD_BO_HINTS`), which change nothing a BO can do here. The 170-976 ms nmb_encoder_end of 336
+  were ir3 compiling every shader at its first draw, under the driver lock: patches 0031/0032 (counters only) had
+  changed both shader cache ids, so every cached shader was stale, and the AIR builds of Core Animation's uber shader
+  took 4.6 and 10.2 s again. 0031-0033 now carry `X-Relish-Cache-Id: same` (the cache ids are back to 330's), and
+  `tools/m5/install-plugin-ios.sh` runs relish-air-warm after every install (`RELISH_NO_WARM=1`: not). The idle
+  periodic gaps (84-94 ms with ~2 submits anywhere) are not stutters.
+  338 (pull337.txt: no shader compiled at a draw any more, nmb_encoder_end's longest down from 976 to 75-85 ms and the
+  lock's longest mostly 2-14 ms; the BO cache still missed 167-913 a 10 s on flags): patch 0034 also ignores
+  FD_BO_NOMAP when matching (it only stops freedreno mapping a BO; every darwin BO can be mapped), giving the reused BO
+  the asker's hints and NOMAP, and keeps the flags of the last flags miss (`last flags miss`, cached << 32 | asked) on
+  the frametimes replay line, should other flags (GPU read-only, cached-coherent) be the rest.
+  339 (prof338-switcher.txt, the first clean profile since the shader caches were fixed; pull338.txt: the last flags
+  miss was a GPU-read-only cached BO against a writable ask): (1) the per-entry thread CPU time of 335 is off unless
+  `/var/local/relish-nmb-entry-cpu` exists when the process starts: it was a kernel call twice per encoder end and
+  commit, under the driver lock (~3% of samples); the unlocked heap queries' switch is read once too. (2) Patch 0035:
+  freedreno's a6xx texture-state cache is emptied past 512 states (every sampler-view invalidate, i.e. every texture
+  view made or destroyed, walks it whole comparing 16 seqnos per state: ~2% of samples with Core Animation's texture
+  churn); and the BO cache serves a GPU-read-only ask with a writable BO (it stays writable; the reverse cannot be).
+  340: the replay thread. For the processes named in `/var/local/relish-nmb-replay-thread-for` (one a line, read when
+  the process starts), an ended encoder is replayed onto gallium, and a committed command buffer launched, on a thread
+  of relish's own (`relish-nmb-replay`, user-interactive), in the order the client ended and committed them
+  (`ReplayJob`: Encoder, Commit, Forget for one released uncommitted), instead of on the client's thread: backboardd
+  spent ~4 ms of each 11.1 ms frame on Core Animation's thread in eager replay (pull339.txt). Every job runs under the
+  driver lock; waitUntilCompleted waits for the completion as before, which comes only after the replay thread
+  submitted; a command buffer waiting on events goes to an event-wait thread from there, as commit did. Encoders with
+  mirrored no-copy buffers or shadow textures still stop early replay (they replay at commit, now on the replay
+  thread). Off with debug on, and for every process not in the file. Result (pull340.txt, backboardd on it): no failures, but
+  the driver lock's waits went from 0.8-1.1 s to 3.2-4.2 s per 10 s (14-18 k waits) and the median frame gap from
+  11.8-12.2 to 12.1-16.4 ms. Correction (341): Core Animation does not call relish while recording -- in the render
+  server the frontend already runs the runtime half of every encoder call (and eager replay, and commit) on its own
+  encode thread (native-metal-encode); the replay thread was a third thread taking the lock against it. Left off (not
+  in the file).
+  341: Core Animation's waitUntilScheduled no longer takes the driver lock (nmb_command_buffer_wait_scheduled and
+  nmb_command_buffer_wait look the command buffer up without it; it waited up to 29 ms behind the encode thread's
+  replays, 130-180 slow ones per 10 s, pull340.txt; `/var/local/relish-nmb-heap-queries-locked` puts it back with the
+  heap queries). Eager replay walks an encoder's imported ranges once instead of three times (mirror check, flush, and
+  again at commit for the completion ranges: the early encoders' answers are kept and merged, `merge_imported`;
+  `/var/local/relish-nmb-eager-imp-off` walks them again at commit), and drawn_rows makes its note strings only while
+  it still notes. Texture pool 160 textures / 192 MB (was 48 / 96 MB: 1,939 put back and 133 reused per 10 s).
+  Measurements on the frametimes replay line: the lock's waits by thread (encode thread, completion, other threads),
+  the lock's holders (`lock held`: the 8 entries holding it longest in total), pipeline creation's phases (outside the
+  lock, lock wait, under it, longest: 67 new pipelines cost 1.17 s in one 10 s window of 340), texture pool misses
+  whose description was evicted for room before; and from the frontend, a `FRONTEND[...]: waitUntilScheduled` line
+  each 10 s: Core Animation's wait for the encode thread (drain, scheduling group) and the encode thread's busy time
+  and queue wait. Result (pull341.txt): Core Animation lost ~2 ms a frame waiting for the encode thread at waitUntilScheduled
+  (drain 0.8-1.2 s per 10 s) and as much again waiting for the lock (lock (other threads) 0.7-1.2 s, 7,000 waits),
+  behind the encode thread's encoder ends (2.0-2.6 s of lock per 10 s, ~24 encoders a frame), nearly all of it in
+  texture creation from its heaps (10,000 nmb_heap_new_texture and as many nmb_heap_cache_aliasable_texture per 10 s);
+  pipeline creation after an install 2.3 s in the first 10 s (front keys all new), 0.1 s once they are found.
+  342: an encoder's replay lends the lock out between its commands when a *polite* entry waits for it
+  (`replay_yield`; polite: nmb_texture_new, nmb_heap_new_texture, nmb_heap_cache_aliasable_texture -- relish's objects
+  and the gallium screen only, never the context): any other entry that gets the lock meanwhile gives it back until
+  the replay has it again. `/var/local/relish-nmb-no-replay-yield`: no yield. The lock is tried in a short spin
+  (~10-20 us, no clock reads) before a thread sleeps on it (`/var/local/relish-nmb-lock-spin-off`: none). The
+  metal2vulkan front keys no longer depend on the dylib's size and time (every install made them all new): their
+  build id is metal2vulkan's source digest, a digest of render.rs (relish's descriptor conversion) and FRONT_VERSION.
+  The lock-held figures time every 8th entry (a clock read is a kernel trap on the phone). The frametimes line adds
+  the spin's catches and the replay's yields. Result (pull342.txt): Core Animation's lock waits fell from 0.7-1.2 to 0.27-0.48 s per 10 s, but the
+  encode thread took the difference (encoder ends 3.1-3.8 s of lock per 10 s, busy 3.5-4.5 s) and Core Animation's
+  wait for it at waitUntilScheduled rose to 1.7-2.3 s: the encode thread is now the frame's longest wait.
+  343: the encode thread's own overhead. The per-command phase clock (a clock read per replayed command and ~10 per
+  draw, each a kernel trap here) runs only under `/var/local/relish-nmb-frametimes-phases`, no longer with every
+  frametimes run (the frame and wait lines stay; the slow-commit phase lines need the new switch); the encoder setters
+  (`*_set_*`: 78,000 nmb_encoder_set_buffer per 10 s) are no longer timed as entries (their lock waits still are).
+  The front-key build id hashes only render.rs's `// relish-front-key {` ... `}` regions (front_key, m2v_desc), so
+  other edits there keep the keys. Result (pull343.txt, prof343-switcher.txt): frame gaps as 342; the profile (16,638 samples, 15 s of the switcher):
+  the replay's yield and the impolite holders kept off by it spun on sched_yield (replay_yield 445 samples on the
+  encode thread, unyielded 485, a third of those on Core Animation's thread in nmb_texture_release /
+  nmb_buffer_new_no_copy_releasing / nmb_texture_replace); texture creation reached the kernel's BoAlloc through BO
+  cache misses (darwin_bo_new ~270); cache flushes ~660 (mostly the completion thread); pass begins flush freedreno's
+  previous batch (fd_set_framebuffer_state -> fd_batch_flush ~210).
+  344: the yield sleeps instead of spinning: the replay waits on a condition of the lock (`YIELD_CV`; the lock is
+  given up meanwhile) until the polite waiters have had it (each notifies when its entry ends, at most 2 ms), and an
+  impolite holder that gets the lock meanwhile sleeps on it until the replay has it back. Every darwin BO is mapped
+  GPU-writable (FD_BO_GPUREADONLY made freedreno's texture-state and command BOs read-only for the GPU) and the BO cache
+  ignores that flag (patch 0036, `X-Relish-Cache-Id: same`): the read-only BOs were the cache's remaining misses
+  (330-960 kernel BoAllocs per 10 s). Result (pull344.txt, prof344-switcher.txt): the spinning is gone (replay_yield 97 samples); medians 10.5-15.0 ms
+  (one 10 s window at 10.5 ms, 87 frames a second); the flag misses are gone (the BO cache's misses now find their
+  bucket empty), but BoAlloc still 234-970 per 10 s, with 300-700 BOs expired from the cache; 4,900-6,850 kernel
+  submits per 10 s, ~8 a frame, inside the replay (fd_set_framebuffer_state -> fd_batch_flush ->
+  flush_deferred_submits: batches touching a shared BO, an IOSurface, were never deferred).
+  345 (patch 0037, `X-Relish-Cache-Id: same`): on darwin a batch touching a shared BO is deferred like the rest, to
+  relish's submit thread right after the commit (`/var/local/relish-nmb-flush-shared`: at once, as before); the BO
+  cache keeps an idle BO 4-5 s instead of 1-2 s. Entries are timed 1 in 4 (the slow-entry figures are of that sample). Result: flicker across everything. The scheduled state comes from commit, before the submit thread got the
+  deferred work to the kernel, so an app's waitUntilScheduled promised the render server surface contents that could
+  reach the GPU after the render server's own job sampling them.
+  346: with the shared batches deferred, launch takes the command buffer's work to the kernel itself (the submit
+  thread's 1 ns fence wait, `presubmitted`), before commit returns and the scheduled handlers run: one merged submit
+  per command buffer on the encode thread instead of one per pass into a surface. Result (prof346-switcher.txt): the encode thread's encoder ends fell from 1,507 to 1,112 samples (pass begins
+  no longer flush and submit: render_command_encoder 99 from ~390, flush_deferred_submits 66 from 257); left there:
+  draws (~690), the commit flush of no-copy buffers (~150 plus its region walks), the yield's and entries' clock reads
+  (Timespec::now 181); Core Animation's heap texture creation still reached the kernel's BoAlloc (~200).
+  347: the yield waits on its condition without a timeout (no clock reads; every counted polite waiter notifies once
+  it has had the lock, at most 8 waits a yield; the yields' off-lock time is no longer measured), and the BO cache
+  serves an ask from the next bucket up when its own is empty (patch 0038, `X-Relish-Cache-Id: same`). Result (pull347.txt, prof347-switcher.txt): kernel submits fell to 480-1,190 per 10 s, but the GPU now waited for
+  the whole frame: GPU time per command buffer 2.7-6.0 ms median (0.5-2.4 in 344), WaitFence 1.2-1.9 ms average,
+  commit to handlers done 3.1-4.5 s per 10 s, and the merged submit at commit waited up to 17 ms on the encode thread
+  for a free kernel job slot; frame gap medians 11.8-14.5 ms.
+  348: freedreno's threaded submit on darwin (`util_queue` "relish-sq", as virtio's backend; its thread at the
+  user-interactive QoS): a flushed batch goes to the kernel from that thread, so the flushing thread never waits on a
+  kernel submit or a job slot; fence waits wait for the queue to catch up first (fd_pipe_flush). Passes into surfaces
+  are flushed at once again (patch 0039: deferred only under `/var/local/relish-nmb-defer-shared`), so the GPU starts
+  on them during the replay; launch still waits for the queue to have the command buffer's work in the kernel before
+  commit returns. `/var/local/relish-nmb-sync-submit`: submits on the flushing thread, as before. Result (pull348.txt): submits back at 4,500-6,100 per 10 s (now from relish-sq), GPU 1.6-3.6 ms a command buffer,
+  frame gap medians 11.3-14.5 ms in use: no better than 344. Core Animation still waited 1.2-1.8 s per 10 s for the
+  encode thread at waitUntilScheduled (the drain).
+  349 (UniXNU frontend): in the render server waitUntilScheduled returns at once (`rsEarlyScheduled`): the encode
+  thread keeps the commit order and relish's launch puts each command buffer's work in the kernel before its scheduled
+  handlers run, so Core Animation records its next frame while the encode thread replays the last. The GPU scanout's
+  copy of an offered frame (NBWaitInFlight) drains the encode thread first. The FRONTEND line counts the waits that
+  returned at once and the scanout's drains. `/var/local/g10-rs-wait-scheduled`: waits as before (read once). Result: flicker across everything; "scanout waits 0" (pull349-scanout.txt): this display path takes the surface at
+  the swap without the GPU scanout copy, so the frame has to be in the kernel by waitUntilScheduled. Next build: the
+  early return only under `/var/local/g10-rs-early-scheduled`.
+  350: recording and replay on two threads. relish's shared objects are counted atomically (`Arc`, imported under the
+  old `Rc` name in lib.rs and render.rs; their other state is still only touched under the driver lock). For the
+  processes in `/var/local/relish-nmb-replay-thread-for` (the install script lists backboardd) the encoder entries --
+  encoder creation, every recorded command, the encoder's end (with its imported-ranges walk) and the commit -- run
+  without the driver lock on the encode thread (`entry_split`: they touch only the encoder and its command buffer, and
+  clone what the commands name, which the frontend keeps alive until completion), and the 340 replay thread
+  (`relish-nmb-replay`) replays each ended encoder and launches each commit under the lock, holding it as an entry
+  does so the replay still lends it to Core Animation's texture creation. Core Animation's waitUntilScheduled waits for
+  the replay thread's launch through the frontend's scheduling group, as before. `/var/local/relish-nmb-replay-thread-off`:
+  everything on the encode thread under the lock, as before; `/var/local/relish-nmb-recording-locked`: the replay thread
+  with the recording under the lock (the 340 arrangement, a test). The lock's waits by the replay thread count under
+  "lock (encode/replay thread)"; its holds as "replay thread: encoder" and "replay thread: commit". Also in this build:
+  the frontend's early waitUntilScheduled return is opt-in only (349). Result (pull350.txt): the encode thread's busy time fell from 2.4-3.9 s to 0.8-1.2 s per 10 s and its drain to
+  0.5-0.9 s, but Core Animation now also waited 0.5-0.9 s for the replay thread's launch (the scheduling group), the
+  replay thread waited 0.5-0.9 s for the lock (taken again for every encoder, behind Core Animation's texture
+  creation), and the encode thread's commit waited up to 22 ms for the lock in nmb_command_buffer_on_scheduled; medians
+  11.7-15.6 ms, felt worse.
+  351: nmb_command_buffer_on_completed / on_scheduled / new are recording entries too (entry_split: the command buffer
+  is the encode thread's own); the replay thread does the jobs waiting when it takes the lock under that one holding
+  (at most 32; a commit ends it, so its scheduled handlers do not wait for the next frame's encoders), still lending
+  the lock between an encoder's commands; its holds count as "replay thread". Result (pull351.txt): the encode thread's drain fell to ~0.03 s per 10 s and its busy time to 0.3-0.4 s; the replay
+  thread waits only 8-17 ms per 10 s for the lock but holds it 2.9-3.2 s; Core Animation now waits for the replay
+  thread's launch (scheduling group 1.2-1.5 s); medians 11.9-13.5 ms, felt the same as 348. The replay itself (~5 ms a
+  frame on one thread) is the limit.
+  352: the commit flush is a clean (dc cvac) instead of a clean and invalidate, over each range's readable spans
+  remembered while its buffer lives (`clean_ranges`, `SPANS`, forgotten when the buffer is dropped) instead of a
+  mach_vm_region walk of every range at every commit (4,000-15,000 ranges per 10 s on the replay thread). What the GPU
+  writes is still cleaned and invalidated at completion, which still walks every time. `/var/local/relish-nmb-commit-civac`:
+  as before. Result (pull352.txt, prof352-switcher.txt): Core Animation's wait for the replay thread 1.1-1.3 s per 10 s in use
+  (1.2-1.5 in 351); medians 11.7-14.4 ms. In the replay thread's ~1,700 samples: draws ~900, the commit clean ~150,
+  and every pass into a surface queuing its own submit, each waking the submit thread (util_queue_add_job ->
+  cnd_signal ~270, flush_deferred_submits ~265).
+  353: batches touching shared BOs are deferred again (patch 0040: unless `/var/local/relish-nmb-flush-shared`), and the
+  replay pushes the deferred submits to the submit queue after every 4th encoder of a command buffer
+  (`darwin_flush_pending` -> `fd_submit_sp_flush_deferred`, which does not wait for them; `/var/local/relish-nmb-flush-every`
+  holds another number) and at the commit (launch, before the scheduled handlers): a few merged submits a frame
+  instead of one per pass into a surface, the GPU still starting during the replay.
+  Results (pull353): scheduling group 1.2-1.5 s per 10 s, medians 10.3-11.8 ms; 10-15k encoders replayed per 10 s at
+  0.2-0.35 ms each, so a pass's fixed cost is most of the replay. 354: fewer per-draw and per-encoder costs on the
+  replay thread: the AIR native draw keeps its vertex stride and vertex buffer lists between draws (no allocation a
+  draw), the encoder replay reads the clock only with frametimes on, the flush counters are atomics instead of a
+  mutex per range, and the runtime switches are found by address before by name.
+  Results (pull354/prof354): the replay thread still holds the lock 3.0-3.9 s per 10 s, and ~240 of its ~1,600
+  samples were spent lending the lock to Core Animation's heap-texture creations (8,000-9,000 yields per 10 s) and
+  waiting them out: each new texture without a pooled one made its gallium resource under the lock, a kernel BoAlloc
+  (~300 us) when the BO cache had no idle BO of its size (400-700 per 10 s). 355: `nmb_heap_new_texture` makes the
+  gallium resource without the driver lock (`create_raw_texture`: only screen calls, which gallium makes thread-safe)
+  between two locked steps (the parked/placed/pool lookups, then the texture and the heap's records), so a replay no
+  longer waits for a kernel allocation. `/var/local/relish-nmb-heap-locked-create`: all of it under the lock, as before.
+  Results (pull355): the heap-texture entries' lock time fell from 250-470 to 15-42 ms per 10 s and the replay's
+  yields from 8,700 to 5,000; the replay thread holds the lock 2.7-3.0 s per 10 s. prof355 with the frontend's
+  symbols (its dSYM) showed Core Animation's render thread in `__ulock_wake` 560-620 of 17,500 samples, from
+  `encodeFlush` waking the frontend's encode thread for each of ~23 batches a frame, and the encode thread in
+  `__ulock_wait` ~570. 356 (frontend, UniXNU NativeBridgeMetalFrontend.mm): the encode thread polls 1500 us (was 60)
+  before it sleeps, so it stays awake through a frame's batches; `/var/local/relish-nmb-encode-spin-us` still sets
+  the budget (0-2000, read when the process starts).
+  Results (pull356/prof356): no flicker; `__ulock_wake` on Core Animation's thread from 560-620 samples to ~30, the
+  scheduling-group wait 0.57-1.2 s per 10 s (0.98-1.5 in 355). The encode thread now polls instead of sleeping
+  (~2,800 samples of its own core). Core Animation's thread still makes kernel BoAllocs for new heap textures
+  (`NBHeap textureWithDescriptor:offset:` ~430 samples, 600-850 BoAllocs per 10 s at 175-350 us in busy windows,
+  200-300 cached BOs expiring per 10 s). 357 (patch 0041): the BO cache keeps a freed BO 12 s (was 4) and also
+  serves an ask from the bucket two up (at most 1.5x the size asked, buckets of 16 KB and up).
+  Results (pull357): cached BOs no longer expire in busy windows (0-142 per 10 s, was ~300); kernel BoAllocs about
+  the same (190-800): most misses are sizes Core Animation has not freed lately.
+  **358 (game features + UI)** (2026-12-20), from the games' refusals (minecraftpe, Cut the Rope):
+  - cube and cube-array textures (MTLTextureType 5 / 6): `TextureType::Cube` / `CubeArray`, gallium
+    `PIPE_TEXTURE_CUBE[_ARRAY]` (6 layers a cube, Metal's slice the layer), views sampled as their own type where a cube
+    is involved (`rg_pipe_target`); the AIR path already samples cubes.
+  - pipeline reflection: `nmb_render_pipeline_reflection` / `nmb_compute_pipeline_reflection` answer metal2vulkan's
+    reflection (`RenderPipelineDescriptor::reflection`) as the frontend's JSON (arguments with buffer struct layouts,
+    textures, threadgroup memory).
+  - visibility result buffers (occlusion queries): accepted and answered "visible" (Boolean 1, Counting the pass's
+    area), written when the mode is set, so culling by them draws everything.
+  - RG11B10Float as a color attachment (blendable on the a6xx), stencil-only views (X32_Stencil8 / X24_Stencil8 of
+    a depth/stencil texture), and render passes into textures made without renderTarget usage (drawn, noted once).
+  - UI: the replay thread polls for its next job (~4096 polls, `/var/local/relish-nmb-replay-spin`) before parking,
+    so an encoder end no longer wakes it with a kernel call (SyncWaker::notify ~220 samples on the encode thread,
+    prof357); the frontend's encode thread reads the clock every 512 polls (was 32).
+  Results (pull358): backboardd's medians 11.1-11.7 ms in every busy window, Core Animation's scheduling-group wait
+  0.25-0.8 s per 10 s (0.6-1.6 before). Cut the Rope draws. minecraftpe stayed black (a frame on rotation only): its
+  main pipelines were refused for vertex attributes the shader fetches itself, and it asked for them again ~400 times
+  a second. 359: those pipelines are made (render.rs build_render no longer refuses `vertex_input.pulled`: the plan
+  already binds the vertex buffers as vertex-stage storage buffers and the binder writes their strides); noted once.
+  Results (pull359): minecraftpe's pipelines are made and it compiles its world shaders, but it commits nothing after
+  its first frames (one frame per screen rotation). 360: (frontend) `presentDrawable:atTime:` and
+  `presentDrawable:afterMinimumDuration:` present plainly (Core Animation times those from presentation feedback this
+  scanout does not give; `/var/local/relish-keep-present-timing` keeps them timed); (relish) a stall watchdog in apps:
+  after 30 commits, 2.5 s without one notes every thread's stack ("stall thread ..." lines; each thread suspended only
+  while its registers and frame chain are read; `/var/local/relish-nmb-no-stall-watch` off).
+  Results (pull360): minecraftpe still commits only a few command buffers, fewer than the watchdog's 30, so it never
+  watched; the phone has /var/local/NativeAdrenoMetal.rotation, sweet-rotate-ccw and sweet-rotate-flip (the
+  frontend's rotated-drawable shadows are on). 361: the watchdog starts after an app's 2nd commit. Also 361 (frontend):
+  the rotated drawable's shadow is turned into its surface when a blit (copyFromTexture / copyFromBuffer into it) or a
+  compute shader (a ShaderWrite texture of a compute encoder) writes it, not only when it is a render pass attachment:
+  Minecraft copies its finished frame into the drawable, so the turn never ran and the surface kept its first frame
+  until a rotation made new drawables (the 2026-11-19 landscape notes, test 7, found the same).
+- 362 (frontend): a presented drawable that is a rotated shadow is always turned into its surface in the command buffer
+  that presents it (presentDrawable, atTime and afterMinimumDuration), however the app wrote it; Minecraft stayed black
+  from launch with 361. Rotated-drawable lines (presents, turns, skipped turns, refused shadows) also go to
+  /var/local/relish-metal.log as "FRONTEND[pid name]: rotation ...".
+- 363 (frontend): 362's log showed Minecraft's presented drawables are rotated shadows but no turn was ever encoded:
+  its command buffers were already committed (a present after commit) or refused when the turn was due. The turn now
+  runs in a command buffer of its own on the same queue in those cases, and the drawable is presented when that turn
+  completes; a refused command buffer's noted shadows are turned the same way at -commit. A missing turn pipeline,
+  an unavailable encoder and a refused turn pass now also log. Switch: /var/local/relish-no-own-turn (turn only at
+  -commit, as before).
+- 364: depth bias (setDepthBias:slopeScale:clamp:) is drawn, as gallium's polygon offset (constant, slope and clamp,
+  rasterizer states with a bias made as asked, the last 32 kept per device; a pass starts with none). It was refused
+  unless zero, which refused whole command buffers: 363's log showed Minecraft's first frames refused for it. Builds turn scratch into SSA values before the constants' pruning, which otherwise stopped at half of Core
+  Animation's uber shader. Next step: use
+  the AIR shader for the pipelines it takes, with Metal's slots mapped straight to gallium's.
+  **GMEM per process** (2026-12-19): `/var/local/relish-nmb-gmem-for` lists processes (one a line) that render their
+  passes in GMEM wherever freedreno may (FD_MESA_DEBUG=gmem) instead of its autotune's sysmem choice for few-draw
+  passes; read when the process starts. For MercuryPosterExtension (lock screen / wallpaper posters: 828x1792 sysmem
+  passes of ~6 full-screen draws, 7-14 ms of GPU each, stalling every process for up to 290 ms).
+  **Kernel submits off the replay thread** (patch 0029, 2026-12-19): on darwin every freedreno batch is deferred
+  until a fence is asked for (relish's submit thread, right after commit), instead of msm's 128-cmd / 30-BO limits
+  that made a later pass's replay flush and submit the earlier ones (fd_set_framebuffer_state -> fd_batch_flush ->
+  flush_deferred_submits). `/var/local/relish-nmb-defer-128`: msm's rules again (read once per process).
+  **Eager replay** (2026-12-19): each encoder is replayed onto gallium as soon as the client ends it, while it records
+  the next, instead of the whole command buffer at commit (nmb.rs `eager_replay`); commit replays only what is left
+  and flushes. backboardd's Control Center frames are ~64 encoders and ~7 ms of replay (15+ ms heavy), which used to
+  sit between its commit and the GPU starting. Kept at commit: everything after an encoder that uses a mirrored
+  no-copy buffer or a shadow texture, everything once the command buffer waits on an event, and everything with debug
+  on. An early encoder's imported memory is cache-flushed when it is replayed. `/var/local/relish-nmb-no-eager`:
+  all at commit, as before (read at each encoder end). The frametimes kernel-calls line counts the encoders replayed
+  early.
+  The frontend's encode thread polls for the next batch for up to 60 us before it sleeps (UniXNU
+  NativeBridgeMetalFrontend.mm, HandoffQueue): backboardd ends ~64 encoders a frame and every hand-off used to be a
+  kernel wake on CoreAnimation's render thread. `/var/local/relish-nmb-encode-spin-us` sets the budget (0: off), read
+  once per process.
+  **Shader statistics** (`/var/local/relish-nmb-shaderstats`, patch 0028): one log line per ir3 variant a process makes
+  (from the disk cache or compiled): stage, name, instructions, full/half registers, waves, private memory (spills),
+  constants. Read once per process: respring after making the file. 0028 changes no compiled shader, so it carries
+  `X-Relish-Cache-Id: same` and build-m2.sh leaves the ir3 cache id (and the cached shaders) as they were.
   Imported memory used only as render attachments (WindowServer's 8 MB framebuffers) is no longer cleaned from the
   CPU caches at every commit once a completion flush has cleaned it: nothing dirties those lines in between. A range
   bound, sampled or blitted is flushed at commit as before (`ATTACHMENTS_CLEAN` in nmb.rs;
