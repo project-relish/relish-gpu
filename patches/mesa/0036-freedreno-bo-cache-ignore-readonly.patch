@@ -1,0 +1,17 @@
+relish-gpu: the BO cache also ignores FD_BO_GPUREADONLY when matching (darwin maps every BO GPU-writable); no compiled shader changes.
+X-Relish-Cache-Id: same
+
+--- a/src/freedreno/drm/freedreno_bo_cache.c	2026-12-21 01:04:24.845007044 +0000
++++ b/src/freedreno/drm/freedreno_bo_cache.c	2026-12-21 01:04:24.857007044 +0000
+@@ -240,7 +240,10 @@
+       /* relish-gpu (0034): FD_BO_NOMAP too: it only stops freedreno mapping the BO (tiled images ask for it), and every
+        * darwin BO can be mapped, so the reused BO takes the asker's hints and NOMAP (337 still missed 167-913 a 10 s on
+        * these flags, pull337.txt) */
+-      const uint32_t loose = _FD_BO_HINTS | FD_BO_NOMAP;
++      /* relish-gpu (0036): FD_BO_GPUREADONLY too: darwin maps every BO GPU-writable now (darwin_bo.c, 344), so a
++       * read-only BO and a writable one are the same thing: buckets of fd6 texture-state BOs (read-only) missed every
++       * writable ask, 330-960 kernel BoAllocs per 10 s in backboardd (pull343.txt) */
++      const uint32_t loose = _FD_BO_HINTS | FD_BO_NOMAP | FD_BO_GPUREADONLY;
+       /* relish-gpu (0035): a writable BO serves a GPU-read-only ask too (the reverse cannot: its GPU mapping is
+        * read-only); it stays writable */
+       const uint32_t diff = (entry->alloc_flags ^ flags) & ~loose;

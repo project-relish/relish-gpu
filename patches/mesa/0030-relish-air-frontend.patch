@@ -1,0 +1,38 @@
+From: relish-gpu
+Subject: relish: build the AIR frontend (src/compiler/air) and link it into relish-metalbench and relish_nmb
+X-Relish-Cache-Id: same
+
+diff -ru a/src/compiler/meson.build b/src/compiler/meson.build
+--- a/src/compiler/meson.build	2026-12-20 01:47:28.545009564 +0000
++++ b/src/compiler/meson.build	2026-12-20 01:47:28.556009564 +0000
+@@ -65,6 +65,9 @@
+ 
+ subdir('spirv')
+ 
++# relish-gpu (patch 0030): the AIR (Metal bitcode) frontend from Darwin on redwood (MIT), copied by build-m2.sh
++subdir('air')
++
+ if with_clc
+   subdir('clc')
+ endif
+diff -ru a/src/gallium/targets/relish/meson.build b/src/gallium/targets/relish/meson.build
+--- a/src/gallium/targets/relish/meson.build	2026-12-20 01:47:28.546009564 +0000
++++ b/src/gallium/targets/relish/meson.build	2026-12-20 01:47:28.556009564 +0000
+@@ -42,7 +42,7 @@
+     link_args : [meson.current_source_dir() / 'librelish_metal.a', '-liconv', '-framework', 'IOSurface',
+                  '-framework', 'CoreFoundation'],
+     link_depends : files('librelish_metal.a'),
+-    dependencies : [driver_freedreno, idep_nir, idep_vtn, idep_mesautil, dep_thread],
++    dependencies : [driver_freedreno, idep_nir, idep_vtn, idep_air, idep_mesautil, dep_thread],
+     install : false,
+   )
+ 
+@@ -59,7 +59,7 @@
+                  '-Wl,-exported_symbol,_nmb_*', '-Wl,-dead_strip', '-Wl,-map,' + (meson.current_build_dir() / 'relish_nmb.map'),
+                  '-framework', 'IOSurface', '-framework', 'CoreFoundation'],
+     link_depends : files('librelish_metal_pac.a'),
+-    dependencies : [driver_freedreno, idep_nir, idep_vtn, idep_mesautil, dep_thread],
++    dependencies : [driver_freedreno, idep_nir, idep_vtn, idep_air, idep_mesautil, dep_thread],
+     install : false,
+   )
+ endif

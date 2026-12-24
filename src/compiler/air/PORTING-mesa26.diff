@@ -1,0 +1,239 @@
+diff -ru -x '*.md' -x '*.diff' /tmp/air-orig/air_intrinsics.c ./air_intrinsics.c
+--- /tmp/air-orig/air_intrinsics.c	2026-12-20 01:46:33.305009538 +0000
++++ ./air_intrinsics.c	2026-12-20 02:14:26.064124178 +0000
+@@ -158,7 +158,7 @@
+    nir_def *y_as_x = nir_ior(b, ay, sx);              /* copysign(|y|, x) */
+ 
+    nir_def *q = nir_ftrunc(b, nir_fdiv(b, x, y));
+-   nir_def *r = nir_ffma(b, nir_fneg(b, y), q, x);
++   nir_def *r = nir_ffma_weak(b, nir_fneg(b, y), q, x);
+ 
+    /* |r| >= |y|: the quotient was one too small. A NaN fails this comparison
+     * (an ordered fge is false for one) and fails the feq against zero at the
+@@ -208,8 +208,8 @@
+    *handled = true;
+ 
+    /* fast math is what every one of these means: Metal's "fast" library */
+-   bool was_exact = c->b.exact;
+-   c->b.exact = false;
++   uint32_t was_exact = c->b.fp_math_ctrl;
++   c->b.fp_math_ctrl = (false) ? nir_fp_exact : nir_fp_fast_math;
+ 
+    if (!strcmp(op, "fast_fabs") || !strcmp(op, "fabs")) {
+       r = nir_fabs(&c->b, a[0]);
+@@ -485,11 +485,11 @@
+                                             nir_imm_floatN_t(&c->b, bits > 16 ? -10.0 : -4.2, bits)),
+                             nir_imm_floatN_t(&c->b, bits > 16 ? 10.0 : 4.2, bits));
+       nir_def *ex = nir_fexp(&c->b, x), *enx = nir_fexp(&c->b, nir_fneg(&c->b, x));
+-      bool was = c->b.exact;
+-      c->b.exact = true;
++      uint32_t was = c->b.fp_math_ctrl;
++      c->b.fp_math_ctrl = (true) ? nir_fp_exact : nir_fp_fast_math;
+       nir_def *regular = nir_fge_imm(&c->b, nir_fabs(&c->b, a[0]),
+                                      bits > 16 ? 0x1p-12 : 0x1p-5);
+-      c->b.exact = was;
++      c->b.fp_math_ctrl = was;
+       r = nir_bcsel(&c->b, regular,
+                     nir_fdiv(&c->b, nir_fsub(&c->b, ex, enx), nir_fadd(&c->b, ex, enx)),
+                     a[0]);
+@@ -598,7 +598,7 @@
+    } else if (!strcmp(op, "fast_ldexp") || !strcmp(op, "ldexp")) {
+       r = nir_ldexp(&c->b, a[0], nir_i2i32(&c->b, a[1]));
+    } else if (!strcmp(op, "fast_fma") || !strcmp(op, "fma") || !strcmp(op, "mad")) {
+-      r = nir_ffma(&c->b, a[0], a[1], a[2]);
++      r = nir_ffma_weak(&c->b, a[0], a[1], a[2]);
+    } else if (!strcmp(op, "abs")) {
+       r = is_float ? nir_fabs(&c->b, a[0]) : nir_iabs(&c->b, a[0]);
+    } else if (!strcmp(op, "abs_diff")) {
+@@ -796,7 +796,7 @@
+        * fast-math this function turns on for everything else has no business
+        * reassociating the one multiply it contains
+        */
+-      c->b.exact = true;
++      c->b.fp_math_ctrl = (true) ? nir_fp_exact : nir_fp_fast_math;
+       nir_def *acc = nir_imm_int(&c->b, 0);
+       for (unsigned k = 0; k < 3; k++) {
+          nir_def *x = nir_channel(&c->b, a[0], k);
+@@ -811,7 +811,7 @@
+    } else if (!strcmp(op, "convert")) {
+       /* air.convert.<dst sign>.<dst type>.<src sign>.<src type> */
+       if (n->num < 5) {
+-         c->b.exact = was_exact;
++         c->b.fp_math_ctrl = was_exact;
+          return air_error(c, "intrinsic: %s (a convert without both types)", op);
+       }
+       const struct air_type *dt = in->base.type;
+@@ -847,7 +847,7 @@
+       *handled = false;
+    }
+ 
+-   c->b.exact = was_exact;
++   c->b.fp_math_ctrl = was_exact;
+    if (!*handled)
+       return true;
+    if (!r)
+@@ -1196,7 +1196,7 @@
+ {
+    if (c->nir->info.stage != MESA_SHADER_FRAGMENT)
+       return air_error(c, "intrinsic: air.discard_fragment in a %s shader",
+-                       gl_shader_stage_name(c->nir->info.stage));
++                       mesa_shader_stage_name(c->nir->info.stage));
+    nir_demote(&c->b);
+    c->nir->info.fs.uses_discard = true;
+    return true;
+@@ -1280,7 +1280,7 @@
+       if (c->nir->info.stage != MESA_SHADER_FRAGMENT)
+          return air_error(c, "intrinsic: air.simd_is_helper_thread in a %s shader "
+                              "(there are no helper threads outside the fragment "
+-                             "stage)", gl_shader_stage_name(c->nir->info.stage));
++                             "stage)", mesa_shader_stage_name(c->nir->info.stage));
+       air_set(c, &in->base, air_val_ssa(c, nir_is_helper_invocation(&c->b, 1)));
+       return true;
+    }
+@@ -1755,7 +1755,7 @@
+       nir_def *d = air_get_ssa(c, in->operands[3]);
+       if (!a || !b || !d)
+          return false;
+-      air_set(c, &in->base, air_val_ssa(c, nir_ffma(&c->b, a, b, d)));
++      air_set(c, &in->base, air_val_ssa(c, nir_ffma_weak(&c->b, a, b, d)));
+       return true;
+    }
+    if (!strncmp(name, "llvm.fabs.", 10)) {
+@@ -2657,10 +2657,10 @@
+       nir_def *x = air_get_ssa(c, in->operands[1]);
+       if (!x)
+          return false;
+-      bool was_exact = c->b.exact;
+-      c->b.exact = false;
++      uint32_t was_exact = c->b.fp_math_ctrl;
++      c->b.fp_math_ctrl = (false) ? nir_fp_exact : nir_fp_fast_math;
+       nir_def *sn = nir_fsin(&c->b, x), *cs = nir_fcos(&c->b, x);
+-      c->b.exact = was_exact;
++      c->b.fp_math_ctrl = was_exact;
+       if (!air_store_local(c, in->operands[2], in->base.type, cs))
+          return false;
+       air_set(c, &in->base, air_val_ssa(c, sn));
+diff -ru -x '*.md' -x '*.diff' /tmp/air-orig/air_to_nir.c ./air_to_nir.c
+--- /tmp/air-orig/air_to_nir.c	2026-12-20 01:46:33.313009538 +0000
++++ ./air_to_nir.c	2026-12-20 01:47:10.239665420 +0000
+@@ -98,16 +98,16 @@
+    if (!def || depth == 0 || def->num_components > NIR_MAX_VEC_COMPONENTS)
+       return false;
+ 
+-   if (def->parent_instr->type == nir_instr_type_load_const) {
+-      nir_load_const_instr *lc = nir_instr_as_load_const(def->parent_instr);
++   if (nir_def_instr(def)->type == nir_instr_type_load_const) {
++      nir_load_const_instr *lc = nir_instr_as_load_const(nir_def_instr(def));
+       for (unsigned i = 0; i < def->num_components; i++)
+          out[i] = lc->value[i];
+       return true;
+    }
+-   if (def->parent_instr->type != nir_instr_type_alu)
++   if (nir_def_instr(def)->type != nir_instr_type_alu)
+       return false;
+ 
+-   nir_alu_instr *alu = nir_instr_as_alu(def->parent_instr);
++   nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(def));
+    const nir_op_info *info = &nir_op_infos[alu->op];
+    nir_const_value src[NIR_ALU_MAX_INPUTS][NIR_MAX_VEC_COMPONENTS];
+    nir_const_value *srcs[NIR_ALU_MAX_INPUTS];
+@@ -135,7 +135,7 @@
+       bit_size = 32;
+ 
+    memset(out, 0, sizeof(nir_const_value) * NIR_MAX_VEC_COMPONENTS);
+-   nir_eval_const_opcode(alu->op, out, def->num_components, bit_size, srcs,
++   nir_eval_const_opcode(alu->op, out, NULL, def->num_components, bit_size, srcs,
+                          float_controls);
+    return true;
+ }
+@@ -1276,7 +1276,7 @@
+ /* -- stage -------------------------------------------------------------- */
+ 
+ struct stage_md {
+-   gl_shader_stage stage;
++   mesa_shader_stage stage;
+    const char *md_name;
+ };
+ 
+@@ -2459,7 +2459,7 @@
+          return true;
+       }
+       return air_error(c, "interface: air.position as an input of a %s shader",
+-                       gl_shader_stage_name(c->nir->info.stage));
++                       mesa_shader_stage_name(c->nir->info.stage));
+    }
+ 
+    /* Metal's `[[color(n)]]` argument to a fragment function: the value render target n
+@@ -2499,7 +2499,7 @@
+    if (rt_in >= 0) {
+       if (c->nir->info.stage != MESA_SHADER_FRAGMENT)
+          return air_error(c, "interface: air.render_target as an input of a %s shader",
+-                          gl_shader_stage_name(c->nir->info.stage));
++                          mesa_shader_stage_name(c->nir->info.stage));
+       /* An argument nothing reads must not turn the shader into a framebuffer-fetch
+        * shader: info.fs.uses_fbfetch_output alone makes a6xx flush the pipeline per
+        * overlapping primitive (fd6_emit.cc, build_prim_mode), and an unused argument
+@@ -2891,9 +2891,9 @@
+     * instruction. Without the flags the arithmetic must not be reassociated,
+     * so the builder is told to keep it exact.
+     */
+-   bool was_exact = c->b.exact;
++   uint32_t was_exact = c->b.fp_math_ctrl;
+    if (is_float)
+-      c->b.exact = !(in->flags & (AIR_FMF_UNSAFE_ALGEBRA | AIR_FMF_REASSOC));
++      c->b.fp_math_ctrl = (!(in->flags & (AIR_FMF_UNSAFE_ALGEBRA | AIR_FMF_REASSOC))) ? nir_fp_exact : nir_fp_fast_math;
+ 
+    switch (in->sub) {
+    case AIR_BINOP_ADD: res = is_float ? nir_fadd(&c->b, x, y) : nir_iadd(&c->b, x, y); break;
+@@ -2910,10 +2910,10 @@
+    case AIR_BINOP_OR: res = nir_ior(&c->b, x, y); break;
+    case AIR_BINOP_XOR: res = nir_ixor(&c->b, x, y); break;
+    default:
+-      c->b.exact = was_exact;
++      c->b.fp_math_ctrl = was_exact;
+       return air_error(c, "instruction: binary operator %u", in->sub);
+    }
+-   c->b.exact = was_exact;
++   c->b.fp_math_ctrl = was_exact;
+    air_set(c, &in->base, air_val_ssa(c, res));
+    return true;
+ }
+@@ -3755,7 +3755,7 @@
+    struct hash_entry *e = _mesa_hash_table_search(c->blocks, b);
+    if (e)
+       return e->data;
+-   nir_block *n = nir_block_create(c->nir);
++   nir_block *n = nir_block_create(c->b.impl);
+    exec_list_push_tail(&c->b.impl->body, &n->cf_node.node);
+    n->cf_node.parent = &c->b.impl->cf_node;
+    _mesa_hash_table_insert(c->blocks, b, n);
+@@ -5865,7 +5865,7 @@
+             bool last = k + 1 == n;
+             nir_block *next = deflt;
+             if (!last) {
+-               next = nir_block_create(c->nir);
++               next = nir_block_create(c->b.impl);
+                exec_list_push_tail(&c->b.impl->body, &next->cf_node.node);
+                next->cf_node.parent = &c->b.impl->cf_node;
+             }
+@@ -6909,7 +6909,7 @@
+    }
+    c.fn = fn;
+ 
+-   c.nir = nir_shader_create(mem_ctx, stage, nir_options, NULL);
++   c.nir = nir_shader_create(mem_ctx, stage, nir_options);
+    c.nir->info.name = ralloc_strdup(c.nir, fn->base.name ? fn->base.name : "air");
+    c.nir->info.internal = false;
+    c.fns = _mesa_pointer_hash_table_create(ctx);
+diff -ru -x '*.md' -x '*.diff' /tmp/air-orig/nir_air.h ./nir_air.h
+--- /tmp/air-orig/nir_air.h	2026-12-20 01:46:33.308009538 +0000
++++ ./nir_air.h	2026-12-20 01:46:43.326375660 +0000
+@@ -332,7 +332,7 @@
+ };
+ 
+ struct air_shader_info {
+-   gl_shader_stage stage;     /* MESA_SHADER_NONE for an air.visible function */
++   mesa_shader_stage stage;     /* MESA_SHADER_NONE for an air.visible function */
+    const char *entry_point;
+    unsigned num_resources;
+    struct air_resource *resources;

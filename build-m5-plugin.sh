@@ -97,9 +97,14 @@ echo "== Turnip and librelish_nmb.dylib beside it"
 cp "$UB/$SC/libvulkan_freedreno.dylib" "$BC/"
 cp "$NMB" "$BC/librelish_nmb.dylib"
 strip -x "$BC/librelish_nmb.dylib"
+echo "== relish-air-warm (precompile: tools/m5/relish_air_warm.c)"
+xcrun clang $BASE -std=c11 -o "$BC/relish-air-warm" "$here/tools/m5/relish_air_warm.c"
+strip -x "$BC/relish-air-warm"
+rm -rf "$BC/relish-air-warm.dSYM"
 # no pointer authentication on the phone's CPU: every PAC branch/return would trap into the kernel's emulation (build-m4.sh)
-python3 "$LOWER" "$EXE" "$BC/libvulkan_freedreno.dylib" "$BC/librelish_nmb.dylib"
+python3 "$LOWER" "$EXE" "$BC/libvulkan_freedreno.dylib" "$BC/librelish_nmb.dylib" "$BC/relish-air-warm"
 codesign --force --sign - --pagesize 4096 --identifier org.project-relish.relish-nmb "$BC/librelish_nmb.dylib"
+codesign --force --sign - --pagesize 4096 --identifier org.project-relish.relish-air-warm "$BC/relish-air-warm"
 python3 - "$UB/$SR/gpu-build.json" "$BR/gpu-build.json" <<'PY'
 import json, sys, subprocess
 m = json.load(open(sys.argv[1]))

@@ -1,0 +1,33 @@
+relish-gpu: the CS instruction-length workaround for every compute dispatch (A640 hangs with 58-60 unit kernels).
+X-Relish-Cache-Id: same
+
+diff -ru a/src/gallium/drivers/freedreno/a6xx/fd6_compute.cc b/src/gallium/drivers/freedreno/a6xx/fd6_compute.cc
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_compute.cc	2026-12-24 15:41:42.818008826 +0000
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_compute.cc	2026-12-24 15:42:03.896008836 +0000
+@@ -202,8 +202,12 @@
+ 
+    fd6_barrier_flush<CHIP>(cs, ctx->batch);
+ 
+-   bool emit_instrlen_workaround =
+-      cp->v->instrlen > ctx->screen->info->props.instr_cache_size;
++   /* relish-gpu (0042): for every kernel, not only those longer than the instruction cache. The A640's cache size is a
++    * guess (freedreno_devices.py: 64, TODO), and the bug below hit kernels just under it: MPS's D8F18V and D8F18H
++    * (947 and 915 instructions, 60 and 58 units of 16; no loop, no barrier) hung the GPU or touched unmapped memory in
++    * every frame of the lock screen's Now Playing background, while D8F26V/H (76 and 79 units, so with the workaround)
++    * and the ones of 37 units and less did not (iOS 27.2, 2026-12-24). One register and one event per dispatch. */
++   bool emit_instrlen_workaround = true;
+ 
+    /* There appears to be a HW bug where in some rare circumstances it appears
+     * to accidentally use the FS instrlen instead of the CS instrlen, which
+@@ -310,6 +314,11 @@
+ 
+    trace_end_compute(&ctx->batch->trace, cs);
+ 
++   /* relish-gpu (0042): as Turnip after its workaround (tu_dispatch): another event, so that the next dispatch's write
++    * of SP_PS_INSTR_SIZE (or a draw's) cannot reach the context this one still fetches with. */
++   if (emit_instrlen_workaround)
++      fd6_event_write<CHIP>(ctx, cs, FD_LABEL);
++
+    fd_context_all_clean(ctx);
+ }
+ 

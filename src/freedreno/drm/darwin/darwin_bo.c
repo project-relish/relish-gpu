@@ -200,7 +200,10 @@ darwin_bo_new(struct fd_device *dev, uint32_t size, uint32_t flags)
    struct NativeAdrenoAbiBoMap map = {
       .handle = reply.handle,
       .iova = iova,
-      .permissions = (flags & FD_BO_GPUREADONLY) ? 1u : 3u,
+      /* relish-gpu 344: every BO GPU-writable (FD_BO_GPUREADONLY was the GPU mapping read-only: freedreno asks it for
+       * texture-state and command BOs), so the BO cache can hand any idle BO of the size to any ask (patch 0036): the
+       * read-only ones were the cache's remaining misses, 330-960 kernel BoAllocs per 10 s in backboardd (pull343.txt) */
+      .permissions = 3u,
       .writeback = 0,
       .shareability = 2,
    };

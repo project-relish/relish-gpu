@@ -19,3 +19,9 @@ pa[0-9]*/
 dump[0-9]*-*.png
 uber[0-9]*.txt
 ssbo[0-9]*.txt
+
+/*.txt
+*.log~
+out-*/
+.DS_Store
+target/

@@ -1,0 +1,40 @@
+relish-gpu: on darwin, batches touching shared BOs are deferred to the commit's submit like the rest, and the BO cache keeps idle BOs 4 s; no compiled shader changes.
+X-Relish-Cache-Id: same
+
+diff -ru a/src/freedreno/drm/freedreno_bo_cache.c b/src/freedreno/drm/freedreno_bo_cache.c
+--- a/src/freedreno/drm/freedreno_bo_cache.c	2026-12-21 01:11:39.801007252 +0000
++++ b/src/freedreno/drm/freedreno_bo_cache.c	2026-12-21 01:11:39.816007252 +0000
+@@ -155,7 +155,10 @@
+          bo = first_bo(&bucket->list);
+ 
+          /* keep things in cache for at least 1 second: */
+-         if (time && ((time - bo->free_time) <= 1))
++         /* relish-gpu (0037): 4 s: Core Animation's transient textures come back in sizes it used a few seconds
++          * before, and each BO expired after 1-2 s was a kernel BoAlloc again on its thread under the driver lock
++          * (300-700 expired and 234-970 BoAlloc per 10 s in backboardd, pull344.txt) */
++         if (time && ((time - bo->free_time) <= 4))
+             break;
+ 
+          if (cnt == 0) {
+diff -ru a/src/freedreno/drm/freedreno_ringbuffer_sp.c b/src/freedreno/drm/freedreno_ringbuffer_sp.c
+--- a/src/freedreno/drm/freedreno_ringbuffer_sp.c	2026-12-21 01:11:39.801007252 +0000
++++ b/src/freedreno/drm/freedreno_ringbuffer_sp.c	2026-12-21 01:11:39.816007252 +0000
+@@ -413,6 +413,18 @@
+     * reference to the fd, and merged all the in-fence-fd's when we flush the
+     * deferred submits
+     */
++#ifdef __APPLE__
++   /* relish-gpu (0037): a batch touching a shared BO (an IOSurface) is deferred too, until relish's submit thread asks
++    * for the command buffer's fence right after its commit: each render pass into a surface went to the kernel at
++    * once, inside the replay of the next pass on the encode thread (6,850 kernel submits per 10 s in backboardd,
++    * ~8 a frame, pull344.txt). Other processes see the work by the commit's submit, as for every other batch.
++    * /var/local/relish-nmb-flush-shared: flushed at once, as before (read once). */
++   static int defer_shared = -1;
++   if (defer_shared < 0)
++      defer_shared = access("/var/local/relish-nmb-flush-shared", F_OK) != 0;
++   if (defer_shared)
++      has_shared = false;
++#endif
+    if (!use_fence_fd && !has_shared && should_defer(submit)) {
+       DEBUG_MSG("defer: %u", submit->fence);
+       dev->deferred_cmds += fd_ringbuffer_cmd_count(submit->primary);

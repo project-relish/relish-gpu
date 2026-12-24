@@ -1,0 +1,17 @@
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_compute.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_compute.cc
+@@ -183,6 +183,14 @@
+       simple_mtx_unlock(&lock);
+    }
+ 
++   /* relish-gpu: a kernel ir3 could not compile left cp->v NULL, and everything below dereferenced it (iOS 27's
++    * backboardd: SIGSEGV at 0xc reading shader_id, 2026-12-13). Skip the dispatch; relish refuses such kernels at
++    * pipeline creation already (relish_gallium.c rg_compute_create), this is the backstop. */
++   if (unlikely(!cp->v)) {
++      mesa_loge("compute shader failed to compile: dispatch skipped");
++      return;
++   }
++
+    fd_cs cs(ctx->batch->draw);
+ 
+    fd6_set_render_mode<CHIP>(cs, {RM6_COMPUTE});

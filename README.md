@@ -823,77 +823,31 @@ textures (no-copy buffer over the surface, linear texture over the buffer): samp
   unless zero, which refused whole command buffers: 363's log showed Minecraft's first frames refused for it. Builds turn scratch into SSA values before the constants' pruning, which otherwise stopped at half of Core
   Animation's uber shader. Next step: use
   the AIR shader for the pipelines it takes, with Metal's slots mapped straight to gallium's.
-  **GMEM per process** (2026-12-19): `/var/local/relish-nmb-gmem-for` lists processes (one a line) that render their
-  passes in GMEM wherever freedreno may (FD_MESA_DEBUG=gmem) instead of its autotune's sysmem choice for few-draw
-  passes; read when the process starts. For MercuryPosterExtension (lock screen / wallpaper posters: 828x1792 sysmem
-  passes of ~6 full-screen draws, 7-14 ms of GPU each, stalling every process for up to 290 ms).
-  **Kernel submits off the replay thread** (patch 0029, 2026-12-19): on darwin every freedreno batch is deferred
-  until a fence is asked for (relish's submit thread, right after commit), instead of msm's 128-cmd / 30-BO limits
-  that made a later pass's replay flush and submit the earlier ones (fd_set_framebuffer_state -> fd_batch_flush ->
-  flush_deferred_submits). `/var/local/relish-nmb-defer-128`: msm's rules again (read once per process).
-  **Eager replay** (2026-12-19): each encoder is replayed onto gallium as soon as the client ends it, while it records
-  the next, instead of the whole command buffer at commit (nmb.rs `eager_replay`); commit replays only what is left
-  and flushes. backboardd's Control Center frames are ~64 encoders and ~7 ms of replay (15+ ms heavy), which used to
-  sit between its commit and the GPU starting. Kept at commit: everything after an encoder that uses a mirrored
-  no-copy buffer or a shadow texture, everything once the command buffer waits on an event, and everything with debug
-  on. An early encoder's imported memory is cache-flushed when it is replayed. `/var/local/relish-nmb-no-eager`:
-  all at commit, as before (read at each encoder end). The frametimes kernel-calls line counts the encoders replayed
-  early.
-  The frontend's encode thread polls for the next batch for up to 60 us before it sleeps (UniXNU
-  NativeBridgeMetalFrontend.mm, HandoffQueue): backboardd ends ~64 encoders a frame and every hand-off used to be a
-  kernel wake on CoreAnimation's render thread. `/var/local/relish-nmb-encode-spin-us` sets the budget (0: off), read
-  once per process.
-  **Shader statistics** (`/var/local/relish-nmb-shaderstats`, patch 0028): one log line per ir3 variant a process makes
-  (from the disk cache or compiled): stage, name, instructions, full/half registers, waves, private memory (spills),
-  constants. Read once per process: respring after making the file. 0028 changes no compiled shader, so it carries
-  `X-Relish-Cache-Id: same` and build-m2.sh leaves the ir3 cache id (and the cached shaders) as they were.
-  Imported memory used only as render attachments (WindowServer's 8 MB framebuffers) is no longer cleaned from the
-  CPU caches at every commit once a completion flush has cleaned it: nothing dirties those lines in between. A range
-  bound, sampled or blitted is flushed at commit as before (`ATTACHMENTS_CLEAN` in nmb.rs;
-  `/var/local/relish-nmb-flush-all` flushes everything at every commit again, a diagnostic).
-  **Compute kernels compile at pipeline creation** (2026-12-13): freedreno compiles a compute shader at its first
-  dispatch and used the NULL variant when ir3 could not (iOS 27's backboardd: SIGSEGV at 0xc in `fd6_launch_grid`,
-  then a watchdog reboot). `rg_compute_create` now compiles the variant at once: a kernel ir3 refuses is a refused
-  pipeline, logged with its entry point ("refused: compute kernel NAME does not compile in ir3"), and first dispatches
-  no longer stall on the compile; patches/mesa/0025 skips such a dispatch as a backstop.
-  Compute kernels get `local_invocation_index` from the invocation ID (`nir_lower_compute_system_values` after
-  `nir_lower_system_values`, and again after ir3's own per-variant passes, patches/mesa/0026, which bring it back; ir3
-  has no instruction for it: iOS 27's backboardd). **Compressed textures** (2026-12-13): ASTC LDR (all block sizes) and
-  ETC2/EAC sample on the a6xx; `rg_format_block` gives the block, uploads and reads count rows of blocks as Metal does.
-  A buffer copy to or from a compressed texture is refused for now (no linear compressed image on the a6xx).
-  **Textures over buffers render in sysmem when the tile padding would spill** (patches/mesa/0020): the linear layout
-  pads to a multiple of 4 rows for GMEM's 16x4 resolves, and over a buffer those rows are the next bytes, often another
-  layer's. The menu bar's 1920x30 strip (a render target over a buffer) had its resolve write 2 rows into its
-  neighbour: streaks and stale bands under the menu bar, gone in sysmem. Such a target is now rendered in sysmem only.
-  **Shader cache**: ir3's disk cache (Mesa built with `-Dshader-cache=enabled`) in `/var/local/relish-shader-cache`
-  (world-writable, made by install-plugin.sh), shared by every process: Core Animation's glass shader (Xghfc, 395k
-  words of SPIR-V) took ~13 s in each process, and Safari's GPU process was killed as unresponsive every time.
-  Every process shares it: install-plugin.sh makes its index world-writable and its 256 entry folders sticky, and
-  Mesa's refusal of a process whose uid and euid differ (WindowServer: 0 and 88) is lifted for this folder
-  (patches/mesa/0019).
-  It replaces the front end's per-process `~/Library/Caches/org.unixnu.metal/ir3` wherever the process may write the
-  shared folder (`RELISH_SHADER_CACHE_DIR` names another); `RELISH_NO_SHADER_CACHE=1` turns it off.
-  **Mirrored no-copy buffers**: `newBufferWithBytesNoCopy:` over memory the kernel cannot import (not 4K aligned) is a
-  buffer of the GPU's own, the caller's bytes copied in at each commit that uses it and back once the GPU is done;
-  `contents` stays the caller's pointer.
-  Switches for these, read at each compile (restart WindowServer to apply): `/var/local/relish-nmb-no-link` (each
-  stage compiled alone, as before), `relish-nmb-no-undef-zero`, `relish-nmb-no-pntc-tex7`.
-  `RELISH_NMB_BINDINGS=1` (a process's environment, e.g. relish-replay's) logs each render plan's gallium slots and
-  each buffer applied (slot, constant or storage buffer, index, offset, range).
-  **Capture and replay** (debug): `all` in `/var/local/relish-nmb-capture` captures the first draw of every distinct
-  pipeline (up to 32 captures and 512 MB a process, in /tmp/relish-capture-PID-N), `wide[:N]` the first draw of every pipeline, target size and scissor (up to N, default 128, and 1 GB), a name filter `a|b|c[:N]` the draws whose pipeline names any of them (with `:N`, the first of each pipeline, target size and scissor, up to N), and `tools/m5/replay-all.sh [LIB_DIR [PREFIX]]` on the phone replays each (or those of one process, PREFIX `182-`) on both drivers and
-  prints whether the pictures match (`relish-replay --compare OTHER.raw`). with `/var/local/relish-nmb-capture` present (its text a fragment-function name to
-  match, empty for `Xghc`), the first matching draws (up to 3 a process) are written to /tmp/relish-capture-N
-  (pipeline, every binding's contents, viewport, scissor, raster state, the draw); `tools/m5/relish_replay.m`
-  (`out/m5/relish-replay`, build-m5.sh) draws one again through the Metal API on either driver (`RELISH_METAL=1` or
-  `0`) into a cleared target (`--load-pattern`: the target starts as a known pattern and the pass loads it, so a lossy tile restore/resolve shows outside the draw; `--linear-target`: the target is a texture over a shared buffer, as WindowServer's framebuffers are; (a capture that names no library file, made with dump-libs off, takes the first relish-lib-*.metallib in LIB_DIR that has the function; every other color attachment and the depth-stencil the pipeline declares get cleared textures of their own, as Metal requires; only color 0 is read back) and writes it as a PPM with statistics. Captures record the pipeline's linked functions (`vertex_linked` / `fragment_linked`: library file, name, specializedName, constants) and the replay links them, so Core Image's `custom_fn` pipelines replay on both drivers. Whole render passes too (`pass:NAME[:N]` as the capture filter): every color attachment as it was before the pass (contents, load action, clear color) and every draw with its own pipeline, bindings and state; the replay runs the pass and compares each color attachment (OUT-cN.raw against OTHER-cN.raw), so draws that accumulate into the targets (blending, framebuffer fetch) are tested as they ran. `--draws N` replays only the pass's first N draws (to find the draw a difference starts at), and the compare prints each attachment's per-channel range, sum and nonzero count on both drivers plus the first differing pixels' values. `tools/m5/winlist.c` lists the on-screen windows with their owning process and pid (run it in the console user's session: `launchctl asuser`). `tools/m5/evtaps.c` lists every Quartz event tap (who taps what, active or listen-only, event latency): a slow active tap holds every mouse event, so a dragged window trails the arrow. `tools/m5/sample-sym.py SAMPLE.txt` names the librelish_nmb.dylib frames of a macOS `sample` report (atos on out/librelish_nmb.dylib, the installed build) and lists self samples per function. `tools/m5/raw2png.py IN.raw W H FORMAT OUT.png` turns a replay picture into a PNG (colours over a checkerboard, RG32F coverage as grey with signed G, NaN magenta), for passes stock cannot replay (it draws nothing for RenderBox's `path_exterior` / `accumulator_coverage` passes, so their compare is meaningless). Compute dispatches are captured too (the first dispatch of each matching compute pipeline, e.g. `echo 'ci_:40' > /var/local/relish-nmb-capture` for Core Image's kernels): the kernel with its constants and linked functions, every binding, the threadgroup memory and the grid; the replay dispatches it and reads back the first texture the capture marks shader-writable (buffers are as they were after the command buffer); `--compare` reads R16F/RG16F/R32F/RG32F/R8/RG8 targets as their values (RG16F was read as bytes, and float noise showed as 255/255). The library comes from `-dump-libs`. (the kernel gets the work at the completion thread's first fence wait;
-  `RELISH_NMB_SUBMIT_NOW=1` or `/var/local/relish-nmb-submit-now` submits before commit returns)
-  (one gallium context, Metal's any-thread encoding); a completion thread waits on the fences and runs the handlers
-  outside the driver lock; imported memory (IOSurfaces, no-copy buffers) is flushed from the CPU caches at commit and
-  completion; compiled render shaders are shared device-wide by every pipeline of the same code (WindowServer remakes
-  pipelines; one 1.5 MB fragment shader cost ~15 s of compile each time) (only the pages still mapped: memory its owner unmapped first is skipped and noted, not a crash). `patches/mesa/0015-relish-nmb-dylib.patch`: librelish_nmb.dylib (only nmb_* exported). Its Rust is made
-  safe for arm64e platform processes by `tools/m5/relish_pac.c` (PAC trampolines and signing wrappers),
-  `tools/m5/pac-rewrite.py` and the import renames in build-m4.sh. `RELISH_NMB_DEBUG=1`: passes, textures, refusals.
+- 365: fewer kernel calls and waits on Core Animation's render thread, from the kernel's slow-frame recorder
+  (ProjectRelish `scripts/ios/hitch.sh`, run 1224-071450: 13% of that thread's samples in late frames were the condition
+  broadcast after a texture creation). A replay that lends the lock out watches for the waiters for up to ~60 us before
+  it sleeps, and a texture creation wakes it only if it does (`/var/local/relish-nmb-yield-sleep`: asleep at once, as
+  before). Frontend: a command buffer the render server ends in the middle of a frame, drawn only into its own textures,
+  is not waited for in commitAndWaitUntilSubmitted (the frame's last one writes the surface and still waits, for all
+  before it; `/var/local/relish-mid-frame-wait`: every time, as before; counted on the FRONTEND line); the
+  supportsFamily: caller cache has 1024 slots instead of 32 (its misses ran dladdr on that thread).
+- 366 (patch 0042): the CS instruction-length workaround (freedreno and Turnip only use it for kernels longer than the
+  instruction cache, 64 units, marked TODO for this GPU) goes with every dispatch, with Turnip's second event after it. A
+  guess at the GPU hangs of Metal Performance Shaders' D8F18V/D8F18H (the lock screen's Now Playing background): it did not
+  stop them. Those kernels have no loop and no barrier. `tools/m5/relish_chain.m` replays captured draws and dispatches in one command
+  buffer and says whether the GPU was reset (ProjectRelish `scripts/ios/player-replay.sh`).
+- 367: a barrier before every compute dispatch (`rg_dispatch_barrier`). Dispatches share one freedreno batch, which waits
+  for nothing between them unless gallium's memory_barrier asks, and relish never asked: a kernel could sample a texture
+  the one before was still writing. With UBWC that hung the GPU (366's hangs were this: `relish_chain.m` hung in 2 frames
+  whenever the blur's steps read each other's output, never with `noubwc` or `notile`).
+- 368 (patch 0043, to test): iOS's frame could never use tile memory. Patch 0020 keeps a texture over a buffer in sysmem when
+  it lacks the rows a tile resolve writes past its height, but it compared total sizes, so the padding at the end of each row
+  counted as missing rows: the 828x1792 frame (3312 bytes of pixels in 3328-byte rows) was always in sysmem, 77-84% of
+  backboardd's GPU time in the traces of 2026-12-19 (passes of 34-70 draws at 6-26 ms). 0043 looks at the height and at the
+  padding's width; the frame's passes of more than 5 draws go to GMEM, smaller ones stay in sysmem. A test switch,
+  `/var/local/relish-nmb-gmem-ab` (read when a process starts), goes through three rules every 250 ms (always sysmem, over 5
+  draws, wherever freedreno would); with the GPU trace on, `python3 tools/gputrace-rules.py FILE` compares them.
+  ProjectRelish's `scripts/ios/control-center.sh` records and compares in one go.
 - `build-m5.sh`: `relish-mtltest` (system Metal: today's plugin) and `relish-mtlnative` (UniXNU's frontend linked to
   librelish_nmb.dylib, nothing installed changes), the same program (`tools/m5/relish_mtltest.m`): textured quad, blit,
   completed handler, a quad drawn into an IOSurface, 200 small command buffers. 2026-12-11: native PASS 6/6 (the

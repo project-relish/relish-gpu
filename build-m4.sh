@@ -10,7 +10,7 @@
 # metal-work/: m2v-local-2026-12-13.patch (constant folding, compile caching), m2v-specialized-name.patch (linked
 # functions by MTLFunctionDescriptor.specializedName) and m2v-linked-specialize.patch (linked functions from modules with
 # function constants or static initializers) and m2v-core-image-library.patch (Core Image kernel libraries, file
-# type 1). Newer metal2vulkan dropped the binding plans relish uses.
+# type 1) and m2v-air-bitcode.patch (Function::air_bitcode, for the AIR shadow mode). Newer metal2vulkan dropped the binding plans relish uses.
 # relish_gallium.c lowers narrow storage-buffer loads to 32-bit ones itself (offsets back in bytes first); no switch.
 set -e
 here=$(cd "$(dirname "$0")" && pwd)

@@ -1,0 +1,35 @@
+From: relish-gpu
+Subject: ir3: tell relish about each variant made (shader statistics)
+X-Relish-Cache-Id: same
+
+--- a/src/freedreno/ir3/ir3_shader.c
++++ b/src/freedreno/ir3/ir3_shader.c
+@@ -580,6 +580,10 @@
+ /* relish: variants created, of them found in the disk cache, nanoseconds spent compiling the rest, and nanoseconds
+  * draw threads waited for a shader's initial variants (ir3_gallium.c); read by relish's slow-commit notes */
+ uint64_t ir3_relish_stats[4];
++/* relish-gpu (patch 0028): each variant made, from the disk cache or compiled, for relish's shader statistics
++ * (/var/local/relish-nmb-shaderstats: instructions, registers, waves, private memory -- spills -- per variant) */
++extern void relish_ir3_variant_note(struct ir3_shader *shader, struct ir3_shader_variant *v, bool from_disk)
++   __attribute__((weak));
+ 
+ static struct ir3_shader_variant *
+ create_variant(struct ir3_shader *shader, const struct ir3_shader_key *key,
+@@ -602,6 +606,8 @@
+ 
+    if (ir3_disk_cache_retrieve(shader, v)) {
+       __atomic_fetch_add(&ir3_relish_stats[1], 1, __ATOMIC_RELAXED);
++      if (relish_ir3_variant_note)
++         relish_ir3_variant_note(shader, v, true);
+       return v;
+    }
+    int64_t relish_t0 = os_time_get_nano();
+@@ -642,6 +648,8 @@
+ 
+    ir3_disk_cache_store(shader, v);
+    __atomic_fetch_add(&ir3_relish_stats[2], (uint64_t)(os_time_get_nano() - relish_t0), __ATOMIC_RELAXED);
++   if (relish_ir3_variant_note)
++      relish_ir3_variant_note(shader, v, false);
+ 
+    return v;
+ 

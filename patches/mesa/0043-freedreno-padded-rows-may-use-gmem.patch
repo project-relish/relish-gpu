@@ -1,0 +1,123 @@
+relish-gpu: iOS's frame may use GMEM again: row padding is not a missing row; no compiled shader changes.
+X-Relish-Cache-Id: same
+
+diff -ru a/src/gallium/drivers/freedreno/freedreno_gmem.c b/src/gallium/drivers/freedreno/freedreno_gmem.c
+--- a/src/gallium/drivers/freedreno/freedreno_gmem.c	2026-12-24 11:37:57.200552148 -0500
++++ b/src/gallium/drivers/freedreno/freedreno_gmem.c	2026-12-24 11:37:57.240084814 -0500
+@@ -9,6 +9,7 @@
+ #include "pipe/p_state.h"
+ #include "util/format/u_format.h"
+ #include "util/hash_table.h"
++#include "util/os_time.h"
+ #include "util/macros.h"
+ #include "util/u_debug.h"
+ #include "util/u_dump.h"
+@@ -26,6 +27,8 @@
+ #include "freedreno_tracepoints.h"
+ #include "freedreno_util.h"
+ 
++#include <unistd.h>
++
+ /*
+  * GMEM is the small (ie. 256KiB for a200, 512KiB for a220, etc) tile buffer
+  * inside the GPU.  All rendering happens to GMEM.  Larger render targets
+@@ -696,15 +699,40 @@
+ /* relish-gpu: every batch in sysmem (bypass) while set (relish_gallium rg_set_force_sysmem, a test switch) */
+ bool relish_force_sysmem;
+ 
++/* relish-gpu (0043): what passes into a linear texture over a buffer with padded rows (iOS's frame) do:
++ *   0  sysmem always (before 0043)
++ *   1  GMEM where freedreno would, but sysmem for up to 5 draws: Core Animation's frame has dozens of such small passes,
++ *      and a framebuffer fetch alone would send each through every bin
++ *   2  GMEM wherever freedreno would
++ * /var/local/relish-nmb-gmem-ab (a test, read when the process starts) goes through the three every 250 ms; the GPU
++ * trace carries the rule in bits 8-9 of flush_batch's gmem_reason, as rule + 1. */
++static unsigned
++relish_padded_rule(void)
++{
++   static int ab = -1;
++   if (ab < 0)
++      ab = access("/var/local/relish-nmb-gmem-ab", F_OK) == 0;
++   return ab ? (unsigned)((os_time_get_nano() / 250000000) % 3) : 1;
++}
++
+ void
+ fd_gmem_render_tiles(struct fd_batch *batch)
+ {
+    struct fd_context *ctx = batch->ctx;
+    struct pipe_framebuffer_state *pfb = &batch->framebuffer;
+    bool sysmem = false;
++   bool padded = false;
++   unsigned rule = 0;
+ 
+    ctx->submit_count++;
+ 
++   for (unsigned i = 0; i < pfb->nr_cbufs; i++) {
++      if (pfb->cbufs[i].texture && fd_resource(pfb->cbufs[i].texture)->relish_padded_rows)
++         padded = true;
++   }
++   if (padded)
++      rule = relish_padded_rule();
++
+    /* Sometimes we need to flush a batch just to get a fence, with no
+     * clears or draws.. in this case promote to nondraw:
+     */
+@@ -717,7 +745,7 @@
+ 
+    if (!batch->nondraw) {
+       trace_flush_batch(&batch->trace, batch->gmem, batch, batch->cleared,
+-                        batch->gmem_reason, batch->num_draws);
++                        batch->gmem_reason | (padded ? (rule + 1) << 8 : 0), batch->num_draws);
+       trace_framebuffer_state(&batch->trace, batch->gmem, pfb);
+    }
+ 
+@@ -755,6 +783,9 @@
+          sysmem = true;
+    }
+ 
++   if (padded && ctx->emit_sysmem_prep && (rule == 0 || (rule == 1 && batch->num_draws <= 5)))
++      sysmem = true;
++
+    /* Tessellation doesn't seem to support tiled rendering so fall back to
+     * bypass.
+     */
+diff -ru a/src/gallium/drivers/freedreno/freedreno_resource.c b/src/gallium/drivers/freedreno/freedreno_resource.c
+--- a/src/gallium/drivers/freedreno/freedreno_resource.c	2026-12-24 11:37:57.200587727 -0500
++++ b/src/gallium/drivers/freedreno/freedreno_resource.c	2026-12-24 11:37:57.238583166 -0500
+@@ -1877,8 +1877,21 @@
+       uint64_t own = rsc->layout.slices[0].offset +
+                      (uint64_t)rsc->layout.pitch0 * (util_format_get_nblocksy(tmpl->format, tmpl->height0) - 1) +
+                      (uint64_t)util_format_get_stride(tmpl->format, tmpl->width0);
+-      if (rsc->layout.size > own)
+-         rsc->relish_short_rows = true;
++      /* relish-gpu (0043): the size also counts the padding at the end of each row, so every texture whose rows are
++       * not a multiple of the pitch's alignment was kept out of GMEM: iOS's own frame (828x1792, 3312 bytes of pixels
++       * in 3328-byte rows) had all its passes in sysmem, 77-84% of backboardd's GPU time. Rows are missing only when
++       * the height is not a multiple of 4. A resolve also writes whole 16-pixel steps along a row: harmless in padding
++       * too small to hold another texture's pixels, so a wider gap (a part of a larger picture) still counts. */
++      if (rsc->layout.size > own) {
++         uint32_t row = util_format_get_stride(tmpl->format, tmpl->width0);
++         uint32_t step = 16 * rsc->layout.cpp;
++         bool rows_missing = util_format_get_nblocksy(tmpl->format, tmpl->height0) % 4 != 0;
++         bool past_width = row % step != 0 && rsc->layout.pitch0 - row >= step;
++         if (rows_missing || past_width)
++            rsc->relish_short_rows = true;
++         else
++            rsc->relish_padded_rows = true;
++      }
+    }
+ 
+    rsc->valid = true;
+diff -ru a/src/gallium/drivers/freedreno/freedreno_resource.h b/src/gallium/drivers/freedreno/freedreno_resource.h
+--- a/src/gallium/drivers/freedreno/freedreno_resource.h	2026-12-24 11:37:57.200621896 -0500
++++ b/src/gallium/drivers/freedreno/freedreno_resource.h	2026-12-24 11:37:57.237766141 -0500
+@@ -114,6 +114,9 @@
+    /* relish-gpu: a linear surface imported from another process that holds only its own rows, not the 4-row
+     * padding GMEM's 16x4 resolves write: rendered to in sysmem (bypass) only (fd6 layout_resource_for_handle) */
+    bool relish_short_rows;
++   /* relish-gpu: a linear texture over a buffer with every row a resolve writes, only its rows padded to the pitch's
++    * alignment: GMEM is safe (fd_gmem_render_tiles decides when it is worth it) */
++   bool relish_padded_rows;
+    struct renderonly_scanout *scanout;
+ 
+    /* reference to the resource holding stencil data for a z32_s8 texture */

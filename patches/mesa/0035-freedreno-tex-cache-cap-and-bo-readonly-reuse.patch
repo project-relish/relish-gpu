@@ -1,0 +1,37 @@
+relish-gpu: a6xx texture-state cache bounded at 512 (every sampler-view invalidate walks it whole); the BO cache serves a GPU-read-only ask with a writable BO. No compiled shader changes.
+X-Relish-Cache-Id: same
+
+diff -ru a/src/freedreno/drm/freedreno_bo_cache.c b/src/freedreno/drm/freedreno_bo_cache.c
+--- a/src/freedreno/drm/freedreno_bo_cache.c	2026-12-21 00:11:42.032005536 +0000
++++ b/src/freedreno/drm/freedreno_bo_cache.c	2026-12-21 00:12:00.344005545 +0000
+@@ -241,7 +241,10 @@
+        * darwin BO can be mapped, so the reused BO takes the asker's hints and NOMAP (337 still missed 167-913 a 10 s on
+        * these flags, pull337.txt) */
+       const uint32_t loose = _FD_BO_HINTS | FD_BO_NOMAP;
+-      if ((entry->alloc_flags & ~loose) == (flags & ~loose)) {
++      /* relish-gpu (0035): a writable BO serves a GPU-read-only ask too (the reverse cannot: its GPU mapping is
++       * read-only); it stays writable */
++      const uint32_t diff = (entry->alloc_flags ^ flags) & ~loose;
++      if (!diff || (diff == FD_BO_GPUREADONLY && (flags & FD_BO_GPUREADONLY))) {
+          entry->alloc_flags = (entry->alloc_flags & ~loose) | (flags & loose);
+          bo = entry;
+          bo_remove_from_bucket(bucket, bo);
+diff -ru a/src/gallium/drivers/freedreno/a6xx/fd6_texture.cc b/src/gallium/drivers/freedreno/a6xx/fd6_texture.cc
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_texture.cc	2026-12-21 00:11:42.030005536 +0000
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_texture.cc	2026-12-21 00:11:42.044005536 +0000
+@@ -857,6 +857,15 @@
+       goto out_unlock;
+    }
+ 
++   /* relish-gpu: the cache is walked whole by every sampler-view invalidate (each view made or destroyed compares all
++    * 16 view seqnos of every cached state), and it only shrinks when views die: with Core Animation's texture churn
++    * that walk was ~2% of backboardd's samples (prof338-switcher.txt). Past 512 states it is emptied; the states in
++    * use are made again on their next draw. */
++   if (fd6_ctx->tex_cache->entries > 512) {
++      hash_table_foreach (fd6_ctx->tex_cache, e)
++         remove_tex_entry(fd6_ctx, e);
++   }
++
+    state = CALLOC_STRUCT(fd6_texture_state);
+ 
+    for (unsigned i = 0; i < tex->num_textures; i++) {

@@ -1,0 +1,110 @@
+relish-gpu: BO cache counters only; no compiled shader changes.
+X-Relish-Cache-Id: same
+
+diff -ru a/src/freedreno/drm/freedreno_bo.c b/src/freedreno/drm/freedreno_bo.c
+--- a/src/freedreno/drm/freedreno_bo.c	2026-12-20 23:48:58.468004886 +0000
++++ b/src/freedreno/drm/freedreno_bo.c	2026-12-20 23:49:13.985004894 +0000
+@@ -789,8 +789,13 @@
+    for (int i = 0; i < bo->nr_fences; i++) {
+       struct fd_fence *f = bo->fences[i];
+ 
+-      if (fd_fence_before(f->pipe->control->fence, f->ufence))
++      if (fd_fence_before(f->pipe->control->fence, f->ufence)) {
++         /* relish-gpu: the last fence seen not passed, and the pipe's completed fence then (fd_bo_cache_stats_take) */
++         extern uint64_t fd_bo_cache_stat[10];
++         fd_bo_cache_stat[8] = f->ufence;
++         fd_bo_cache_stat[9] = f->pipe->control->fence;
+          continue;
++      }
+ 
+       bo->nr_fences--;
+ 
+diff -ru a/src/freedreno/drm/freedreno_bo_cache.c b/src/freedreno/drm/freedreno_bo_cache.c
+--- a/src/freedreno/drm/freedreno_bo_cache.c	2026-12-20 23:48:58.467004886 +0000
++++ b/src/freedreno/drm/freedreno_bo_cache.c	2026-12-20 23:49:13.985004894 +0000
+@@ -166,6 +166,7 @@
+          VG_BO_OBTAIN(bo);
+          bo_remove_from_bucket(bucket, bo);
+          BO_CACHE_INC(bucket, expired);
++         p_atomic_inc(&fd_bo_cache_stat[6]);
+          list_addtail(&bo->node, &freelist);
+          fd_alloc_log(bo, FD_ALLOC_CACHE, FD_ALLOC_NONE);
+ 
+@@ -184,6 +185,20 @@
+    cache->time = time;
+ }
+ 
++/* relish-gpu: what the BO cache did, for relish-metal's frametimes line (fd_bo_cache_stats_take): allocations served,
++ * missed with the bucket's oldest BO still busy, missed with none of the flags, missed with no bucket (too big); frees
++ * kept, frees refused (shared, nosync, too big); kept BOs expired; and for the last busy miss, the BO's fence and the
++ * pipe's completed fence (control->fence) at that moment. Kernel BoAlloc calls stayed at 400-800 per 10 s in
++ * backboardd with the cache on (pool335.txt). */
++uint64_t fd_bo_cache_stat[10];
++
++void
++fd_bo_cache_stats_take(uint64_t out[10])
++{
++   for (int i = 0; i < 10; i++)
++      out[i] = p_atomic_xchg(&fd_bo_cache_stat[i], 0);
++}
++
+ static struct fd_bo_bucket *
+ get_bucket(struct fd_bo_cache *cache, uint32_t size)
+ {
+@@ -216,7 +231,8 @@
+     */
+    foreach_bo (entry, &bucket->list) {
+       if (fd_bo_state(entry) != FD_BO_STATE_IDLE) {
+-         break;
++         p_atomic_inc(&fd_bo_cache_stat[1]);
++         return NULL;
+       }
+       if (entry->alloc_flags == flags) {
+          bo = entry;
+@@ -225,6 +241,8 @@
+       }
+    }
+ 
++   if (!bo)
++      p_atomic_inc(&fd_bo_cache_stat[2]);
+    return bo;
+ }
+ 
+@@ -260,10 +278,13 @@
+          p_atomic_set(&bo->refcnt, 1);
+          bo->reloc_flags = FD_RELOC_FLAGS_INIT;
+          BO_CACHE_INC(bucket, hits);
++         p_atomic_inc(&fd_bo_cache_stat[0]);
+          fd_alloc_log(bo, FD_ALLOC_CACHE, FD_ALLOC_ACTIVE);
+          return bo;
+       }
+       BO_CACHE_INC(bucket, misses);
++   } else {
++      p_atomic_inc(&fd_bo_cache_stat[3]);
+    }
+ 
+    fd_bo_del_list_nocache(&freelist);
+@@ -278,8 +299,10 @@
+ int
+ fd_bo_cache_free(struct fd_bo_cache *cache, struct fd_bo *bo)
+ {
+-   if (bo->alloc_flags & (FD_BO_SHARED | _FD_BO_NOSYNC))
++   if (bo->alloc_flags & (FD_BO_SHARED | _FD_BO_NOSYNC)) {
++      p_atomic_inc(&fd_bo_cache_stat[5]);
+       return -1;
++   }
+ 
+    struct fd_bo_bucket *bucket = get_bucket(cache, bo->size);
+ 
+@@ -301,9 +324,11 @@
+ 
+       fd_alloc_log(bo, FD_ALLOC_ACTIVE, FD_ALLOC_CACHE);
+       fd_bo_cache_cleanup(cache, time.tv_sec);
++      p_atomic_inc(&fd_bo_cache_stat[4]);
+ 
+       return 0;
+    }
+ 
++   p_atomic_inc(&fd_bo_cache_stat[5]);
+    return -1;
+ }

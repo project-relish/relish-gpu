@@ -13,7 +13,10 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, CString};
-use std::rc::Rc;
+// 350: relish's shared objects counted atomically (Arc, under the old name): the encode thread records Core
+// Animation's calls (cloning the textures, buffers and pipelines they name) without the driver lock while the replay
+// thread replays under it (nmb.rs entry_split). Their other state is still only touched under the lock.
+use std::sync::Arc as Rc;
 
 pub mod bench;
 pub mod ffi;
@@ -98,6 +101,9 @@ fn add_a6xx_formats(d: &mut DeviceDescription) {
         // freedreno blends every format that is not pure integer (fd6_screen.cc PIPE_BIND_BLENDABLE), as Turnip says.
         vk::Format::R32_SFLOAT,
         vk::Format::R32G32B32A32_SFLOAT,
+        // 358: RG11B10Float renders and blends on the a6xx (PIPE_FORMAT_R11G11B10_FLOAT, mtl_format 92); games draw
+        // into it (Cut the Rope, 2026-12-20: "needs Format { VK_FORMAT_B10G11R11_UFLOAT_PACK32, ColorAttachment }")
+        vk::Format::B10G11R11_UFLOAT_PACK32,
     ] {
         let p = d.formats.formats.entry(fmt).or_insert_with(FormatProperties::default);
         p.optimal_tiling |= color;
@@ -239,6 +245,101 @@ struct DeviceInner {
     neutral: RefCell<Vec<(u32, *mut rg_texture)>>,
     /// The shared immutable table used by emulated sRGB fragment writes.
     color_write_table: Cell<*mut rg_buffer>,
+    /// 335: textures of their own (not views, not over a buffer) nothing holds any more, kept for the next texture of
+    /// the same description (TexturePool)
+    tex_pool: RefCell<TexturePool>,
+}
+
+/// 335: released textures kept for reuse (Device::new_texture takes one of the same description before making one).
+/// Core Animation makes and drops its transient textures every frame: each new one was a kernel BoAlloc + BoMap (up
+/// to 38 ms; 729 BoAlloc per 10 s in backboardd's switcher) and each drop a BoFree and freedreno's sampler-view
+/// teardown (kern.sweet_profile 334: new_texture 218, sampler-view invalidation ~320 of backboardd's samples). A new
+/// texture's contents are undefined in Metal, so a reused one keeps the old ones. At most 48 textures or 96 MB; one
+/// unused for 3 s is destroyed. /var/local/relish-nmb-no-texture-pool: every texture new, as before.
+/// 341: up to 160 textures or 192 MB (48 / 96 MB from 335: in backboardd's switcher 1,939 textures were put back per
+/// 10 s and 133 reused, pull340.txt; `evicted`: the keys of the last 256 dropped for room, to count the misses a larger
+/// pool would have served)
+#[derive(Default)]
+struct TexturePool {
+    free: Vec<(TexPoolKey, *mut rg_texture, u64, std::time::Instant)>,
+    bytes: u64,
+    evicted: std::collections::VecDeque<TexPoolKey>,
+}
+
+const TEX_POOL_MAX: usize = 160;
+const TEX_POOL_BYTES: u64 = 192 << 20;
+
+type TexPoolKey = (u32, u32, u32, u32, u32, u32, u32, u32, u32);
+
+fn tex_pool_key(d: &TextureDescriptor) -> TexPoolKey {
+    (d.texture_type.rg_type(), d.pixel_format, d.width, d.height, d.depth, d.array_length, d.mipmap_level_count, d.usage, d.sample_count.max(1))
+}
+
+/// 335: texture pool hits, misses and textures put back, these 10 s (the frametimes replay line)
+/// 341: [3] the misses whose description was evicted for room before
+pub(crate) static TEX_POOL_STATS: std::sync::Mutex<[u64; 4]> = std::sync::Mutex::new([0; 4]);
+
+impl DeviceInner {
+    fn tex_pool_expire(&self, pool: &mut TexturePool) {
+        let now = std::time::Instant::now();
+        let mut i = 0;
+        while i < pool.free.len() {
+            if now.duration_since(pool.free[i].3).as_secs() >= 3 {
+                let (_, raw, bytes, _) = pool.free.swap_remove(i);
+                pool.bytes -= bytes;
+                unsafe { rg_texture_destroy(self.raw, raw) };
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn tex_pool_take(&self, d: &TextureDescriptor) -> Option<*mut rg_texture> {
+        if crate::nmb::runtime_flag("no-texture-pool") {
+            return None;
+        }
+        let mut pool = self.tex_pool.borrow_mut();
+        self.tex_pool_expire(&mut pool);
+        let key = tex_pool_key(d);
+        let mut st = TEX_POOL_STATS.lock().unwrap_or_else(|e| e.into_inner());
+        match pool.free.iter().rposition(|e| e.0 == key) {
+            Some(i) => {
+                let (_, raw, bytes, _) = pool.free.remove(i);
+                pool.bytes -= bytes;
+                st[0] += 1;
+                Some(raw)
+            }
+            None => {
+                st[1] += 1;
+                if pool.evicted.contains(&key) {
+                    st[3] += 1;
+                }
+                None
+            }
+        }
+    }
+
+    /// true: kept (the caller does not destroy it)
+    fn tex_pool_put(&self, d: &TextureDescriptor, raw: *mut rg_texture, bytes: u64) -> bool {
+        if crate::nmb::runtime_flag("no-texture-pool") || bytes > 32 << 20 {
+            return false;
+        }
+        let Ok(mut pool) = self.tex_pool.try_borrow_mut() else { return false };
+        self.tex_pool_expire(&mut pool);
+        while !pool.free.is_empty() && (pool.free.len() >= TEX_POOL_MAX || pool.bytes + bytes > TEX_POOL_BYTES) {
+            let (k, old, b, _) = pool.free.remove(0);
+            pool.bytes -= b;
+            if pool.evicted.len() >= 256 {
+                pool.evicted.pop_front();
+            }
+            pool.evicted.push_back(k);
+            unsafe { rg_texture_destroy(self.raw, old) };
+        }
+        pool.free.push((tex_pool_key(d), raw, bytes, std::time::Instant::now()));
+        pool.bytes += bytes;
+        TEX_POOL_STATS.lock().unwrap_or_else(|e| e.into_inner())[2] += 1;
+        true
+    }
 }
 
 impl Drop for DeviceInner {
@@ -249,6 +350,9 @@ impl Drop for DeviceInner {
         }
         for (_, raw) in self.fixed_samplers.borrow_mut().drain(..) {
             unsafe { rg_sampler_destroy(self.raw, raw) };
+        }
+        for (_, raw, _, _) in self.tex_pool.borrow_mut().free.drain(..) {
+            unsafe { rg_texture_destroy(self.raw, raw) };
         }
         let color_write_table = self.color_write_table.replace(std::ptr::null_mut());
         if !color_write_table.is_null() {
@@ -460,6 +564,7 @@ impl Device {
             shaders: RefCell::new(HashMap::new()),
             neutral: RefCell::new(Vec::new()),
             color_write_table: Cell::new(std::ptr::null_mut()),
+            tex_pool: RefCell::new(TexturePool::default()),
         })))
     }
 
@@ -484,7 +589,7 @@ impl Device {
         unsafe { std::ptr::write_bytes(contents, 0, length as usize) };
         let id = self.0.next_buffer.get();
         self.0.next_buffer.set(id + 1);
-        let inner = BufferInner { dev: self.0.clone(), raw, contents, length, gpu_address: id << 32, imported: false, mirror: std::ptr::null_mut() };
+        let inner = BufferInner { dev: self.0.clone(), raw, contents, length, gpu_address: id << 32, imported: false, mirror: std::ptr::null_mut(), seed: Default::default() };
         inner.count(true);
         Ok(Buffer(Rc::new(inner)))
     }
@@ -515,13 +620,13 @@ impl Device {
             }
             let id = self.0.next_buffer.get();
             self.0.next_buffer.set(id + 1);
-            let inner = BufferInner { dev: self.0.clone(), raw, contents: pointer, length, gpu_address: id << 32, imported: false, mirror };
+            let inner = BufferInner { dev: self.0.clone(), raw, contents: pointer, length, gpu_address: id << 32, imported: false, mirror, seed: Default::default() };
             inner.count(true);
             return Ok(Buffer(Rc::new(inner)));
         }
         let id = self.0.next_buffer.get();
         self.0.next_buffer.set(id + 1);
-        let inner = BufferInner { dev: self.0.clone(), raw, contents: pointer, length, gpu_address: id << 32, imported: true, mirror: std::ptr::null_mut() };
+        let inner = BufferInner { dev: self.0.clone(), raw, contents: pointer, length, gpu_address: id << 32, imported: true, mirror: std::ptr::null_mut(), seed: Default::default() };
         inner.count(true);
         Ok(Buffer(Rc::new(inner)))
     }
@@ -563,38 +668,77 @@ impl Device {
 
     /// `newTextureWithDescriptor:` (private storage: contents through `replace_region` / `get_bytes`).
     pub fn new_texture(&self, desc: &TextureDescriptor) -> Result<Texture> {
+        let raw = match self.texture_pool_take(desc)? {
+            Some(raw) => raw,
+            None => unsafe { create_raw_texture(self.raw_device(), desc) },
+        };
+        self.texture_from_raw(desc, raw)
+    }
+
+    /// 355: new_texture in steps, so the gallium resource (a kernel BoAlloc when the BO cache has none, ~300 us) can
+    /// be made without relish's driver lock: a pooled texture of this description (taken under the lock), or None
+    pub fn texture_pool_take(&self, desc: &TextureDescriptor) -> Result<Option<*mut rg_texture>> {
+        if unsafe { rg_format_bytes(desc.pixel_format) } == 0 {
+            return Err(format!("pixel format {} is not supported yet", desc.pixel_format).into());
+        }
+        Ok(self.0.tex_pool_take(desc))
+    }
+
+    /// the gallium device, for create_raw_texture
+    pub fn raw_device(&self) -> usize {
+        self.0.raw as usize
+    }
+
+    /// 355: a texture over `raw` (from texture_pool_take or create_raw_texture; null: refused), under the lock
+    pub fn texture_from_raw(&self, desc: &TextureDescriptor, raw: *mut rg_texture) -> Result<Texture> {
         let bpp = unsafe { rg_format_bytes(desc.pixel_format) };
         if bpp == 0 {
             return Err(format!("pixel format {} is not supported yet", desc.pixel_format).into());
         }
-        let raw = unsafe {
-            rg_texture_create(
-                self.0.raw,
-                desc.pixel_format,
-                desc.texture_type.rg_type(),
-                desc.width,
-                desc.height,
-                desc.depth,
-                desc.array_length,
-                desc.mipmap_level_count,
-                desc.usage,
-                desc.sample_count.max(1),
-            )
-        };
         if raw.is_null() {
             return Err(format!("cannot create a {}x{} texture of format {} (usage {:#x}, {} samples): freedreno refuses it", desc.width, desc.height, desc.pixel_format, desc.usage, desc.sample_count.max(1)).into());
         }
-        Texture::wrap(&self.0, raw, desc, bpp, None)
+        let t = Texture::wrap(&self.0, raw, desc, bpp, None)?;
+        // 335: its own texture: back to the pool when released (TexturePool)
+        let mut inner = Rc::try_unwrap(t.0).map_err(|_| "a fresh texture is shared")?;
+        inner.poolable = true;
+        Ok(Texture(Rc::new(inner)))
     }
 
     /// `newSamplerStateWithDescriptor:`. The gallium sampler states are made on first use, one per way a plan uses
     /// the sampler (comparison, integer border, the texture format it reads).
     pub fn new_sampler_state(&self, desc: SamplerDescriptor) -> SamplerState {
-        SamplerState(Rc::new(SamplerInner { dev: self.0.clone(), desc, states: RefCell::new(HashMap::new()) }))
+        SamplerState(Rc::new(SamplerInner {
+            dev: self.0.clone(),
+            desc,
+            states: RefCell::new(HashMap::new()),
+            air: RefCell::new(None),
+        }))
     }
 
     pub fn new_command_queue(&self) -> CommandQueue {
         CommandQueue { dev: self.clone(), state: Rc::new(RefCell::new(None)) }
+    }
+}
+
+/// 355: a new gallium texture for `desc` on gallium device `dev` (Device::raw_device). Only screen calls
+/// (is_format_supported, resource_create), which gallium makes thread-safe: callable without relish's driver lock.
+/// # Safety
+/// `dev` must be a live device's raw_device.
+pub unsafe fn create_raw_texture(dev: usize, desc: &TextureDescriptor) -> *mut rg_texture {
+    unsafe {
+        rg_texture_create(
+            dev as *mut rg_device,
+            desc.pixel_format,
+            desc.texture_type.rg_type(),
+            desc.width,
+            desc.height,
+            desc.depth,
+            desc.array_length,
+            desc.mipmap_level_count,
+            desc.usage,
+            desc.sample_count.max(1),
+        )
     }
 }
 
@@ -625,6 +769,8 @@ impl Texture {
                 TextureType::D3 => mtl::TextureType::Type3D,
                 TextureType::D2Multisample => mtl::TextureType::Type2DMultisample,
                 TextureType::D2MultisampleArray => mtl::TextureType::Type2DMultisampleArray,
+                TextureType::Cube => mtl::TextureType::Cube,
+                TextureType::CubeArray => mtl::TextureType::CubeArray,
             },
             mtl::PixelFormat::try_from(desc.pixel_format)?,
         );
@@ -633,7 +779,7 @@ impl Texture {
         facts.mipmap_level_count = desc.mipmap_level_count.max(1);
         facts.sample_count = desc.sample_count.max(1);
         let inner =
-            TextureInner { dev: dev.clone(), raw, desc: desc.clone(), bytes_per_pixel: bpp, facts, _backing: backing, shadow: None, shadow_sum: Cell::new(0), shadow_stage: RefCell::new(None) };
+            TextureInner { dev: dev.clone(), raw, desc: desc.clone(), bytes_per_pixel: bpp, facts, _backing: backing, shadow: None, shadow_sum: Cell::new(0), shadow_stage: RefCell::new(None), over: None, poolable: false };
         live::add(&live::TEXTURES, &live::TEXTURE_BYTES, inner.bytes());
         Ok(Texture(Rc::new(inner)))
     }
@@ -708,10 +854,22 @@ struct BufferInner {
     imported: bool,
     /// a mirrored no-copy buffer (memory the kernel could not import): the GPU's own copy, `contents` the caller's
     mirror: *mut u8,
+    /// an IOSurface's live seed reader (the frontend's IOSurfaceGetSeed on the surface it keeps for this buffer):
+    /// (function, context). The seed changes whenever a CPU writes the surface (IOSurfaceLock/Unlock), so an unchanged
+    /// seed since the last commit flush means no CPU line of it can be dirty (nmb.rs SEED_CLEAN).
+    seed: std::cell::Cell<Option<(usize, usize)>>,
 }
 
 impl Drop for BufferInner {
     fn drop(&mut self) {
+        // a surface buffer's range may be mapped again for another surface: its clean seed goes with it (nmb.rs)
+        if self.imported && self.seed.get().is_some() {
+            crate::nmb::forget_seed_clean(self.contents as usize, self.length);
+        }
+        // 352: and its readable spans, remembered for the commit's clean
+        if self.imported {
+            crate::nmb::forget_spans(self.contents as usize, self.length);
+        }
         self.count(false);
         unsafe { rg_buffer_destroy(self.dev.raw, self.raw) }
     }
@@ -727,6 +885,18 @@ impl PartialEq for Buffer {
 }
 
 impl Buffer {
+    /// the surface seed reader (nmb_buffer_set_surface_seed_source)
+    pub fn set_seed_source(&self, f: usize, context: usize) {
+        self.0.seed.set((f != 0).then_some((f, context)));
+    }
+
+    /// the surface's seed now, for a buffer over an IOSurface
+    pub fn surface_seed(&self) -> Option<u32> {
+        let (f, ctx) = self.0.seed.get()?;
+        let f: unsafe extern "C" fn(*const std::ffi::c_void) -> u32 = unsafe { std::mem::transmute(f) };
+        Some(unsafe { f(ctx as *const std::ffi::c_void) })
+    }
+
     pub fn contents(&self) -> *mut u8 {
         self.0.contents
     }
@@ -811,7 +981,10 @@ impl Buffer {
             t.shadow_upload();
             return Ok(t);
         }
-        Texture::wrap(&self.0.dev, raw, desc, bpp, Some(self.clone()))
+        let t = Texture::wrap(&self.0.dev, raw, desc, bpp, Some(self.clone()))?;
+        let mut inner = Rc::try_unwrap(t.0).map_err(|_| "a fresh texture is shared")?;
+        inner.over = Some((offset, bytes_per_row));
+        Ok(Texture(Rc::new(inner)))
     }
     /// The buffer's bytes, for reading results after `wait_until_completed`.
     pub fn as_slice(&self) -> &[u8] {
@@ -828,6 +1001,10 @@ pub enum TextureType {
     D2Multisample = 3,
     /// MTLTextureType2DMultisampleArray: a gallium 2D array with samples (2026-12-13)
     D2MultisampleArray = 4,
+    /// 358: MTLTextureTypeCube: a gallium cube (6 layers, one a face; Metal's slice is the face)
+    Cube = 5,
+    /// 358: MTLTextureTypeCubeArray: a gallium cube array (6 layers a cube; Metal's slice is cube * 6 + face)
+    CubeArray = 6,
 }
 
 impl TextureType {
@@ -835,7 +1012,20 @@ impl TextureType {
     pub fn rg_type(self) -> u32 {
         match self {
             TextureType::D2MultisampleArray => 1,
+            // relish_gallium.h RG_TEX_CUBE, RG_TEX_CUBE_ARRAY
+            TextureType::Cube => 4,
+            TextureType::CubeArray => 5,
             t => t as u32,
+        }
+    }
+    /// 358: the gallium layers (Metal slices) of a texture of this type and `array_length`: an array's slices, a cube's
+    /// 6 faces, a cube array's 6 a cube; 1 otherwise
+    pub fn layers(self, array_length: u32) -> u32 {
+        match self {
+            TextureType::D2Array | TextureType::D2MultisampleArray => array_length.max(1),
+            TextureType::Cube => 6,
+            TextureType::CubeArray => 6 * array_length.max(1),
+            _ => 1,
         }
     }
     /// whether it has array slices
@@ -938,6 +1128,11 @@ struct TextureInner {
     /// a shadow texture: its staging buffer with rows the a6xx takes, and the linear texture over it (made on first
     /// use), through which the GPU copies the buffer's rows in and out in the queue's order (Texture::shadow_stage)
     shadow_stage: RefCell<Option<(Buffer, Texture, u32)>>,
+    /// a texture over a buffer read in place (not a shadow): its (offset, bytes per row) in the buffer, so a render pass
+    /// that wrote only some rows has only those flushed (nmb.rs imported_ranges, 330)
+    over: Option<(u64, u32)>,
+    /// 335: made by Device::new_texture (its own memory, not a view): to the device's TexturePool when dropped
+    poolable: bool,
 }
 
 impl TextureInner {
@@ -951,6 +1146,9 @@ impl TextureInner {
 impl Drop for TextureInner {
     fn drop(&mut self) {
         live::sub(&live::TEXTURES, &live::TEXTURE_BYTES, self.bytes());
+        if self.poolable && self.dev.tex_pool_put(&self.desc, self.raw, self.bytes()) {
+            return;
+        }
         unsafe { rg_texture_destroy(self.dev.raw, self.raw) }
     }
 }
@@ -981,6 +1179,9 @@ struct SamplerInner {
     dev: Rc<DeviceInner>,
     desc: SamplerDescriptor,
     states: RefCell<HashMap<SamplerKey, Rc<SamplerCso>>>,
+    /// the sampler state the AIR shaders' native layout binds (render.rs draw_native): the descriptor as Metal states
+    /// it, pixel coordinates by the hardware's unnormalized mode (metal2vulkan's shaders divide instead)
+    air: RefCell<Option<Rc<SamplerCso>>>,
 }
 
 /// MTLSamplerState
@@ -991,6 +1192,16 @@ impl SamplerState {
     /// The address that names this sampler (a capture's key for its descriptor).
     pub fn id(&self) -> u64 {
         Rc::as_ptr(&self.0) as *const u8 as u64
+    }
+    fn air_cso(&self) -> Result<Rc<SamplerCso>> {
+        if let Some(c) = self.0.air.borrow().as_ref() {
+            return Ok(c.clone());
+        }
+        let v = sampler_desc(&self.0.dev.m2v, &self.0.desc, false, false, OpaqueBlackBorder::Stated, None)?;
+        let raw = make_sampler(self.0.dev.raw, &v, !self.0.desc.normalized_coordinates)?;
+        let c = Rc::new(SamplerCso { dev: self.0.dev.clone(), raw });
+        *self.0.air.borrow_mut() = Some(c.clone());
+        Ok(c)
     }
     fn cso(&self, key: SamplerKey) -> Result<Rc<SamplerCso>> {
         if let Some(c) = self.0.states.borrow().get(&key) {
@@ -1114,9 +1325,23 @@ impl Texture {
     pub fn backing(&self) -> Option<&Buffer> {
         self.0._backing.as_ref()
     }
+    /// A texture read in place over a buffer: the bytes of its rows [y0, y1) in that buffer, (start, end) from the
+    /// buffer's start. None for any other texture (a shadow, a view, its own memory).
+    pub fn rows_in_backing(&self, y0: u32, y1: u32) -> Option<(u64, u64)> {
+        let (offset, bpr) = self.0.over?;
+        let len = self.0._backing.as_ref()?.length();
+        let start = (offset + y0 as u64 * bpr as u64).min(len);
+        let end = (offset + y1 as u64 * bpr as u64).min(len);
+        Some((start, end.max(start)))
+    }
     /// A number no other live texture has (its allocation's address).
     pub fn id(&self) -> u64 {
         Rc::as_ptr(&self.0) as u64
+    }
+    /// The memory this texture is over (its gallium resource), the same for each of its views and for the texture they
+    /// view: draw culling's test whether a draw samples a pass's attachment
+    pub(crate) fn memory_id(&self) -> usize {
+        unsafe { crate::ffi::rg_texture_resource(self.0.raw) as usize }
     }
     pub fn descriptor(&self) -> &TextureDescriptor {
         &self.0.desc
@@ -1156,7 +1381,12 @@ impl Texture {
             desc.depth = (d.depth >> levels[0]).max(1);
         }
         desc.mipmap_level_count = levels[1];
-        desc.array_length = slices[1];
+        // 358: Metal's arrayLength: a cube's is 1, a cube array's its cubes (slices are faces)
+        desc.array_length = match texture_type {
+            TextureType::Cube => 1,
+            TextureType::CubeArray => (slices[1] / 6).max(1),
+            _ => slices[1],
+        };
         Texture::wrap(&self.0.dev, raw, &desc, bpp, self.0._backing.clone())
     }
     /// A descriptor's swizzle (MTLTextureSwizzle R, G, B, A): every sampled read goes through it.
@@ -1188,7 +1418,7 @@ impl Texture {
     fn check(&self, level: u32, slice: u32, region: &Region) -> Result<()> {
         let d = &self.0.desc;
         let s = self.level_size(level);
-        let slices = if d.texture_type.is_array() { d.array_length } else { 1 };
+        let slices = d.texture_type.layers(d.array_length);
         if level >= d.mipmap_level_count.max(1) || slice >= slices {
             return Err(format!("level {level} / slice {slice} out of range").into());
         }
@@ -2137,6 +2367,9 @@ impl EncState {
             }
         }
 
+        // the dispatches before this one done and their writes visible (rg_dispatch_barrier); the regions of one
+        // dispatch run together. A concurrent encoder's dispatches are serialized too.
+        unsafe { rg_dispatch_barrier(dev) };
         // regions: compute state, push constants (constant buffer 0), launch
         for (r, (state, push)) in last.commands.regions.iter().zip(&last.regions) {
             if !self.applied_state.as_ref().is_some_and(|a| Rc::ptr_eq(a, state)) {
@@ -2316,7 +2549,81 @@ pub(crate) mod m2v_cache {
         T::from_bytes_for_key(&bytes, key, dev).ok()
     }
 
-    pub(crate) fn render(dev: &Device, d: &RenderPipelineDescriptor, variant: &VariantKey) -> Result<RenderPipeline> {
+    /// 331: this build of librelish_nmb.dylib, as its size and modification time (dladdr): part of each front key, so
+    /// another build never maps a front key to a pipeline key it would not make. None: not known (no front keys).
+    pub(crate) fn build_id() -> Option<&'static str> {
+        use std::sync::OnceLock;
+        static ID: OnceLock<Option<String>> = OnceLock::new();
+        ID.get_or_init(|| {
+            // 342: what a front key's answer depends on -- metal2vulkan's sources and relish's conversion of a
+            // descriptor for it (render.rs) -- instead of the dylib's path, size and time: every install made every
+            // front key new, and the first minute after one paid metal2vulkan's whole decode for each pipeline again
+            // on Core Animation's thread (109 pipelines, 2.3 s in one 10 s window, pull341.txt). FRONT_VERSION: raise
+            // when m2v_cache's own use of the key changes.
+            const FRONT_VERSION: u32 = 2;
+            use sha2::{Digest, Sha256};
+            // 343: only the parts of render.rs between "// relish-front-key {" and "}" lines (front_key and
+            // m2v_desc): any other edit of render.rs made every front key new too
+            let src = include_str!("render.rs");
+            let mut part = String::new();
+            let mut on = false;
+            for line in src.lines() {
+                match line.trim() {
+                    "// relish-front-key {" => on = true,
+                    "// relish-front-key }" => on = false,
+                    _ if on => {
+                        part.push_str(line);
+                        part.push('\n');
+                    }
+                    _ => {}
+                }
+            }
+            let conv: [u8; 32] = Sha256::digest(if part.is_empty() { src } else { part.as_str() }.as_bytes()).into();
+            let conv: String = conv.iter().take(8).map(|b| format!("{b:02x}")).collect();
+            Some(format!("v{FRONT_VERSION}:{conv}:{}", metal2vulkan::cache::SOURCE_DIGEST))
+        })
+        .as_deref()
+    }
+
+    const FRONT_DIR: &str = "/var/local/relish-shader-cache/m2v/front";
+    /// front key (with the variant) -> metal2vulkan's pipeline key, this process (331)
+    static FRONT: Mutex<Option<HashMap<[u8; 32], PipelineKey>>> = Mutex::new(None);
+
+    /// The pipeline key a front key was found to have, here or on disk.
+    fn front_lookup(front: &[u8; 32]) -> Option<PipelineKey> {
+        if let Some(k) = FRONT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).get(front) {
+            return Some(*k);
+        }
+        let hex: String = front.iter().map(|b| format!("{b:02x}")).collect();
+        let bytes = std::fs::read(format!("{FRONT_DIR}/{hex}")).ok()?;
+        let arr: [u8; 32] = bytes.as_slice().try_into().ok()?;
+        let k = PipelineKey::new(arr);
+        FRONT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(*front, k);
+        Some(k)
+    }
+
+    fn front_store(front: &[u8; 32], key: &PipelineKey) {
+        FRONT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(*front, *key);
+        if std::fs::metadata(FRONT_DIR).is_err() {
+            let _ = std::fs::create_dir(DIR);
+            if std::fs::create_dir(FRONT_DIR).is_ok() {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(DIR, std::fs::Permissions::from_mode(0o1777));
+                let _ = std::fs::set_permissions(FRONT_DIR, std::fs::Permissions::from_mode(0o1777));
+            }
+        }
+        let hex: String = front.iter().map(|b| format!("{b:02x}")).collect();
+        let final_path = format!("{FRONT_DIR}/{hex}");
+        let tmp = format!("{final_path}.{}.tmp", std::process::id());
+        if std::fs::write(&tmp, key.0).is_ok() && std::fs::rename(&tmp, &final_path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
+    /// 331: front keys used / found / made these 10 s (the frametimes replay line)
+    pub(crate) static FRONT_STATS: Mutex<[u64; 3]> = Mutex::new([0; 3]);
+
+    pub(crate) fn render(dev: &Device, d: &RenderPipelineDescriptor, variant: &VariantKey, front: Option<[u8; 32]>) -> Result<RenderPipeline> {
         let compile = || -> Result<RenderPipeline> {
             Ok(if variant.is_empty() {
                 dev.compile_render_pipeline(d, &Budget::standard())?
@@ -2327,10 +2634,41 @@ pub(crate) mod m2v_cache {
         if off() {
             return compile();
         }
+        // 331: the front key (with the variant), unless /var/local/relish-nmb-no-front-key
+        let front = front.filter(|_| !crate::nmb::runtime_flag("no-front-key")).map(|f| {
+            if variant.is_empty() {
+                f
+            } else {
+                use sha2::{Digest, Sha256};
+                let mut h = Sha256::new();
+                h.update(f);
+                h.update(format!("{variant:?}").as_bytes());
+                h.finalize().into()
+            }
+        });
+        let st = |i: usize| FRONT_STATS.lock().unwrap_or_else(|e| e.into_inner())[i] += 1;
+        if front.is_some() {
+            st(0);
+        }
+        if let Some(key) = front.as_ref().and_then(front_lookup) {
+            if let Some(p) = RENDER.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).get(&key) {
+                st(1);
+                return Ok(p.clone());
+            }
+            if let Some(p) = load::<RenderPipeline>(&key, dev) {
+                st(1);
+                RENDER.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(key, p.clone());
+                return Ok(p);
+            }
+        }
         let key = match dev.render_variant_key(d, variant, &Budget::standard(), &StageEntries::new()) {
             Ok(k) => k.pipeline,
             Err(_) => return compile(), // the compile gives the real error
         };
+        if let Some(f) = &front {
+            st(2);
+            front_store(f, &key);
+        }
         if let Some(p) = RENDER.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).get(&key) {
             return Ok(p.clone());
         }

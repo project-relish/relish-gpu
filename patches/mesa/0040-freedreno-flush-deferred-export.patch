@@ -1,0 +1,47 @@
+relish-gpu: fd_submit_sp_flush_deferred, and batches touching shared BOs deferred again by default; no compiled shader changes.
+X-Relish-Cache-Id: same
+
+diff -ru a/src/freedreno/drm/freedreno_ringbuffer_sp.c b/src/freedreno/drm/freedreno_ringbuffer_sp.c
+--- a/src/freedreno/drm/freedreno_ringbuffer_sp.c	2026-12-21 02:20:00.530009207 +0000
++++ b/src/freedreno/drm/freedreno_ringbuffer_sp.c	2026-12-21 02:20:00.544009207 +0000
+@@ -326,6 +326,16 @@
+    }
+ }
+ 
++/* relish-gpu (0040): the deferred submits to the kernel (or the submit queue) now, without waiting for them: relish's
++ * replay pushes them every few encoders so the GPU starts on a frame's first passes while it replays the rest */
++void
++fd_submit_sp_flush_deferred(struct fd_device *dev)
++{
++   simple_mtx_lock(&dev->submit_lock);
++   flush_deferred_submits(dev);
++   simple_mtx_unlock(&dev->submit_lock);
++}
++
+ static bool
+ should_defer(struct fd_submit *submit)
+ {
+@@ -424,7 +434,11 @@
+     * deferred to the commit, the GPU waited for the whole frame (GPU time 2.7-6 ms a command buffer, pull347.txt) */
+    static int defer_shared = -1;
+    if (defer_shared < 0)
+-      defer_shared = access("/var/local/relish-nmb-defer-shared", F_OK) == 0;
++      defer_shared = access("/var/local/relish-nmb-flush-shared", F_OK) != 0;
++   /* relish-gpu (0040): deferred again by default (/var/local/relish-nmb-flush-shared: at once): each pass into a
++    * surface queued its own submit, and every queued job woke the submit thread (util_queue_add_job -> cnd_signal, ~270
++    * of the replay thread's ~1,700 samples, prof352-switcher.txt); relish now pushes the deferred submits every few
++    * encoders (fd_submit_sp_flush_deferred) and at the commit, before its scheduled handlers. */
+    if (defer_shared)
+       has_shared = false;
+ #endif
+diff -ru a/src/freedreno/drm/freedreno_ringbuffer_sp.h b/src/freedreno/drm/freedreno_ringbuffer_sp.h
+--- a/src/freedreno/drm/freedreno_ringbuffer_sp.h	2026-12-21 02:20:00.531009207 +0000
++++ b/src/freedreno/drm/freedreno_ringbuffer_sp.h	2026-12-21 02:20:00.544009207 +0000
+@@ -120,6 +120,7 @@
+ FD_DEFINE_CAST(fd_ringbuffer, fd_ringbuffer_sp);
+ 
+ void fd_pipe_sp_flush(struct fd_pipe *pipe, uint32_t fence);
++void fd_submit_sp_flush_deferred(struct fd_device *dev); /* relish-gpu (0040) */
+ uint32_t fd_submit_append_bo(struct fd_submit_sp *submit, struct fd_bo *bo);
+ struct fd_submit *fd_submit_sp_new(struct fd_pipe *pipe,
+                                    flush_submit_list_fn flush_submit_list);

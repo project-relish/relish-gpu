@@ -13,13 +13,15 @@ extern "C" {
 #endif
 
 typedef struct rg_device rg_device;
+typedef struct rg_shader rg_shader;
 typedef struct rg_buffer rg_buffer;
 typedef struct rg_compute rg_compute;
 typedef struct rg_fence rg_fence;
 typedef struct rg_texture rg_texture;
 
 /* Texture types (MTLTextureType subset) */
-enum rg_texture_type { RG_TEX_2D = 0, RG_TEX_2D_ARRAY = 1, RG_TEX_3D = 2, RG_TEX_2D_MS = 3 };
+/* 358: RG_TEX_CUBE (6 layers, a face each) and RG_TEX_CUBE_ARRAY (6 layers a cube) */
+enum rg_texture_type { RG_TEX_2D = 0, RG_TEX_2D_ARRAY = 1, RG_TEX_3D = 2, RG_TEX_2D_MS = 3, RG_TEX_CUBE = 4, RG_TEX_CUBE_ARRAY = 5 };
 /* Usage bits (MTLTextureUsage) */
 enum { RG_USAGE_SHADER_READ = 1, RG_USAGE_SHADER_WRITE = 2, RG_USAGE_RENDER_TARGET = 4 };
 
@@ -62,6 +64,53 @@ typedef struct rg_spec {
 
 /* linked-NIR cache hits and stores, ir3 variants created, ir3 disk cache hits, ns compiling, ns draws waited */
 void rg_shader_stats(uint64_t out[6]);
+/* the pipeline names for the shaders made next on this thread (shader statistics); NULL clears */
+void rg_set_shader_label(const char *label);
+void *rg_texture_resource(rg_texture *tex);
+/* AIR shadow mode: /var/local/relish-nmb-air-shadow names this process (or "*") */
+typedef struct rg_air_const {
+   uint32_t index, supplied;
+   uint64_t bits;
+} rg_air_const;
+bool rg_air_shadow_on(void);
+/* AIR draw (relish_gallium.c): /var/local/relish-nmb-air-draw names this process (or "*") */
+bool rg_air_draw_on(void);
+/* one of a render pipeline plan's gallium slots: stage 0 vertex / 1 fragment, RG_BIND_* kind, gallium index; a: the
+ * Metal buffer / texture / image index (-1 none), b: the Metal sampler index (-1 none, -2 the shader's constexpr one) */
+typedef struct rg_air_slot {
+   uint32_t stage, kind, uniform, index;
+   int32_t a, b;
+   /* a buffer's bind-offset residual (metal2vulkan binds at the aligned descriptor base and pushes the rest,
+    * PushField::SlotBindOffset): its byte offset in the push block (constant buffer 0), -1 none */
+   int32_t bias;
+} rg_air_slot;
+typedef struct rg_air_stage_in {
+   const uint8_t *bc;
+   size_t size;
+   const char *entry;
+   const rg_air_const *consts;
+   uint32_t nconsts;
+} rg_air_stage_in;
+/* a pipeline plan's AIR shaders under `key` (render.rs's hash of everything given): 1 ready (*vs_out, *fs_out made
+ * now, the caller owns them), 0 being built (draw with metal2vulkan's meanwhile; ask again with vs/fs NULL), -1 not
+ * possible (stays on metal2vulkan; the reason is logged) */
+/* AIR native layout (322): what a pipeline's AIR shaders read, by Metal index per stage (0 vertex, 1 fragment), so
+ * the draw binds them itself without metal2vulkan's binding plan: constant buffer n at gallium constant buffer 1 + n,
+ * device buffer n at SSBO n, texture t at sampler view t, sampler s at sampler state s, image n at image n; each
+ * buffer's offset remainder below 64 bytes in the push block (constant buffer 0) at stage * 128 + 4 * n. `fixed` holds
+ * the gallium sampler states of the shaders' constexpr samplers (owned by the caller: rg_sampler_destroy). */
+typedef struct rg_air_native {
+   uint32_t cb[2], sb[2], tex[2], smp[2], img[2];
+   uint32_t fbfetch;
+   rg_sampler *fixed[2][16];
+} rg_air_native;
+int rg_air_render(rg_device *dev, uint64_t key, const rg_air_stage_in *vs, const rg_air_stage_in *fs,
+                  const rg_air_slot *slots, uint32_t nslots, const uint32_t *locs, uint32_t nlocs, rg_shader **vs_out,
+                  rg_shader **fs_out, rg_air_native *native);
+/* queues a Metal function's AIR (stage 0 vertex, 1 fragment) for the shadow worker, which translates it with the AIR
+ * frontend, compiles it with ir3, logs one "air shadow" line and keeps nothing; copies everything it is given */
+void rg_air_shadow(rg_device *dev, uint32_t stage, const uint8_t *bc, size_t size, const char *entry,
+                   const rg_air_const *consts, uint32_t nconsts);
 rg_device *rg_device_create(void);
 void rg_device_destroy(rg_device *dev);
 const char *rg_device_name(rg_device *dev);
@@ -102,6 +151,8 @@ void rg_set_cbuf_bytes(rg_device *dev, uint32_t index, const void *bytes, uint32
 /* setBytes data a shader reads as a storage buffer: copied into a new GPU buffer bound read-only (gallium keeps it
  * alive for the work that uses it) */
 void rg_set_ssbo_bytes(rg_device *dev, uint32_t index, const void *bytes, uint32_t size);
+/* the earlier dispatches' writes finished and visible to the next one (before each Metal dispatch) */
+void rg_dispatch_barrier(rg_device *dev);
 void rg_dispatch(rg_device *dev, const uint32_t groups[3], const uint32_t block[3]);
 
 /* Textures. Formats are MTLPixelFormat values; rg_format_supported says which this layer maps (and its bytes per
@@ -146,7 +197,6 @@ void rg_fill_buffer(rg_device *dev, rg_buffer *buf, uint64_t offset, uint64_t si
 enum { RG_STAGE_VS = 1, RG_STAGE_FS = 2, RG_STAGE_CS = 4 };
 void rg_bind_stages(rg_device *dev, uint32_t mask);
 
-typedef struct rg_shader rg_shader;
 /* a vertex (stage 0) or fragment (stage 1) shader from metal2vulkan SPIR-V */
 rg_shader *rg_shader_create(rg_device *dev, uint32_t stage, const uint32_t *words, uint32_t nwords, const char *entry,
                             const rg_spec *spec, uint32_t nspec, const rg_binding *bindings, uint32_t nbindings);
@@ -191,6 +241,8 @@ void rg_set_blend_color(rg_device *dev, const float rgba[4]);
 /* the encoder's rasterizer state: MTLCullMode (0 none, 1 front, 2 back), MTLWinding (0 clockwise, 1 ccw),
  * MTLTriangleFillMode (0 fill, 1 lines), MTLDepthClipMode (0 clip, 1 clamp) */
 void rg_set_raster(rg_device *dev, uint32_t cull, uint32_t winding, uint32_t fill, uint32_t depth_clamp);
+/* setDepthBias:slopeScale:clamp:, used by the next rg_set_raster (a pass starts with none) */
+void rg_set_depth_bias(rg_device *dev, float bias, float slope, float clamp);
 
 /* A render pass: one color attachment (may be NULL), an optional depth/stencil attachment; each cleared or not.
  * Sets the viewport and scissor to the whole pass and the default rasterizer and depth/stencil state. */

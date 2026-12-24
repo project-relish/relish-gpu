@@ -1,0 +1,35 @@
+From: relish-gpu
+Subject: freedreno: on darwin, defer every submit until a fence is asked for (kernel submits off the replay thread)
+X-Relish-Cache-Id: same
+
+--- a/src/freedreno/drm/freedreno_ringbuffer_sp.c
++++ b/src/freedreno/drm/freedreno_ringbuffer_sp.c
+@@ -8,6 +8,7 @@
+ 
+ #include <assert.h>
+ #include <inttypes.h>
++#include <unistd.h>
+ #include <pthread.h>
+ 
+ #include "util/hash_table.h"
+@@ -330,6 +331,20 @@
+ {
+    struct fd_submit_sp *fd_submit = to_fd_submit_sp(submit);
+ 
++#ifdef __APPLE__
++   /* relish-gpu (patch 0029): on the darwin backend every batch is deferred until a fence is asked for (relish's
++    * submit thread right after commit), so the kernel submits leave the replay thread: backboardd's ~64 batches a
++    * Control Center frame flushed 128 deferred cmds at a time, kernel submits included, inside the replay of a later
++    * pass (fd_set_framebuffer_state -> fd_batch_flush -> flush_deferred_submits). The darwin kernel takes each list in
++    * chunks of 16 buffers and waits for a free job slot itself, so msm's ringbuffer limit below does not apply.
++    * /var/local/relish-nmb-defer-128: msm's rules, as before (read once). */
++   static int all = -1;
++   if (all < 0)
++      all = access("/var/local/relish-nmb-defer-128", F_OK) != 0;
++   if (all)
++      return submit->pipe->dev->deferred_cmds <= 8192;
++#endif
++
+    /* if too many bo's, it may not be worth the CPU cost of submit merging: */
+    if (fd_submit->nr_bos > 30)
+       return false;

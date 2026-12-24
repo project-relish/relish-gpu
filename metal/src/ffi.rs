@@ -223,6 +223,7 @@ extern "C" {
     pub fn rg_set_cbuf(dev: *mut rg_device, index: u32, buf: *mut rg_buffer, offset: u64, size: u64);
     pub fn rg_set_cbuf_bytes(dev: *mut rg_device, index: u32, bytes: *const c_void, size: u32);
     pub fn rg_set_ssbo_bytes(dev: *mut rg_device, index: u32, bytes: *const c_void, size: u32);
+    pub fn rg_dispatch_barrier(dev: *mut rg_device);
     pub fn rg_dispatch(dev: *mut rg_device, groups: *const u32, block: *const u32);
 
     pub fn rg_copy_buffer(dev: *mut rg_device, src: *mut rg_buffer, src_offset: u64, dst: *mut rg_buffer, dst_offset: u64, size: u64);
@@ -232,6 +233,52 @@ extern "C" {
     pub fn rg_format_block(mtl_pixel_format: u32, w: *mut u32, h: *mut u32);
     /// linked-NIR cache hits, stores; ir3 variants created, disk cache hits, ns compiling, ns draws waited
     pub fn rg_shader_stats(out: *mut u64);
+    pub fn rg_set_shader_label(label: *const std::ffi::c_char);
+    /// AIR shadow mode (relish_gallium.c): whether /var/local/relish-nmb-air-shadow names this process
+    pub fn rg_air_shadow_on() -> bool;
+    /// AIR draw (relish_gallium.c): whether /var/local/relish-nmb-air-draw names this process
+    pub fn rg_air_draw_on() -> bool;
+    /// a pipeline plan's AIR shaders: 1 ready (vs/fs made, the caller owns them), 0 being built, -1 not possible
+    pub fn rg_air_render(
+        dev: *mut rg_device,
+        key: u64,
+        vs: *const rg_air_stage_in,
+        fs: *const rg_air_stage_in,
+        slots: *const rg_air_slot,
+        nslots: u32,
+        locs: *const u32,
+        nlocs: u32,
+        vs_out: *mut *mut rg_shader,
+        fs_out: *mut *mut rg_shader,
+        native: *mut rg_air_native,
+    ) -> i32;
+    /// queues a Metal function's AIR for the shadow worker (AIR frontend + ir3, logged, kept nowhere); copies its inputs
+    pub fn rg_air_shadow(
+        dev: *mut rg_device,
+        stage: u32,
+        bc: *const u8,
+        size: usize,
+        entry: *const std::ffi::c_char,
+        consts: *const rg_air_const,
+        nconsts: u32,
+    );
+    pub fn rg_texture_resource(tex: *mut rg_texture) -> *mut std::ffi::c_void;
+    /// the freedreno darwin backend's kernel-call counts, wall ns and longest call per method since the last take
+    pub fn darwin_stats_take(count: *mut u64, ns: *mut u64, max_ns: *mut u64) -> bool;
+    pub fn darwin_method_name(method: u32) -> *const std::ffi::c_char;
+    /// 334: this thread's time in kernel fence waits so far (ns)
+    pub fn darwin_thread_wait_ns() -> u64;
+    /// 336: the darwin backend's clock (os_time_get_nano), and other processes' kernel submits between this process's
+    /// last submit at or before t0 and its first at or after t1 (u32::MAX: not known; ours: its own in that span)
+    pub fn darwin_now_ns() -> u64;
+    /// 353: freedreno's deferred submits to the kernel (the submit queue) now, without waiting for them
+    pub fn darwin_flush_pending();
+    pub fn darwin_others_between(t0_ns: u64, t1_ns: u64, ours: *mut u32) -> u32;
+    /// 336: freedreno's BO cache: hits, misses (oldest busy, no flags match, no bucket), frees kept/refused, expired,
+    /// -, last fence seen not passed, the pipe's completed fence then (patch 0031)
+    pub fn fd_bo_cache_stats_take(out: *mut u64);
+    /// this thread's CPU time in ns (CLOCK_THREAD_CPUTIME_ID = 16 on Darwin)
+    pub fn clock_gettime_nsec_np(clock: u32) -> u64;
     pub fn rg_texture_create(
         dev: *mut rg_device,
         mtl_pixel_format: u32,
@@ -354,6 +401,7 @@ extern "C" {
     );
     pub fn rg_set_scissor(dev: *mut rg_device, x: u32, y: u32, w: u32, h: u32);
     pub fn rg_set_raster(dev: *mut rg_device, cull: u32, winding: u32, fill: u32, depth_clamp: u32);
+    pub fn rg_set_depth_bias(dev: *mut rg_device, bias: f32, slope: f32, clamp: f32);
     pub fn rg_dsa_create(dev: *mut rg_device, desc: *const rg_dsa_desc) -> *mut rg_dsa;
     pub fn rg_dsa_destroy(dev: *mut rg_device, dsa: *mut rg_dsa);
     pub fn rg_bind_dsa(dev: *mut rg_device, dsa: *mut rg_dsa);
@@ -388,4 +436,63 @@ extern "C" {
     pub fn rg_flush(dev: *mut rg_device) -> *mut rg_fence;
     pub fn rg_fence_wait(dev: *mut rg_device, fence: *mut rg_fence, timeout_ns: u64) -> bool;
     pub fn rg_fence_destroy(dev: *mut rg_device, fence: *mut rg_fence);
+}
+
+/// a function constant's value for the AIR frontend (relish_gallium.h rg_air_const)
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct rg_air_const {
+    pub index: u32,
+    pub supplied: u32,
+    pub bits: u64,
+}
+
+/// one of a plan's gallium slots for the AIR shaders (relish_gallium.h rg_air_slot)
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct rg_air_slot {
+    pub stage: u32,
+    pub kind: u32,
+    pub uniform: u32,
+    pub index: u32,
+    pub a: i32,
+    pub b: i32,
+    /// the buffer's bind-offset residual's byte offset in the push block (SlotBindOffset), -1 none
+    pub bias: i32,
+}
+
+/// one stage's AIR for rg_air_render (relish_gallium.h rg_air_stage_in)
+#[repr(C)]
+pub struct rg_air_stage_in {
+    pub bc: *const u8,
+    pub size: usize,
+    pub entry: *const std::ffi::c_char,
+    pub consts: *const rg_air_const,
+    pub nconsts: u32,
+}
+
+/// what a pipeline's native-layout AIR shaders read, by Metal index per stage (relish_gallium.h rg_air_native)
+#[repr(C)]
+pub struct rg_air_native {
+    pub cb: [u32; 2],
+    pub sb: [u32; 2],
+    pub tex: [u32; 2],
+    pub smp: [u32; 2],
+    pub img: [u32; 2],
+    pub fbfetch: u32,
+    pub fixed: [[*mut rg_sampler; 16]; 2],
+}
+
+impl Default for rg_air_native {
+    fn default() -> Self {
+        rg_air_native {
+            cb: [0; 2],
+            sb: [0; 2],
+            tex: [0; 2],
+            smp: [0; 2],
+            img: [0; 2],
+            fbfetch: 0,
+            fixed: [[std::ptr::null_mut(); 16]; 2],
+        }
+    }
 }

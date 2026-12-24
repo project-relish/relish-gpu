@@ -73,13 +73,20 @@ setid() {
 	printf '#define %s "%s"\n' "$2" "$3" > "$1.new"
 	if cmp -s "$1.new" "$1"; then rm -f "$1.new"; else mv -f "$1.new" "$1"; fi
 }
-IR3ID=$( { git -C "$MESA_SRC" rev-parse HEAD; cat "$B/mesa-local.diff" 2>/dev/null; cat "$here"/patches/mesa/*.patch; echo "$TARGET $BTYPE"; } | shasum -a 256 | cut -c1-32)
+#   a patch with the line "X-Relish-Cache-Id: same" leaves it as it is (it changes no compiled shader: 0028's logging)
+IR3ID=$( { git -C "$MESA_SRC" rev-parse HEAD; cat "$B/mesa-local.diff" 2>/dev/null; cat $(grep -L '^X-Relish-Cache-Id: same' "$here"/patches/mesa/*.patch); echo "$TARGET $BTYPE"; } | shasum -a 256 | cut -c1-32)
 NIRID=$( { echo "$IR3ID"; cat "$here/src/gallium/relish_gallium.c" "$here/src/gallium/relish_gallium.h"; } | shasum -a 256 | cut -c1-32)
 setid "$TREE/src/freedreno/ir3/relish_ir3_cache_id.h" RELISH_IR3_CACHE_ID "$IR3ID"
 setid "$TREE/src/gallium/targets/relish/relish_nir_cache_id.h" RELISH_NIR_CACHE_ID "$NIRID"
 echo "   shader cache ids: ir3 $IR3ID, linked NIR $NIRID"
 cp "$here"/src/freedreno/drm/darwin/*.c "$here"/src/freedreno/drm/darwin/*.h "$TREE/src/freedreno/drm/darwin/"
 cp "$here"/src/freedreno/drm/darwin/compat/*.h "$TREE/src/freedreno/drm/darwin/compat/"
+# the AIR frontend (src/compiler/air: Darwin on redwood's, MIT, ported to this Mesa; patch 0030 builds it): copied only
+# when changed, so its 19k lines are not recompiled every run
+mkdir -p "$TREE/src/compiler/air"
+for f in "$here"/src/compiler/air/*.c "$here"/src/compiler/air/*.h "$here"/src/compiler/air/meson.build; do
+	cmp -s "$f" "$TREE/src/compiler/air/$(basename "$f")" || cp "$f" "$TREE/src/compiler/air/"
+done
 cp "$here/tools/m2test.c" "$here/tools/m3run.c" "$here/tools/m4/galliumbench.c" "$here/tools/relish_renderonly.c" "$TREE/src/gallium/targets/relish/"
 cp "$here/src/gallium/relish_gallium.c" "$here/src/gallium/relish_gallium.h" "$here/tools/m4/relish_metalbench.c" \
 	"$here/tools/m4/relish_surface.c" "$here/tools/m5/relish_pac.c" "$TREE/src/gallium/targets/relish/"

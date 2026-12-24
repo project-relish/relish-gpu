@@ -1,0 +1,18 @@
+relish-gpu: the BO cache matches a cached BO whatever its buffer/image hint; no compiled shader changes.
+X-Relish-Cache-Id: same
+
+diff -ru a/src/freedreno/drm/freedreno_bo_cache.c b/src/freedreno/drm/freedreno_bo_cache.c
+--- a/src/freedreno/drm/freedreno_bo_cache.c	2026-12-20 23:59:06.638005176 +0000
++++ b/src/freedreno/drm/freedreno_bo_cache.c	2026-12-20 23:59:06.650005176 +0000
+@@ -234,7 +234,10 @@
+          p_atomic_inc(&fd_bo_cache_stat[1]);
+          return NULL;
+       }
+-      if (entry->alloc_flags == flags) {
++      /* relish-gpu: the hints (_FD_BO_HINTS: buffer or image) do not change what a BO can do, so a cached one of the
++       * other hint serves too: 123-596 misses per 10 s in backboardd were BOs of the right size and another hint, each
++       * a kernel BoAlloc (frametimes "missed flags", bocache336.txt) */
++      if ((entry->alloc_flags & ~_FD_BO_HINTS) == (flags & ~_FD_BO_HINTS)) {
+          bo = entry;
+          bo_remove_from_bucket(bucket, bo);
+          break;

@@ -1,0 +1,16 @@
+relish-gpu: BO cache counters only; no compiled shader changes.
+X-Relish-Cache-Id: same
+
+diff -ru a/src/freedreno/drm/freedreno_priv.h b/src/freedreno/drm/freedreno_priv.h
+--- a/src/freedreno/drm/freedreno_priv.h	2026-12-20 23:53:07.857005005 +0000
++++ b/src/freedreno/drm/freedreno_priv.h	2026-12-20 23:53:07.869005005 +0000
+@@ -300,6 +300,9 @@
+ struct fd_bo *fd_bo_cache_alloc(struct fd_bo_cache *cache, uint32_t *size,
+                                 uint32_t flags);
+ int fd_bo_cache_free(struct fd_bo_cache *cache, struct fd_bo *bo);
++/* relish-gpu: the BO cache's counters (patch 0031: freedreno_bo_cache.c, set in freedreno_bo.c too) */
++extern uint64_t fd_bo_cache_stat[10];
++void fd_bo_cache_stats_take(uint64_t out[10]);
+ 
+ /* for where @fence_lock is already held: */
+ void fd_pipe_del_locked(struct fd_pipe *pipe);

@@ -1,0 +1,24 @@
+relish-gpu: the BO cache also serves an ask from the next bucket up; no compiled shader changes.
+X-Relish-Cache-Id: same
+
+diff -ru a/src/freedreno/drm/freedreno_bo_cache.c b/src/freedreno/drm/freedreno_bo_cache.c
+--- a/src/freedreno/drm/freedreno_bo_cache.c	2026-12-21 01:25:59.642007662 +0000
++++ b/src/freedreno/drm/freedreno_bo_cache.c	2026-12-21 01:25:59.655007662 +0000
+@@ -287,6 +287,17 @@
+       *size = bucket->size;
+       simple_mtx_lock(&cache->lock);
+       bo = find_in_bucket(bucket, flags);
++      /* relish-gpu (0038): the next bucket up too (at most a third more memory than asked): Core Animation's
++       * transient textures change size every frame of an animation, so the exact bucket was often empty while the
++       * next one held an idle BO; each such miss was a kernel BoAlloc on its thread under relish's driver lock
++       * (darwin_bo_new ~200 of backboardd's samples, prof346-switcher.txt). The "missed" count then counts both. */
++      if (!bo && bucket + 1 < &cache->cache_bucket[cache->num_buckets]) {
++         bo = find_in_bucket(bucket + 1, flags);
++         if (bo) {
++            bucket = bucket + 1;
++            *size = bucket->size;
++         }
++      }
+       simple_mtx_unlock(&cache->lock);
+       if (bo) {
+          VG_BO_OBTAIN(bo);

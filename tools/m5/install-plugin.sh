@@ -23,6 +23,7 @@ rm -rf "$T"
 stamp=$(date +%Y%m%d-%H%M%S)
 ssh -t $H guacmac "sudo sh -c 'set -e; E=/System/Library/Extensions; \
 	touch \$E/.relish-write-test && rm \$E/.relish-write-test; \
+	find /var/local -maxdepth 1 -name \"NativeAdrenoMetal.bundle.before-*\" -exec rm -rf {} + ; \
 	if [ -d \$E/NativeAdrenoMetal.bundle ]; then mv \$E/NativeAdrenoMetal.bundle /var/local/NativeAdrenoMetal.bundle.before-relish-$stamp; fi; \
 	tar -C \$E -xf /tmp/relish-plugin.tar; rm /tmp/relish-plugin.tar; \
 	chown -R 0:0 \$E/NativeAdrenoMetal.bundle; \

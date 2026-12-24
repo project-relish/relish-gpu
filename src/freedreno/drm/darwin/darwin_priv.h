@@ -65,6 +65,13 @@ struct darwin_bo {
 FD_DEFINE_CAST(fd_bo, darwin_bo);
 
 struct fd_device *darwin_device_new(void);
+bool darwin_stats_take(uint64_t count[32], uint64_t ns[32], uint64_t max_ns[32]);
+uint64_t darwin_thread_wait_ns(void);
+uint64_t darwin_now_ns(void);
+void darwin_flush_pending(void); /* 353 */
+uint32_t darwin_fence_near(uint64_t t_ns, int after);
+uint32_t darwin_others_between(uint64_t t0_ns, uint64_t t1_ns, uint32_t *ours);
+const char *darwin_method_name(unsigned method);
 kern_return_t darwin_call(struct fd_device *dev, uint32_t method, const void *in, size_t in_size, void *out,
                           size_t out_size);
 

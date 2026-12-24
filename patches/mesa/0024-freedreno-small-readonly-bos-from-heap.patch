@@ -1,0 +1,15 @@
+--- a/src/freedreno/drm/freedreno_bo.c
++++ b/src/freedreno/drm/freedreno_bo.c
+@@ -125,7 +125,11 @@
+ 
+    if (size < FD_BO_HEAP_BLOCK_SIZE) {
+       uint32_t alloc_flags = flags & ~_FD_BO_HINTS;
+-      if ((alloc_flags == 0) && dev->default_heap)
++      /* relish-gpu: small GPU-read-only BOs (a6xx texture/sampler descriptor sets, one or two per draw that changes
++       * textures) come from the default heap too. As kernel BOs each was a BoAlloc + BoMap now and a BoFree + unmap
++       * when the cache let it go: a third of WindowServer's command-buffer commit on the phone (sample, 2026-12-13).
++       * The heap's blocks are writable, which read-only users never notice. */
++      if (((alloc_flags == 0) || (alloc_flags == FD_BO_GPUREADONLY && size <= 64 * 1024)) && dev->default_heap)
+          bo = fd_bo_heap_alloc(dev->default_heap, size, flags);
+       else if ((flags == RING_FLAGS) && dev->ring_heap)
+          bo = fd_bo_heap_alloc(dev->ring_heap, size, flags);

@@ -52,10 +52,302 @@ static BIG: Mutex<()> = Mutex::new(());
 /// The thread holding BIG and since when (debug only): who a slow lock wait waited for.
 static BIG_HOLDER: Mutex<Option<(String, Instant)>> = Mutex::new(None);
 
+/// 332: where relish blocks, per 10 s (the frametimes replay line): (count, total us, max us, what the max was) for
+/// the driver lock (other threads; the completion thread), entries that took over 2 ms (wall, lock included; the max
+/// names the entry), command buffer waits (waitUntilCompleted), event waits, the kernel submit, commit to handlers done
+/// (how late a completion reaches the app), and the completion handlers themselves (the app's code)
+// 341: "lock" split by thread: the frontend's encode thread (native-metal-encode: the runtime half of Core Animation's
+// encoding, eager replay and commit), the completion thread, and the rest (Core Animation's own thread: texture and
+// pipeline creation, heap calls)
+const WAIT_NAMES: [&str; 9] = [
+    "lock (encode/replay thread)",
+    "lock (completion)",
+    "slow entries",
+    "cb waits",
+    "event waits",
+    "submit",
+    "commit to handlers done",
+    "handlers",
+    "lock (other threads)",
+];
+static WAITS: Mutex<[(u64, u64, u64, &'static str); 9]> = Mutex::new([(0, 0, 0, ""); 9]);
+
+/// 341: which thread this is, for the lock's waits: 0 the frontend's encode thread, 1 the completion thread, 8 any
+/// other (read once per thread from its pthread name)
+fn thread_kind() -> usize {
+    thread_local! { static KIND: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) }; }
+    KIND.with(|k| {
+        if k.get() == usize::MAX {
+            extern "C" {
+                fn pthread_self() -> usize;
+                fn pthread_getname_np(thread: usize, name: *mut c_char, len: usize) -> i32;
+            }
+            let mut buf = [0 as c_char; 64];
+            let ok = unsafe { pthread_getname_np(pthread_self(), buf.as_mut_ptr(), buf.len()) } == 0;
+            let name = if ok { unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned() } else { String::new() };
+            k.set(match name.as_str() {
+                "native-metal-encode" | "relish-nmb-replay" => 0,
+                "relish-nmb-completion" => 1,
+                _ => 8,
+            });
+        }
+        k.get()
+    })
+}
+
+/// 341: how long each entry held the driver lock, these 10 s (name, count, total us, longest us): what the waits above
+/// waited behind
+static HOLDS: Mutex<Vec<(&'static str, u64, u64, u64)>> = Mutex::new(Vec::new());
+
+/// 342: every 8th entry of a thread is timed (each clock read is a kernel trap on the phone), counted 8 times
+const HOLD_SAMPLE: u64 = 8;
+
+fn hold_sampled() -> bool {
+    thread_local! { static N: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+    N.with(|n| {
+        let v = n.get().wrapping_add(1);
+        n.set(v);
+        v % HOLD_SAMPLE == 0
+    })
+}
+
+fn hold_stat(what: &'static str, since: Instant) {
+    let us = since.elapsed().as_micros() as u64 * HOLD_SAMPLE;
+    let mut h = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+    match h.iter_mut().find(|e| std::ptr::eq(e.0, what)) {
+        Some(e) => {
+            e.1 += HOLD_SAMPLE;
+            e.2 += us;
+            e.3 = e.3.max(us / HOLD_SAMPLE);
+        }
+        None => h.push((what, HOLD_SAMPLE, us, us / HOLD_SAMPLE)),
+    }
+}
+
+/// the lock holders of these 10 s, the longest in total first (8 of them), then zeroed
+fn hold_summary() -> String {
+    let mut h = std::mem::take(&mut *HOLDS.lock().unwrap_or_else(|e| e.into_inner()));
+    let total: u64 = h.iter().map(|e| e.2).sum();
+    h.sort_by(|a, b| b.2.cmp(&a.2));
+    let parts: Vec<String> = h
+        .iter()
+        .take(8)
+        .map(|e| {
+            let n = e.0.trim_start_matches("relish_metal::nmb::").trim_end_matches("::{{closure}}");
+            format!("{n} {} {:.0} ms max {:.1}", e.1, e.2 as f64 / 1000.0, e.3 as f64 / 1000.0)
+        })
+        .collect();
+    let spun = SPUN.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let y = std::mem::take(&mut *YIELDS.lock().unwrap_or_else(|e| e.into_inner()));
+    format!(
+        "; lock held ~{:.0} ms (every 8th entry timed): {}; lock taken in the spin {spun}; replay yields {}",
+        total as f64 / 1000.0,
+        parts.join(", "),
+        y.0
+    )
+}
+/// 332: each wait over 5 ms, when it ended (the last 64): what a long frame gap overlapped
+static LONG_WAITS: Mutex<Vec<(Instant, f64, &'static str)>> = Mutex::new(Vec::new());
+
+fn wait_stat(i: usize, t0: Instant, what: &'static str) {
+    let us = t0.elapsed().as_micros() as u64;
+    {
+        let mut w = WAITS.lock().unwrap_or_else(|e| e.into_inner());
+        let e = &mut w[i];
+        e.0 += 1;
+        e.1 += us;
+        if us > e.2 {
+            e.2 = us;
+            e.3 = what;
+        }
+    }
+    if us > 5000 && i != 6 {
+        let mut l = LONG_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+        if l.len() >= 64 {
+            l.remove(0);
+        }
+        l.push((Instant::now(), us as f64 / 1000.0, if what.is_empty() { WAIT_NAMES[i] } else { what }));
+    }
+}
+
+/// wait_stat when dropped (a wait with several returns)
+struct Timed(usize, Instant, &'static str);
+
+impl Drop for Timed {
+    fn drop(&mut self) {
+        wait_stat(self.0, self.1, self.2);
+    }
+}
+
+/// the waits of these 10 s, for the frametimes replay line, then zeroed
+fn wait_summary() -> String {
+    let w = std::mem::take(&mut *WAITS.lock().unwrap_or_else(|e| e.into_inner()));
+    let parts: Vec<String> = WAIT_NAMES
+        .iter()
+        .zip(w.iter())
+        .filter(|(_, e)| e.0 > 0)
+        .map(|(n, e)| {
+            let what = if e.3.is_empty() { String::new() } else { format!(" {}", e.3.trim_start_matches("relish_metal::nmb::").trim_end_matches("::{{closure}}")) };
+            format!("{n} {} {:.0} ms max {:.1}{what}", e.0, e.1 as f64 / 1000.0, e.2 as f64 / 1000.0)
+        })
+        .collect();
+    format!("; waits: {}", parts.join(", "))
+}
+
+/// 332: a frame gap over 50 ms: the waits over 5 ms that ended within it (first 30 per process)
+fn note_long_gap(gap_ms: f64, start: Instant) {
+    static TOLD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 30 {
+        return;
+    }
+    let from = start.checked_sub(std::time::Duration::from_secs_f64(gap_ms / 1000.0)).unwrap_or(start);
+    // 336: other processes' GPU submits during the gap (the kernel's fences are one sequence for every process)
+    let others = {
+        let now = unsafe { crate::ffi::darwin_now_ns() };
+        let end = now.saturating_sub(start.elapsed().as_nanos() as u64);
+        let begin = end.saturating_sub((gap_ms * 1e6) as u64);
+        let mut ours = 0u32;
+        let n = unsafe { crate::ffi::darwin_others_between(begin, end, &mut ours) };
+        if n == u32::MAX { "other processes' submits: not known".to_string() } else { format!("other processes' submits {n}, this one's {ours}") }
+    };
+    let l = LONG_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+    let during: Vec<String> = l
+        .iter()
+        .filter(|(end, _, _)| *end >= from && *end <= start)
+        .map(|(_, ms, what)| format!("{} {ms:.0} ms", what.trim_start_matches("relish_metal::nmb::").trim_end_matches("::{{closure}}")))
+        .collect();
+    drop(l);
+    note(&format!(
+        "frame gap {gap_ms:.0} ms: {}; {others}",
+        if during.is_empty() { "no relish wait over 5 ms ended in it (the app or Core Animation was elsewhere)".to_string() } else { during.join(", ") }
+    ));
+}
+
+/// 342: the lock tried in a short spin (~10-20 us, no clock read: a clock read traps into the kernel on the phone)
+/// before the thread sleeps on it: a holder's entry is usually shorter than a sleep and wake (the lock's waits in 341:
+/// 7,000 per 10 s on Core Animation's thread, 0.17 ms on average). /var/local/relish-nmb-lock-spin-off: no spin.
+fn try_spin() -> Option<MutexGuard<'static, ()>> {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    let spins = if *OFF.get_or_init(|| std::path::Path::new("/var/local/relish-nmb-lock-spin-off").exists()) { 0 } else { 256 };
+    for _ in 0..spins {
+        for _ in 0..16 {
+            std::hint::spin_loop();
+        }
+        match BIG.try_lock() {
+            Ok(g) => {
+                SPUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Some(g);
+            }
+            Err(std::sync::TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+    }
+    None
+}
+static SPUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 342: the replay's yield (replay_yield): while set, the lock is lent to the polite entries (texture creation on Core
+/// Animation's thread) in the middle of an encoder's replay; any other entry that gets the lock then gives it back and
+/// waits until the replay has it again (nothing else may use the gallium context mid-pass).
+static YIELDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// polite entries waiting for the lock
+static POLITE_WAIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// yields these 10 s: count, us the replay was off the lock
+static YIELDS: Mutex<(u64, u64)> = Mutex::new((0, 0));
+
+thread_local! {
+    /// the driver lock as an entry holds it (entry_impl), so replay_yield can lend it out
+    static HELD: std::cell::RefCell<Option<MutexGuard<'static, ()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// 344: the lock's condition for the yield: the replay sleeps on it while it has lent the lock out, and an impolite
+/// holder sleeps on it until the replay has the lock back (343 spun on sched_yield in both places: ~930 of 16,638
+/// samples in prof343-switcher.txt, a third of them on Core Animation's thread in texture releases)
+static YIELD_CV: std::sync::Condvar = std::sync::Condvar::new();
+/// 365: a replay is asleep on YIELD_CV (changed and read under the lock). Every texture Core Animation made during a
+/// yield woke the replay with a kernel call from Core Animation's own thread (__psynch_cvbroad, 13% of its samples in late
+/// frames, hitch 1224-071450): the replay now watches for the waiter a moment first, and only a sleeping one is woken.
+static REPLAY_ASLEEP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// an impolite holder: keep off while a replay has lent the lock out (sleeping on YIELD_CV, which gives the lock up)
+fn unyielded(mut g: MutexGuard<'static, ()>) -> MutexGuard<'static, ()> {
+    while YIELDED.load(std::sync::atomic::Ordering::Acquire) {
+        g = YIELD_CV.wait(g).unwrap_or_else(|e| e.into_inner());
+    }
+    g
+}
+
+/// 342: the lock for a polite entry (one touching only relish's objects and the gallium screen, never the context):
+/// it may take the lock while a replay has yielded it
+fn big_polite() -> MutexGuard<'static, ()> {
+    if let Ok(g) = BIG.try_lock() {
+        return g;
+    }
+    POLITE_WAIT.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    let t = Instant::now();
+    let g = try_spin().unwrap_or_else(|| BIG.lock().unwrap_or_else(|e| e.into_inner()));
+    POLITE_WAIT.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    wait_stat(thread_kind(), t, "");
+    g
+}
+
+/// 342: called between the commands of an encoder's replay (under an entry): when a polite entry waits for the lock,
+/// it is lent to it and taken back. In 341 Core Animation's thread waited 0.7-1.2 s per 10 s for the lock, behind the
+/// encode thread's encoder ends (2.0-2.6 s of lock per 10 s), nearly all of it in texture creation from its heaps.
+/// /var/local/relish-nmb-no-replay-yield: no yield.
+pub(crate) fn replay_yield() {
+    if POLITE_WAIT.load(std::sync::atomic::Ordering::Relaxed) == 0 || runtime_flag("no-replay-yield") {
+        return;
+    }
+    let Some(mut g) = HELD.with(|h| h.borrow_mut().take()) else { return };
+    YIELDED.store(true, std::sync::atomic::Ordering::Release);
+    // 344: asleep on YIELD_CV (the lock given up meanwhile) until the polite waiters have had it -- each one notifies
+    // when its entry ends. 347: no timeout (its clock reads, kernel traps here, were ~1% of backboardd's samples with
+    // the entry clocks, prof346-switcher.txt): every waiter counted in POLITE_WAIT gets the lock once it is given up
+    // and notifies at its end while YIELDED is still set, so a wait always ends; at most 8 waits a yield.
+    // 365: first without sleeping: the lock let go, the waiters (spinning on it, or being woken) watched for up to ~60 us
+    // until each has had it, then the lock taken back behind the last one.
+    // /var/local/relish-nmb-yield-sleep: asleep at once, as before.
+    if !runtime_flag("yield-sleep") {
+        drop(g);
+        for _ in 0..1024 {
+            if POLITE_WAIT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                break;
+            }
+            for _ in 0..16 {
+                std::hint::spin_loop();
+            }
+        }
+        g = try_spin().unwrap_or_else(|| BIG.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+    let mut n = 0;
+    while POLITE_WAIT.load(std::sync::atomic::Ordering::Acquire) > 0 && n < 8 {
+        REPLAY_ASLEEP.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        g = YIELD_CV.wait(g).unwrap_or_else(|e| e.into_inner());
+        REPLAY_ASLEEP.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        n += 1;
+    }
+    YIELDED.store(false, std::sync::atomic::Ordering::Release);
+    // the impolite holders asleep in unyielded: the lock is the replay's again
+    YIELD_CV.notify_all();
+    HELD.with(|h| *h.borrow_mut() = Some(g));
+    YIELDS.lock().unwrap_or_else(|e| e.into_inner()).0 += 1;
+}
+
 /// The driver lock. With debug on, a wait over 50 ms is noted with the thread that held it.
 fn big() -> MutexGuard<'static, ()> {
     if !debug() {
-        return BIG.lock().unwrap_or_else(|e| e.into_inner());
+        let g = match BIG.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let t = Instant::now();
+                let g = try_spin().unwrap_or_else(|| BIG.lock().unwrap_or_else(|e| e.into_inner()));
+                wait_stat(thread_kind(), t, "");
+                g
+            }
+        };
+        return unyielded(g);
     }
     let t = Instant::now();
     let g = match BIG.try_lock() {
@@ -73,6 +365,7 @@ fn big() -> MutexGuard<'static, ()> {
             g
         }
     };
+    let g = unyielded(g);
     *BIG_HOLDER.lock().unwrap_or_else(|e| e.into_inner()) =
         Some((std::thread::current().name().unwrap_or("?").to_string(), Instant::now()));
     g
@@ -87,7 +380,8 @@ pub(crate) fn runtime_flag(name: &'static str) -> bool {
     static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let look = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 64 == 0;
     let mut flags = FLAGS.lock().unwrap_or_else(|e| e.into_inner());
-    let i = match flags.iter().position(|f| f.0 == name) {
+    // 354: the same &'static str is passed every time: its address first, the string only if that misses
+    let i = match flags.iter().position(|f| std::ptr::eq(f.0, name)).or_else(|| flags.iter().position(|f| f.0 == name)) {
         Some(i) => i,
         None => {
             let on = std::path::Path::new(&format!("/var/local/relish-nmb-{name}")).exists();
@@ -142,6 +436,11 @@ pub(crate) fn sysmem_where() -> Option<String> {
 
 /// Every render pipeline's "vertex / fragment" function names, by pipeline id (skip_draw).
 static RENDER_NAMES: Mutex<Option<HashMap<u64, String>>> = Mutex::new(None);
+
+/// A render pipeline's "vertex / fragment" function names (shader statistics label), if known.
+pub(crate) fn render_name(id: u64) -> Option<String> {
+    RENDER_NAMES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&id).cloned())
+}
 
 /// /var/local/relish-nmb-skip-draws (a diagnostic): draws whose pipeline's "vertex / fragment" names contain any line of
 /// the file are not drawn, so what each pipeline puts on screen shows by its absence. Read at most once a second (no
@@ -297,10 +596,46 @@ pub(crate) fn note_refusal(reason: &str) {
     }
 }
 
-fn entry<T>(fail: T, f: impl FnOnce() -> Result<T>) -> T {
+fn entry<T, F: FnOnce() -> Result<T>>(fail: T, f: F) -> T {
+    entry_impl(fail, f, false)
+}
+
+/// 342: an entry that may run while a replay has lent the lock out (big_polite, replay_yield): it touches only
+/// relish's objects and the gallium screen (texture creation, a heap's parking lists), never the gallium context
+fn entry_polite<T, F: FnOnce() -> Result<T>>(fail: T, f: F) -> T {
+    entry_impl(fail, f, true)
+}
+
+fn entry_impl<T, F: FnOnce() -> Result<T>>(fail: T, f: F, polite: bool) -> T {
+    // 343: the encoder setters (78,000 nmb_encoder_set_buffer per 10 s alone, pull342.txt) are not timed: two clock
+    // reads an entry, each a kernel trap on the phone; their lock waits are still counted (big)
+    // 345: and of the rest every 4th a thread makes (clock reads were still ~1% of backboardd's samples in
+    // prof344-switcher.txt): the slow-entry counts are of that sample
+    let timed = !std::any::type_name::<F>().contains("_set_") && {
+        thread_local! { static N: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+        N.with(|n| {
+            let v = n.get().wrapping_add(1);
+            n.set(v);
+            v % 4 == 0
+        })
+    };
+    let t0 = if timed { Some(Instant::now()) } else { None };
+    let w0 = unsafe { crate::ffi::darwin_thread_wait_ns() };
+    // 335: this thread's CPU time, for the two entries that do the replay: a slow one then says whether it ran or was
+    // off the CPU. 339: only under /var/local/relish-nmb-entry-cpu: the thread-time read is a kernel call, twice per
+    // encoder end and commit under the driver lock, ~3% of backboardd's samples (prof338-switcher.txt)
+    static ENTRY_CPU: OnceLock<bool> = OnceLock::new();
+    let cpu_timed = *ENTRY_CPU.get_or_init(|| std::path::Path::new("/var/local/relish-nmb-entry-cpu").exists()) && {
+        let n = std::any::type_name::<F>();
+        n.contains("nmb_encoder_end") || n.contains("nmb_command_buffer_commit")
+    };
+    const CLOCK_THREAD_CPUTIME_ID: u32 = 16;
+    let c0 = if cpu_timed { unsafe { crate::ffi::clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) } } else { 0 };
     let out = {
-        let _g = big();
-        match catch_unwind(AssertUnwindSafe(f)) {
+        let g = if polite { big_polite() } else { big() };
+        HELD.with(|h| *h.borrow_mut() = Some(g));
+        let held = hold_sampled().then(Instant::now);
+        let v = match catch_unwind(AssertUnwindSafe(f)) {
             Ok(Ok(v)) => v,
             Ok(Err(e)) => {
                 if debug() {
@@ -318,9 +653,41 @@ fn entry<T>(fail: T, f: impl FnOnce() -> Result<T>) -> T {
                 set_error(what);
                 fail
             }
+        };
+        if let Some(held) = held {
+            hold_stat(std::any::type_name::<F>(), held);
         }
+        // 344: a polite entry that ran while a replay had lent the lock: wake the replay (replay_yield). 365: only one that
+        // sleeps (read before the lock goes: a replay that comes to the wait after this one no longer counts this waiter)
+        let wake = polite && REPLAY_ASLEEP.load(std::sync::atomic::Ordering::Acquire) != 0;
+        drop(HELD.with(|h| h.borrow_mut().take()));
+        if wake {
+            YIELD_CV.notify_all();
+        }
+        v
     };
     run_later();
+    let Some(t0) = t0 else { return out };
+    let us = t0.elapsed().as_micros();
+    if us > 2000 {
+        wait_stat(2, t0, std::any::type_name::<F>());
+    }
+    // 334: an entry over 20 ms (the first 60 a process): how much of it was kernel fence waits on this thread (the
+    // rest: the lock, running, or not scheduled). nmb_encoder_end held the lock for up to 86 ms in 333 (waits333.txt)
+    if us > 20000 {
+        static TOLD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 60 {
+            let fence = unsafe { crate::ffi::darwin_thread_wait_ns() }.saturating_sub(w0) as f64 / 1e6;
+            let name = std::any::type_name::<F>().trim_start_matches("relish_metal::nmb::").trim_end_matches("::{{closure}}");
+            let ran = if cpu_timed {
+                let c = unsafe { crate::ffi::clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) }.saturating_sub(c0) as f64 / 1e6;
+                format!(", on the CPU {c:.1} ms")
+            } else {
+                String::new()
+            };
+            note(&format!("slow entry {name} {:.1} ms: kernel fence waits {fence:.1} ms{ran}", us as f64 / 1000.0));
+        }
+    }
     out
 }
 
@@ -465,6 +832,8 @@ enum RenderCmd {
     DrawIndexedIndirect(PrimitiveType, IndexType, Buffer, u64, Buffer, u64),
     /// setDepthClipMode: clamp (true) or clip
     DepthClamp(bool),
+    /// setDepthBias:slopeScale:clamp:
+    DepthBias(f32, f32, f32),
 }
 
 enum BlitCmd {
@@ -500,6 +869,29 @@ pub struct NmbCommandBuffer {
     /// encodeSignalEvent:value: (set once the GPU is done) and encodeWaitForEvent:value: (the work starts after)
     signals: Vec<(Arc<EventInner>, u64)>,
     waits: Vec<(Arc<EventInner>, u64)>,
+    /// eager replay (2026-12-19): the gallium command buffer the encoders ended so far were already replayed into, as
+    /// each ended, and what they named; commit replays only the rest. See eager_replay.
+    eager: Option<(CommandBuffer, Vec<Recorded>)>,
+    /// an encoder could not be replayed early: this one and every later one wait for commit (the order is kept)
+    eager_stopped: bool,
+    /// the imported ranges eager replay already cache-flushed for this command buffer: once each, as the commit flush
+    /// did (relish 299 flushed a surface again for every encoder that used it)
+    /// (range, used only as an attachment then): a range first seen as an attachment and later used another way is
+    /// passed to the commit flush again, which drops it from the clean set as at commit
+    eager_flushed: Vec<((usize, u64), bool)>,
+    /// 341: imported_ranges of the encoders replayed early, merged as each went (launch's completion ranges)
+    eager_imp: Option<Imported>,
+    /// 340: this command buffer's id on the replay thread (its early encoders' state lives there, ReplayJob)
+    replay_id: u64,
+}
+
+/// 340: a command buffer released without a commit: the replay thread forgets what it replayed of it
+impl Drop for NmbCommandBuffer {
+    fn drop(&mut self) {
+        if !self.committed && replay_thread_on() {
+            replay_send(ReplayJob::Forget(self.replay_id));
+        }
+    }
 }
 
 pub struct NmbEncoder {
@@ -519,6 +911,8 @@ enum EncKind {
 
 struct InFlight {
     words: Option<(usize, usize)>,
+    /// 346: its work already went to the kernel in launch (the submit thread has nothing to flush)
+    presubmitted: bool,
     /// the replayed command buffer and what it named: dropped under the lock once the GPU is done
     cb: Locked<(CommandBuffer, Vec<Recorded>)>,
     shared: Arc<CbShared>,
@@ -527,8 +921,9 @@ struct InFlight {
     ranges: Vec<(usize, u64)>,
     /// the part of it used only as render attachments (clean after the completion flush: ATTACHMENTS_CLEAN)
     attachment_only: Vec<(usize, u64)>,
-    /// /var/local/relish-nmb-frametimes: when commit began and when the replay was submitted (FrameTimes)
-    frame: Option<(Instant, Instant)>,
+    /// /var/local/relish-nmb-frametimes: when commit began, when the replay was submitted, and the CPU time the
+    /// committing thread actually ran in between (ns; the rest it was blocked or waiting for a core) (FrameTimes)
+    frame: Option<(Instant, Instant, u64)>,
     /// when commit began and when its replay ended (RELISH_NMB_TIMING; None without it: a clock read is a kernel call)
     times: Option<(Instant, Instant)>,
     /// events the command buffer signals when the GPU is done
@@ -553,17 +948,24 @@ struct InFlight {
 struct FrameTimes {
     since: Option<Instant>,
     last_start: Option<Instant>,
-    /// (gap ms, cpu ms, gpu ms) of each command buffer
-    rows: Vec<(f64, f64, f64)>,
+    /// (gap ms, cpu ms, gpu ms, ran ms) of each command buffer
+    rows: Vec<(f64, f64, f64, f64)>,
 }
 static FRAME_TIMES: Mutex<FrameTimes> = Mutex::new(FrameTimes { since: None, last_start: None, rows: Vec::new() });
 
-fn frame_times_record(start: Instant, submitted: Instant, done: Instant) {
+fn thread_cpu_ns() -> u64 {
+    unsafe { crate::ffi::clock_gettime_nsec_np(16) }
+}
+
+fn frame_times_record(start: Instant, submitted: Instant, done: Instant, run_ns: u64) {
     let ms = |a: Instant, b: Instant| b.saturating_duration_since(a).as_secs_f64() * 1000.0;
     let mut f = FRAME_TIMES.lock().unwrap_or_else(|e| e.into_inner());
     let gap = f.last_start.map_or(0.0, |l| ms(l, start));
+    if gap > 50.0 && gap <= 250.0 {
+        note_long_gap(gap, start);
+    }
     f.last_start = Some(f.last_start.map_or(start, |l| l.max(start)));
-    f.rows.push((if gap > 250.0 { 0.0 } else { gap }, ms(start, submitted), ms(submitted, done)));
+    f.rows.push((if gap > 250.0 { 0.0 } else { gap }, ms(start, submitted), ms(submitted, done), run_ns as f64 / 1e6));
     let since = *f.since.get_or_insert(done);
     if done.saturating_duration_since(since).as_secs() < 10 {
         return;
@@ -581,13 +983,15 @@ fn frame_times_record(start: Instant, submitted: Instant, done: Instant) {
     let gaps: Vec<f64> = rows.iter().map(|r| r.0).filter(|g| *g > 0.0).collect();
     let cpu: Vec<f64> = rows.iter().map(|r| r.1).collect();
     let gpu: Vec<f64> = rows.iter().map(|r| r.2).collect();
+    let ran: Vec<f64> = rows.iter().map(|r| r.3).collect();
     let over = |t: f64| gaps.iter().filter(|g| **g > t).count();
     let mut worst = rows.clone();
     worst.sort_by(|a, b| b.0.total_cmp(&a.0));
     let worst: Vec<String> = worst.iter().take(5).map(|r| format!("{:.0}/{:.1}/{:.1}", r.0, r.1, r.2)).collect();
     note(&format!(
         "frametimes 10 s: {} command buffers, frame gaps {} (over 12 ms {}, 25 ms {}, 50 ms {}; median {:.1}); cpu median \
-         {:.1} p95 {:.1} max {:.1} ms; gpu median {:.1} p95 {:.1} max {:.1} ms; worst gap/cpu/gpu {}",
+         {:.1} p95 {:.1} max {:.1} ms (of it running: median {:.1} p95 {:.1} ms); gpu median {:.1} p95 {:.1} max {:.1} ms; \
+         worst gap/cpu/gpu {}",
         rows.len(),
         gaps.len(),
         over(12.0),
@@ -597,11 +1001,69 @@ fn frame_times_record(start: Instant, submitted: Instant, done: Instant) {
         pct(cpu.clone(), 0.5),
         pct(cpu.clone(), 0.95),
         pct(cpu, 1.0),
+        pct(ran.clone(), 0.5),
+        pct(ran, 0.95),
         pct(gpu.clone(), 0.5),
         pct(gpu.clone(), 0.95),
         pct(gpu, 1.0),
         worst.join(" ")
     ));
+    // the kernel calls of these 10 s (all threads): count, total and longest wall time per method
+    let (mut c, mut n, mut m) = ([0u64; 32], [0u64; 32], [0u64; 32]);
+    if unsafe { crate::ffi::darwin_stats_take(c.as_mut_ptr(), n.as_mut_ptr(), m.as_mut_ptr()) } {
+        let mut parts = Vec::new();
+        for i in 0..32 {
+            if c[i] > 0 {
+                let name = unsafe { std::ffi::CStr::from_ptr(crate::ffi::darwin_method_name(i as u32)) }.to_string_lossy();
+                parts.push(format!(
+                    "{name} {} calls {:.1} ms (avg {:.0} us, max {:.1} ms)",
+                    c[i],
+                    n[i] as f64 / 1e6,
+                    n[i] as f64 / 1e3 / c[i] as f64,
+                    m[i] as f64 / 1e6
+                ));
+            }
+        }
+        let eager = EAGER_ENCODERS.swap(0, std::sync::atomic::Ordering::Relaxed);
+        let eager_ms = EAGER_US.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0;
+        let culled = CULLED.swap(0, std::sync::atomic::Ordering::Relaxed);
+        note(&format!(
+            "frametimes kernel calls 10 s: {}; encoders replayed early {eager} in {eager_ms:.0} ms; draws culled {culled}",
+            parts.join("; ")
+        ));
+        // where the replay's time went these 10 s (all command buffers, eager encoders included), ms
+        {
+            static LAST: Mutex<([f64; 8], [f64; crate::render::NDP])> = Mutex::new(([0.0; 8], [0.0; crate::render::NDP]));
+            let p = *PHASES.lock().unwrap_or_else(|e| e.into_inner());
+            let d = *crate::render::DRAW_PHASES.lock().unwrap_or_else(|e| e.into_inner());
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            let fmt = |names: &[&str], now: &[f64], before: &[f64]| -> String {
+                names.iter().zip(now.iter().zip(before.iter())).map(|(n, (a, b))| format!("{n} {:.0}", (a - b) / 1000.0)).collect::<Vec<_>>().join(", ")
+            };
+            let cull_ms = CULL_US.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0;
+            note(&format!(
+                "frametimes replay 10 s (ms): {}; draws: {}; cull analysis {cull_ms:.0}{}",
+                fmt(&PHASE_NAMES, &p[..], &last.0[..]),
+                fmt(&crate::render::DRAW_PHASE_NAMES, &d[..], &last.1[..]),
+                flush_pipe_summary()
+            ));
+            *last = (p, d);
+        }
+        if let Some(st) = CULL_STATS.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let mut why: Vec<(&&str, &u64)> = st.why.iter().collect();
+            why.sort_by(|a, b| b.1.cmp(a.1));
+            let why: Vec<String> = why.iter().map(|(k, v)| format!("{k} {v}")).collect();
+            note(&format!(
+                "frametimes cull 10 s: draws {} victims {} quad boxes {} rectangles {} covers {} culled {culled}; no box: {}",
+                st.draws,
+                st.victims,
+                st.boxes,
+                st.rects,
+                st.covers,
+                why.join(", ")
+            ));
+        }
+    }
 }
 
 /// frametimes: a commit whose CPU part (commit to submit) took over 30 ms, and where its time went: before the replay
@@ -621,7 +1083,7 @@ fn slow_commit_note(
     encoders: usize,
     draws: usize,
     p0: [f64; 8],
-    d0: [f64; 8],
+    d0: [f64; crate::render::NDP],
     s0: [u64; 6],
 ) {
     let total = start.elapsed().as_secs_f64() * 1000.0;
@@ -631,7 +1093,7 @@ fn slow_commit_note(
     let pre = t_replay.saturating_duration_since(start).as_secs_f64() * 1000.0;
     let p1 = *PHASES.lock().unwrap_or_else(|e| e.into_inner());
     let d1 = *crate::render::DRAW_PHASES.lock().unwrap_or_else(|e| e.into_inner());
-    let list = |names: &[&str; 8], a: [f64; 8], b: [f64; 8]| -> String {
+    let list = |names: &[&str], a: &[f64], b: &[f64]| -> String {
         let v: Vec<String> = names
             .iter()
             .zip(a.iter().zip(b.iter()))
@@ -650,8 +1112,8 @@ fn slow_commit_note(
         "frametimes slow commit {total:.1} ms ({encoders} encoders, {draws} render commands): before replay {pre:.1}; replay: {}; \
          draws: {}; compiles: {}; NIR cache {} hits {} stored; ir3 {} variants ({} from disk), {:.1} ms compiling, draws \
          waited {:.1} ms",
-        list(&PHASE_NAMES, p0, p1),
-        list(&crate::render::DRAW_PHASE_NAMES, d0, d1),
+        list(&PHASE_NAMES, &p0, &p1),
+        list(&crate::render::DRAW_PHASE_NAMES, &d0, &d1),
         if comp.is_empty() { "none".into() } else { comp.join(", ") },
         ds[0],
         ds[1],
@@ -719,7 +1181,7 @@ fn timing_note(steps: [f64; 6]) {
         let parts: Vec<String> =
             crate::render::DRAW_PHASE_NAMES.iter().zip(d.iter()).map(|(name, v)| format!("{name} {:.1}", v / n)).collect();
         eprintln!("relish-nmb timing (us, average of 200): draws = {}", parts.join(", "));
-        *d = [0.0; 8];
+        *d = [0.0; crate::render::NDP];
         *t = ([0.0; 6], 0, Some(Instant::now()));
     }
 }
@@ -738,11 +1200,13 @@ fn submitter() -> &'static Mutex<std::sync::mpsc::Sender<InFlight>> {
             .name("relish-nmb-submit".into())
             .spawn(move || {
                 for job in rx {
-                    if let Some(w) = job.words {
+                    if let (Some(w), false) = (job.words, job.presubmitted) {
                         if !runtime_flag("lazy-submit") {
                             // timeout 1 ns: freedreno's held submits up to this fence go to the kernel, then one poll.
                             // Not 0: fd_pipe_wait_timeout returns at once for 0 without flushing anything.
+                            let t = Instant::now();
                             let _ = fence_wait_detached(w, 1);
+                            wait_stat(5, t, "");
                         }
                     }
                     if completer().lock().unwrap_or_else(|e| e.into_inner()).send(job).is_err() {
@@ -762,6 +1226,20 @@ fn completer() -> &'static Mutex<std::sync::mpsc::Sender<InFlight>> {
         std::thread::Builder::new()
             .name("relish-nmb-completion".into())
             .spawn(move || {
+                // 2026-12-19: this thread at the user-interactive QoS. A command buffer's completion (its handlers,
+                // CoreAnimation's surface recycling, the waits on it) waited behind ordinary threads at the default QoS;
+                // ios-redfin raising its GPU waiter thread the same way improved Control Center and Settings pacing
+                // (docs/learnings/metal.md L4 there). /var/local/relish-nmb-completion-default-qos: as before (a test).
+                if !runtime_flag("completion-default-qos") {
+                    extern "C" {
+                        fn pthread_set_qos_class_self_np(qos: u32, relative_priority: i32) -> i32;
+                    }
+                    const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+                    let r = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
+                    if r != 0 {
+                        note(&format!("completion thread: user-interactive QoS refused ({r})"));
+                    }
+                }
                 for job in rx {
                     let on = timing();
                     let now = || on.then(Instant::now);
@@ -776,10 +1254,12 @@ fn completer() -> &'static Mutex<std::sync::mpsc::Sender<InFlight>> {
                     }
                     let t_gpu = debug_clock();
                     let signalled = job.words.is_none_or(|w| fence_wait_detached(w, u64::MAX));
-                    if let Some((start, submitted)) = job.frame {
-                        frame_times_record(start, submitted, Instant::now());
+                    if let Some((start, submitted, run)) = job.frame {
+                        frame_times_record(start, submitted, Instant::now(), run);
                     }
                     let gpu_ms = ms_since(t_gpu);
+                    // 334: submit to done, for the slow-GPU notes below
+                    let gpu_wall = job.frame.map(|(_, submitted, _)| submitted.elapsed().as_secs_f64() * 1000.0);
                     if gpu_ms > 200.0 {
                         slow_note(&format!("GPU fence wait {gpu_ms:.0} ms ({} imported ranges)", job.ranges.len()));
                     }
@@ -787,6 +1267,9 @@ fn completer() -> &'static Mutex<std::sync::mpsc::Sender<InFlight>> {
                     // the pages are still held (the command buffer below keeps them) until this is done
                     // /var/local/relish-nmb-no-complete-flush: a test (does the completion flush write stale CPU lines back?)
                     if !runtime_flag("no-complete-flush") {
+                        for r in &job.ranges {
+                            flush_stat(5, r.1);
+                        }
                         flush_ranges(&job.ranges);
                         note_attachments_clean(&job.attachment_only);
                     }
@@ -835,7 +1318,11 @@ fn completer() -> &'static Mutex<std::sync::mpsc::Sender<InFlight>> {
                     let t_flush = now();
                     {
                         let _g = big();
+                        let held = hold_sampled().then(Instant::now);
                         let (mut cb, recorded) = job.cb.0;
+                        if let Some(g) = gpu_wall.filter(|g| *g > 40.0) {
+                            note_slow_gpu(g, &recorded);
+                        }
                         if !signalled {
                             cb.set_error("the GPU did not finish (fence wait failed)".into());
                         }
@@ -872,14 +1359,25 @@ fn completer() -> &'static Mutex<std::sync::mpsc::Sender<InFlight>> {
                         job.shared.done.notify_all();
                         drop(st);
                         sweep_all();
+                        if let Some(held) = held {
+                            hold_stat("completion thread", held);
+                        }
                     }
                     let t_release = now();
                     for (event, value) in &job.signals {
                         event.set(*value);
                     }
                     run_later();
+                    let t_handlers = Instant::now();
+                    let any_handlers = !job.completed.is_empty();
                     for (f, ctx) in job.completed {
                         unsafe { f(ctx as *mut c_void) };
+                    }
+                    if any_handlers {
+                        wait_stat(7, t_handlers, "");
+                    }
+                    if let Some((start, _, _)) = job.frame {
+                        wait_stat(6, start, "");
                     }
                     if let (Some((t_commit, t_replayed)), Some(t_pick), Some(t_fence), Some(t_flush), Some(t_release)) =
                         (job.times, t_pick, t_fence, t_flush, t_release)
@@ -1078,6 +1576,8 @@ fn texture_desc(d: &NmbTextureDescriptor) -> Result<TextureDescriptor> {
         0 | 2 => TextureType::D2,
         1 | 3 => TextureType::D2Array,
         4 => TextureType::D2Multisample,
+        5 => TextureType::Cube,
+        6 => TextureType::CubeArray,
         7 => TextureType::D3,
         8 => TextureType::D2MultisampleArray,
         t => return Err(format!("texture type {t} is not supported yet").into()),
@@ -1097,7 +1597,7 @@ fn texture_desc(d: &NmbTextureDescriptor) -> Result<TextureDescriptor> {
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_texture_new(d: *mut NmbDevice, desc: *const NmbTextureDescriptor) -> *mut NmbTexture {
-    entry(std::ptr::null_mut(), || {
+    entry_polite(std::ptr::null_mut(), || {
         let raw_desc = unsafe { obj(desc, "descriptor") }?;
         let desc = texture_desc(raw_desc)?;
         let tex = unsafe { obj(d, "device") }?.dev.new_texture(&desc)?;
@@ -1152,6 +1652,8 @@ pub unsafe extern "C" fn nmb_texture_describe(t: *const NmbTexture, out: *mut Nm
             TextureType::D2Multisample => 4,
             TextureType::D3 => 7,
             TextureType::D2MultisampleArray => 8,
+            TextureType::Cube => 5,
+            TextureType::CubeArray => 6,
         },
         format: d.pixel_format as u64,
         width: d.width as u64,
@@ -1524,8 +2026,33 @@ fn linked_functions(
     Ok(out)
 }
 
-fn render_pipeline(d: *mut NmbDevice, desc: *const NmbRenderPipelineDescriptor) -> Result<*mut NmbRenderPipeline> {
+/// 333: metal2vulkan's pipeline for a descriptor made ready in its cache without the driver lock held: the descriptor
+/// is read under the lock (briefly), metal2vulkan keys and compiles without it (its device, libraries and functions
+/// are shared, immutable, Arc'd; its caches have their own locks). Failures are left for render_pipeline to report.
+fn prewarm_render_pipeline(d: *mut NmbDevice, desc: *const NmbRenderPipelineDescriptor) {
+    let job = {
+        let _g = big();
+        catch_unwind(AssertUnwindSafe(|| -> Option<_> {
+            let (dev, vf, rd) = render_rd(d, desc).ok()?;
+            dev.m2v_render_job(&vf.lib, &rd).ok()
+        }))
+        .ok()
+        .flatten()
+    };
+    if let Some(job) = job {
+        let _ = catch_unwind(AssertUnwindSafe(|| job.run()));
+    }
+}
+
+/// The device, the vertex function and relish's description of a render pipeline descriptor.
+fn render_rd<'a>(d: *mut NmbDevice, desc: *const NmbRenderPipelineDescriptor) -> Result<(&'a Device, &'a NmbFunction, RenderPipelineDescriptor)> {
     let dev = &unsafe { obj(d, "device") }?.dev;
+    let (vf, rd) = render_rd_parts(desc)?;
+    Ok((dev, vf, rd))
+}
+
+/// 358: the vertex function and relish's description of a render pipeline descriptor (render_rd without the device)
+fn render_rd_parts<'a>(desc: *const NmbRenderPipelineDescriptor) -> Result<(&'a NmbFunction, RenderPipelineDescriptor)> {
     let n = unsafe { obj(desc, "descriptor") }?;
     if n.tessellation.tessellates != 0 {
         return Err("tessellation is not supported yet".into());
@@ -1599,6 +2126,12 @@ fn render_pipeline(d: *mut NmbDevice, desc: *const NmbRenderPipelineDescriptor) 
         }
         rd.vertex_descriptor = Some(vd);
     }
+    Ok((vf, rd))
+}
+
+fn render_pipeline(d: *mut NmbDevice, desc: *const NmbRenderPipelineDescriptor) -> Result<*mut NmbRenderPipeline> {
+    let (dev, vf, rd) = render_rd(d, desc)?;
+    let n = unsafe { obj(desc, "descriptor") }?;
     let t_pso = debug_clock();
     let pso = dev.new_render_pipeline_state(&vf.lib, &rd);
     let pso_ms = ms_since(t_pso);
@@ -1630,7 +2163,7 @@ fn render_pipeline(d: *mut NmbDevice, desc: *const NmbRenderPipelineDescriptor) 
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_render_pipeline_new(d: *mut NmbDevice, desc: *const NmbRenderPipelineDescriptor) -> *mut NmbRenderPipeline {
-    entry(std::ptr::null_mut(), || render_pipeline(d, desc))
+    counted_render_pipeline(d, desc)
 }
 
 #[no_mangle]
@@ -1639,7 +2172,7 @@ pub unsafe extern "C" fn nmb_render_pipeline_new_with_options(
     desc: *const NmbRenderPipelineDescriptor,
     _options: *const NmbPipelineOptions,
 ) -> *mut NmbRenderPipeline {
-    entry(std::ptr::null_mut(), || render_pipeline(d, desc))
+    counted_render_pipeline(d, desc)
 }
 
 #[no_mangle]
@@ -1777,7 +2310,7 @@ pub unsafe extern "C" fn nmb_queue_release(q: *mut NmbQueue) {
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_command_buffer_new(q: *mut NmbQueue) -> *mut NmbCommandBuffer {
-    entry(std::ptr::null_mut(), || {
+    entry_split(std::ptr::null_mut(), || {
         Ok(boxed(NmbCommandBuffer {
             queue: unsafe { obj(q, "queue") }?.queue.clone(),
             recorded: Vec::new(),
@@ -1788,6 +2321,14 @@ pub unsafe extern "C" fn nmb_command_buffer_new(q: *mut NmbQueue) -> *mut NmbCom
             open: false,
             signals: Vec::new(),
             waits: Vec::new(),
+            eager: None,
+            eager_stopped: false,
+            eager_flushed: Vec::new(),
+            eager_imp: None,
+            replay_id: {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
         }))
     })
 }
@@ -1805,7 +2346,7 @@ pub unsafe extern "C" fn nmb_command_buffer_on_completed(
     handler: Option<unsafe extern "C" fn(*mut c_void)>,
     context: *mut c_void,
 ) -> bool {
-    entry(false, || {
+    entry_split(false, || {
         let cb = unsafe { obj_mut(c, "command buffer") }?;
         if cb.committed {
             return Err("a completed handler added after commit".into());
@@ -1821,7 +2362,7 @@ pub unsafe extern "C" fn nmb_command_buffer_on_scheduled(
     handler: Option<unsafe extern "C" fn(*mut c_void)>,
     context: *mut c_void,
 ) -> bool {
-    entry(false, || {
+    entry_split(false, || {
         let cb = unsafe { obj_mut(c, "command buffer") }?;
         if cb.committed {
             return Err("a scheduled handler added after commit".into());
@@ -1917,11 +2458,21 @@ fn shadow_textures(recorded: &[Recorded]) -> Vec<(Texture, bool)> {
 /// before the GPU reads) and again at completion (the CPU then reads what the GPU wrote).
 /// The third list: the ranges this recording uses only as render-pass attachments (never bound, blitted or drawn
 /// from): the GPU writes them and nothing reads them through the CPU caches in between (see ATTACHMENTS_CLEAN).
-fn imported_ranges(recorded: &[Recorded]) -> (Vec<(usize, u64)>, Vec<Buffer>, Vec<(usize, u64)>) {
+fn imported_ranges(recorded: &[Recorded]) -> Imported {
     let mut out: Vec<(usize, u64)> = Vec::new();
     let mut mirrors: Vec<Buffer> = Vec::new();
     let mut other: Vec<(usize, u64)> = Vec::new();
     let as_attachment = std::cell::Cell::new(false);
+    // 329: what the GPU may write (attachments, blit destinations, buffers and textures a shader can write), and the
+    // surface seeds at commit
+    let writing = std::cell::Cell::new(false);
+    let mut written: Vec<(usize, u64)> = Vec::new();
+    // 331: the bytes of each written range the GPU may change, [start, end) from its start: all of it, except a render
+    // attachment over a buffer loaded (Load) and drawn only in some rows (`rows`, offsets from the buffer's start, as
+    // Texture::rows_in_backing gives them, set around it)
+    let mut spans: Vec<((usize, u64), (u64, u64))> = Vec::new();
+    let rows: std::cell::Cell<Option<(u64, u64)>> = std::cell::Cell::new(None);
+    let mut seeds: Vec<((usize, u64), u32)> = Vec::new();
     let mut add = |b: &Buffer| {
         if b.is_mirror() && !mirrors.iter().any(|m| m.contents() == b.contents() && m.length() == b.length()) {
             mirrors.push(b.clone());
@@ -1934,6 +2485,26 @@ fn imported_ranges(recorded: &[Recorded]) -> (Vec<(usize, u64)>, Vec<Buffer>, Ve
             if !as_attachment.get() && !other.contains(&r) {
                 other.push(r);
             }
+            if writing.get() {
+                if !written.contains(&r) {
+                    written.push(r);
+                }
+                let span = match rows.get() {
+                    // 333: offsets already (331 took them for addresses and subtracted the range's address: every
+                    // loaded attachment over a buffer got an empty span and no completion flush, rows332.txt)
+                    Some((a, e)) => (a.min(r.1), e.min(r.1)),
+                    None => (0, r.1),
+                };
+                match spans.iter_mut().find(|x| x.0 == r) {
+                    Some(x) => x.1 = (x.1 .0.min(span.0), x.1 .1.max(span.1)),
+                    None => spans.push((r, span)),
+                }
+            }
+            if !seeds.iter().any(|s| s.0 == r) {
+                if let Some(seed) = b.surface_seed() {
+                    seeds.push((r, seed));
+                }
+            }
         }
     };
     let mut tex = |t: &Texture, add: &mut dyn FnMut(&Buffer)| {
@@ -1941,9 +2512,19 @@ fn imported_ranges(recorded: &[Recorded]) -> (Vec<(usize, u64)>, Vec<Buffer>, Ve
             add(b);
         }
     };
+    // a bound texture is written only if its usage lets a shader write it (MTLTextureUsageShaderWrite); a bound
+    // buffer may always be
     let bind = |b: &Bind, add: &mut dyn FnMut(&Buffer), tex: &mut dyn FnMut(&Texture, &mut dyn FnMut(&Buffer))| match b {
-        Bind::Buffer(_, buf, _, _) => add(buf),
-        Bind::Texture(_, t, _) => tex(t, add),
+        Bind::Buffer(_, buf, _, _) => {
+            writing.set(true);
+            add(buf);
+            writing.set(false);
+        }
+        Bind::Texture(_, t, _) => {
+            writing.set(t.descriptor().usage & 2 != 0);
+            tex(t, add);
+            writing.set(false);
+        }
         _ => {}
     };
     for r in recorded {
@@ -1951,14 +2532,31 @@ fn imported_ranges(recorded: &[Recorded]) -> (Vec<(usize, u64)>, Vec<Buffer>, Ve
             Recorded::Compute(cmds) => {
                 for c in cmds {
                     if let ComputeCmd::Bind(b) = c {
-                        bind(b, &mut add, &mut tex);
+                        // a compute pass may write anything it binds
+                        if let Bind::Texture(_, t, _) = b {
+                            writing.set(true);
+                            tex(t, &mut add);
+                            writing.set(false);
+                        } else {
+                            bind(b, &mut add, &mut tex);
+                        }
                     }
                 }
             }
             Recorded::Render(pass, cmds) => {
                 as_attachment.set(true);
+                writing.set(true);
+                let drawn = drawn_rows(cmds, pass);
                 for c in pass.colors.iter().flatten() {
+                    // 331: a loaded attachment drawn only in some rows changes only those rows (the tiles freedreno
+                    // writes back beyond them hold what was loaded)
+                    if c.load_action == LoadAction::Load && c.level == 0 && c.slice == 0 && !runtime_flag("flush-rows-off") {
+                        if let Some((y0, y1)) = drawn {
+                            rows.set(c.texture.rows_in_backing(y0, y1));
+                        }
+                    }
                     tex(&c.texture, &mut add);
+                    rows.set(None);
                     if let Some((t, _, _)) = &c.resolve {
                         tex(t, &mut add);
                     }
@@ -1967,6 +2565,7 @@ fn imported_ranges(recorded: &[Recorded]) -> (Vec<(usize, u64)>, Vec<Buffer>, Ve
                     tex(&d.texture, &mut add);
                 }
                 as_attachment.set(false);
+                writing.set(false);
                 for c in cmds {
                     match c {
                         RenderCmd::Bind(b) => bind(b, &mut add, &mut tex),
@@ -1985,14 +2584,26 @@ fn imported_ranges(recorded: &[Recorded]) -> (Vec<(usize, u64)>, Vec<Buffer>, Ve
                     match c {
                         BlitCmd::CopyBuffer(s, _, d, _, _) => {
                             add(s);
+                            writing.set(true);
                             add(d);
+                            writing.set(false);
                         }
-                        BlitCmd::Fill(b, ..) => add(b),
+                        BlitCmd::Fill(b, ..) => {
+                            writing.set(true);
+                            add(b);
+                            writing.set(false);
+                        }
                         BlitCmd::CopyTexture(s, _, _, _, _, d, ..) => {
                             tex(s, &mut add);
+                            writing.set(true);
                             tex(d, &mut add);
+                            writing.set(false);
                         }
-                        BlitCmd::Mipmaps(t) => tex(t, &mut add),
+                        BlitCmd::Mipmaps(t) => {
+                            writing.set(true);
+                            tex(t, &mut add);
+                            writing.set(false);
+                        }
                     }
                 }
             }
@@ -2000,7 +2611,117 @@ fn imported_ranges(recorded: &[Recorded]) -> (Vec<(usize, u64)>, Vec<Buffer>, Ve
     }
     drop(add);
     let attachment_only = out.iter().copied().filter(|r| !other.contains(r)).collect();
-    (out, mirrors, attachment_only)
+    Imported { ranges: out, mirrors, attachment_only, written, spans, seeds, other }
+}
+
+/// 341: imported_ranges of two recordings together, from each one's answer (what imported_ranges of both would give,
+/// but for the seeds, read when each was taken, and the mirrors, which are not merged): the completion ranges of a
+/// command buffer whose encoders went early, without walking them again at commit
+fn merge_imported(mut a: Imported, b: &Imported) -> Imported {
+    for r in &b.ranges {
+        if !a.ranges.contains(r) {
+            a.ranges.push(*r);
+        }
+    }
+    for r in &b.other {
+        if !a.other.contains(r) {
+            a.other.push(*r);
+        }
+    }
+    for r in &b.written {
+        if !a.written.contains(r) {
+            a.written.push(*r);
+        }
+    }
+    for (r, sp) in &b.spans {
+        match a.spans.iter_mut().find(|x| x.0 == *r) {
+            Some(x) => x.1 = (x.1 .0.min(sp.0), x.1 .1.max(sp.1)),
+            None => a.spans.push((*r, *sp)),
+        }
+    }
+    for (r, seed) in &b.seeds {
+        if !a.seeds.iter().any(|s| s.0 == *r) {
+            a.seeds.push((*r, *seed));
+        }
+    }
+    a.attachment_only = a.ranges.iter().copied().filter(|r| !a.other.contains(r)).collect();
+    a
+}
+
+/// 331: the rows of a render pass's attachments its draws can reach: the union over its draws of the viewport within
+/// the scissor (8 rows of margin each way), (0, 0) for none; None when that is not known (more than one viewport or
+/// scissor). Metal's defaults: viewport and scissor the whole target.
+fn drawn_rows(cmds: &[RenderCmd], pass: &RenderPassDescriptor) -> Option<(u32, u32)> {
+    let t = pass.colors.iter().flatten().next().map(|c| c.texture.descriptor())?;
+    let (w, h) = (t.width as i64, t.height as i64);
+    let mut vp = [0.0, 0.0, w as f64, h as f64];
+    let mut sc = [0i64, 0, w, h];
+    let (mut y0, mut y1) = (i64::MAX, i64::MIN);
+    // 332: what was seen, for the first notes of a process (draws, those inside the scissor, the viewports and
+    // scissors of the draws, as "x,y,w,h")
+    let (mut draws, mut inside) = (0u32, 0u32);
+    let mut seen: Vec<String> = Vec::new();
+    // 341: the strings only while notes are still being told (they were made for every pass, 2-3 times an encoder)
+    static TOLD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let telling = TOLD.load(std::sync::atomic::Ordering::Relaxed) < 40;
+    for c in cmds {
+        match c {
+            RenderCmd::Viewport(v) => vp = [v[0], v[1], v[2], v[3]],
+            RenderCmd::Scissor(s) => sc = [s[0] as i64, s[1] as i64, s[0] as i64 + s[2] as i64, s[1] as i64 + s[3] as i64],
+            RenderCmd::ViewportAt(..) | RenderCmd::ScissorAt(..) => return None,
+            RenderCmd::Draw(..) | RenderCmd::DrawIndexed(..) | RenderCmd::DrawIndirect(..) | RenderCmd::DrawIndexedIndirect(..) => {
+                draws += 1;
+                if telling && seen.len() < 6 {
+                    let v = format!("vp {:.0},{:.0},{:.0},{:.0} sc {},{},{},{}", vp[0], vp[1], vp[2], vp[3], sc[0], sc[1], sc[2] - sc[0], sc[3] - sc[1]);
+                    if !seen.contains(&v) {
+                        seen.push(v);
+                    }
+                }
+                if sc[0] >= sc[2] || sc[1] >= sc[3] {
+                    continue;
+                }
+                inside += 1;
+                let (lo, hi) = if vp[3] >= 0.0 { (vp[1], vp[1] + vp[3]) } else { (vp[1] + vp[3], vp[1]) };
+                let a = (lo.floor() as i64 - 8).max(sc[1]).max(0);
+                let b = (hi.ceil() as i64 + 8).min(sc[3]).min(h);
+                if a < b {
+                    y0 = y0.min(a);
+                    y1 = y1.max(b);
+                }
+            }
+            _ => {}
+        }
+    }
+    let out = if y0 >= y1 { (0, 0) } else { (y0 as u32, y1 as u32) };
+    // 332: the first 40 passes per process whose rows are not all of the target, as drawn_rows saw them (331 left out
+    // nearly every attachment's whole range: "rows not drawn" 1.9-3.4 GB per 10 s, flush331.txt; checked here)
+    if telling && (out.1 - out.0) as i64 != h {
+        if TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
+            let loads: Vec<String> = pass.colors.iter().flatten().map(|c| format!("{:?} f{} {}x{}", c.load_action, c.texture.descriptor().pixel_format, c.texture.descriptor().width, c.texture.descriptor().height)).collect();
+            note(&format!(
+                "drawn rows {}..{} of {w}x{h}: {draws} draws ({inside} inside the scissor), {}; colors {}",
+                out.0, out.1, seen.join(" | "), loads.join(", ")
+            ));
+        }
+    }
+    Some(out)
+}
+
+/// imported_ranges' answer
+struct Imported {
+    /// every imported range the recording uses, once
+    ranges: Vec<(usize, u64)>,
+    mirrors: Vec<Buffer>,
+    /// used only as render attachments (ATTACHMENTS_CLEAN)
+    attachment_only: Vec<(usize, u64)>,
+    /// those the GPU may write: the only ones the completion flush needs (the GPU leaves the rest as they were)
+    written: Vec<(usize, u64)>,
+    /// of `written`: the bytes the GPU may change, [start, end) from the range's start (331)
+    spans: Vec<((usize, u64), (u64, u64))>,
+    /// the surface seeds of those over IOSurfaces, read now (SEED_CLEAN)
+    seeds: Vec<((usize, u64), u32)>,
+    /// 341: used some other way than as a render attachment (merge_imported)
+    other: Vec<(usize, u64)>,
 }
 
 /// Imported ranges whose last CPU cache maintenance was the completion flush (clean + invalidate after the GPU was
@@ -2010,18 +2731,359 @@ fn imported_ranges(recorded: &[Recorded]) -> (Vec<(usize, u64)>, Vec<Buffer>, Ve
 /// flushed at commit as before. /var/local/relish-nmb-flush-all: every range at every commit again (a diagnostic).
 static ATTACHMENTS_CLEAN: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
 
-/// The commit flush: every imported range except attachment-only ones already clean.
-fn flush_ranges_for_commit(ranges: &[(usize, u64)], attachment_only: &[(usize, u64)]) {
+/// Imported IOSurface ranges the GPU only reads, with the surface seed they had when last cleaned at a commit (329).
+/// IOSurface CPU access goes through IOSurfaceLock/Unlock, which changes the seed; while it has not changed, no CPU
+/// line of the surface can be dirty, so the commit flush skips it. Core Animation samples the same large surfaces
+/// frame after frame (app snapshots in the switcher, icons, wallpapers): cleaning every line of each one at every
+/// commit was the largest single item in backboardd's profile (kern.sweet_profile, 2026-12-20: rg_cpu_cache_flush_mapped
+/// 1269 of 17018 samples, on Core Animation's render thread and before every completion handler).
+/// /var/local/relish-nmb-flush-read: seeds ignored, and read-only ranges flushed at completion too (as before 329).
+static SEED_CLEAN: Mutex<Option<HashMap<(usize, u64), u32>>> = Mutex::new(None);
+
+/// 330: what the flushes did these 10 s (the frametimes replay line), as (ranges, bytes) pairs: commit flushed because
+/// the GPU writes it, because it has no seed, because its seed moved (or was first seen); commit skipped by seed, by
+/// ATTACHMENTS_CLEAN; completion flushed, completion skipped (read only); 331: completion bytes left out as rows not
+/// drawn, commit skipped for a written surface whose seed has not moved
+/// 354: atomics (a mutex taken per range, several thousand ranges per 10 s on the replay and completion threads)
+static FLUSH_STATS: [std::sync::atomic::AtomicU64; 18] = [const { std::sync::atomic::AtomicU64::new(0) }; 18];
+
+fn flush_stat(i: usize, bytes: u64) {
+    FLUSH_STATS[2 * i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    FLUSH_STATS[2 * i + 1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 330: render pipelines made these 10 s: (made, already made in this process, microseconds), and the descriptors seen
+static PIPE_STATS: Mutex<(u64, u64, f64, Option<std::collections::HashSet<u64>>)> = Mutex::new((0, 0, 0.0, None));
+/// 341: render pipeline creation these 10 s, us: outside the lock (metal2vulkan), waiting for the lock, under it; and
+/// the longest one
+static PIPE_PHASES: Mutex<[u64; 4]> = Mutex::new([0; 4]);
+
+/// the frametimes replay line's tail: the flushes and pipelines of these 10 s, then zeroed
+fn flush_pipe_summary() -> String {
+    let f: [u64; 18] = std::array::from_fn(|i| FLUSH_STATS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    let mb = |b: u64| b as f64 / 1048576.0;
+    let mut p = PIPE_STATS.lock().unwrap_or_else(|e| e.into_inner());
+    let (made, again, us) = (p.0, p.1, p.2);
+    p.0 = 0;
+    p.1 = 0;
+    p.2 = 0.0;
+    drop(p);
+    let waits = wait_summary() + &hold_summary();
+    let mut bc = [0u64; 10];
+    unsafe { crate::ffi::fd_bo_cache_stats_take(bc.as_mut_ptr()) };
+    let tp = std::mem::take(&mut *crate::TEX_POOL_STATS.lock().unwrap_or_else(|e| e.into_inner()));
+    let ph = std::mem::take(&mut *PIPE_PHASES.lock().unwrap_or_else(|e| e.into_inner()));
+    let fk = std::mem::take(&mut *crate::m2v_cache::FRONT_STATS.lock().unwrap_or_else(|e| e.into_inner()));
+    format!(
+        "; flush MB: commit {:.0} (written {:.0} in {}, no seed {:.0} in {}, seed moved {:.0} in {}), skipped seed {:.0} in {}, \
+         attachments {:.0} in {}, written skipped seed {:.0} in {}; completion {:.0} in {}, skipped {:.0} in {}, rows not drawn {:.0} in {}; \
+         pipelines {made} made ({again} made before), {:.0} ms (outside the lock {:.0}, lock wait {:.0}, under the lock {:.0}, longest {:.1}), front keys {} (found {}, new {}), texture pool: reused {}, new {} ({} of them evicted for room earlier), put back {}; bo cache: hits {}, missed busy {}, missed flags {}, too big {}, kept {}, refused {}, expired {}, last flags miss {:#x} (cached << 32 | asked), last busy fence {} vs done {}{waits}",
+        mb(f[1] + f[3] + f[5]), mb(f[1]), f[0], mb(f[3]), f[2], mb(f[5]), f[4], mb(f[7]), f[6], mb(f[9]), f[8],
+        mb(f[17]), f[16], mb(f[11]), f[10], mb(f[13]), f[12], mb(f[15]), f[14], us / 1000.0, ph[0] as f64 / 1000.0, ph[1] as f64 / 1000.0, ph[2] as f64 / 1000.0, ph[3] as f64 / 1000.0, fk[0], fk[1], fk[2], tp[0], tp[1], tp[3], tp[2], bc[0], bc[1], bc[2], bc[3], bc[4], bc[5], bc[6], bc[7], bc[8], bc[9]
+    )
+}
+
+/// render_pipeline, counted for the frametimes line (330): how many, how long, and how many this process made before
+/// (the descriptor's bytes, its function objects included)
+fn counted_render_pipeline(d: *mut NmbDevice, desc: *const NmbRenderPipelineDescriptor) -> *mut NmbRenderPipeline {
+    let t0 = Instant::now();
+    // 358: the device a pipeline reflection asked for next is answered with (the frontend asks right after creating)
+    if let Some(n) = unsafe { d.as_ref() } {
+        *REFLECT_DEV.lock().unwrap_or_else(|e| e.into_inner()) = Some(Locked(n.dev.clone()));
+    }
+    let key = if desc.is_null() {
+        0
+    } else {
+        use std::hash::{Hash, Hasher};
+        let bytes = unsafe { std::slice::from_raw_parts(desc as *const u8, std::mem::size_of::<NmbRenderPipelineDescriptor>()) };
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        bytes.hash(&mut h);
+        h.finish()
+    };
+    // 333: metal2vulkan's part (key, and compile on a miss) first without the driver lock, so the other threads (Core
+    // Animation encoding, the completion thread) are not held behind it: pipeline creation under the lock was the
+    // longest wait inside backboardd's long frame gaps (counted_render_pipeline 40-76 ms with the lock waits and
+    // nmb_encoder_end beside it; lock waits 2.2 s per 10 s, waits332.txt). The pipeline is then made under the lock as
+    // before, from metal2vulkan's cache. /var/local/relish-nmb-pipeline-under-lock: all of it under the lock (a test).
+    if !runtime_flag("pipeline-under-lock") {
+        prewarm_render_pipeline(d, desc);
+    }
+    // 341: where a pipeline's time goes: metal2vulkan's part outside the lock, the wait for the lock, the rest under it
+    let t1 = Instant::now();
+    let built = std::cell::Cell::new((0u64, 0u64));
+    let r = entry(std::ptr::null_mut(), || {
+        let tl = Instant::now();
+        let r = render_pipeline(d, desc);
+        built.set(((tl - t1).as_micros() as u64, tl.elapsed().as_micros() as u64));
+        r
+    });
+    {
+        let mut ph = PIPE_PHASES.lock().unwrap_or_else(|e| e.into_inner());
+        let (w, b) = built.get();
+        ph[0] += (t1 - t0).as_micros() as u64;
+        ph[1] += w;
+        ph[2] += b;
+        ph[3] = ph[3].max(t0.elapsed().as_micros() as u64);
+    }
+    let mut p = PIPE_STATS.lock().unwrap_or_else(|e| e.into_inner());
+    p.0 += 1;
+    p.2 += t0.elapsed().as_secs_f64() * 1e6;
+    let seen = p.3.get_or_insert_with(std::collections::HashSet::new);
+    if seen.len() > 8192 {
+        seen.clear();
+    }
+    if !seen.insert(key) {
+        p.1 += 1;
+    }
+    r
+}
+
+/// A surface buffer is gone: its range is no longer known clean (another surface may be mapped there next).
+pub(crate) fn forget_seed_clean(contents: usize, length: u64) {
+    if let Some(map) = SEED_CLEAN.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        map.remove(&(contents, length));
+    }
+}
+
+/// What the completion flush covers: what the GPU may have written (the rest it left as it was); all of it under
+/// /var/local/relish-nmb-flush-read or flush-all.
+fn completion_ranges(imp: &Imported) -> Vec<(usize, u64)> {
+    if runtime_flag("flush-read") || runtime_flag("flush-all") {
+        return imp.ranges.clone();
+    }
+    let mut out = Vec::new();
+    for r in &imp.ranges {
+        if imp.written.contains(r) {
+            // 331: only the bytes the GPU may have changed (a render pass drawn in some rows of a loaded attachment)
+            let (a, e) = imp.spans.iter().find(|x| x.0 == *r).map(|x| x.1).unwrap_or((0, r.1));
+            if e > a {
+                out.push((r.0 + a as usize, e - a));
+            }
+            if e - a.min(e) < r.1 {
+                static TOLD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                if TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
+                    note(&format!("completion rows: {:#x}+{} flushed only bytes {a}..{e}", r.0, r.1));
+                }
+            }
+            if r.1 > e - a.min(e) {
+                flush_stat(7, r.1 - (e - a.min(e)));
+            }
+        } else {
+            flush_stat(6, r.1);
+        }
+    }
+    out
+}
+
+/// The commit flush: every imported range of `ranges` except attachment-only ones already clean and read-only
+/// surfaces no CPU has written since they were last cleaned (SEED_CLEAN).
+fn flush_ranges_for_commit(ranges: &[(usize, u64)], imp: &Imported) {
     if runtime_flag("flush-all") {
         return flush_ranges(ranges);
     }
+    let attachment_only = &imp.attachment_only;
     let mut clean = ATTACHMENTS_CLEAN.lock().unwrap_or_else(|e| e.into_inner());
     // a range used other than as an attachment now: no longer known clean after this command buffer
     clean.retain(|r| !ranges.contains(r) || attachment_only.contains(r));
-    let todo: Vec<(usize, u64)> =
-        ranges.iter().copied().filter(|r| !(attachment_only.contains(r) && clean.contains(r))).collect();
+    let mut todo: Vec<(usize, u64)> = Vec::new();
+    for r in ranges {
+        if attachment_only.contains(r) && clean.contains(r) {
+            flush_stat(4, r.1);
+        } else {
+            todo.push(*r);
+        }
+    }
     drop(clean);
-    flush_ranges(&todo);
+    if !runtime_flag("flush-read") {
+        let mut sc = SEED_CLEAN.lock().unwrap_or_else(|e| e.into_inner());
+        let map = sc.get_or_insert_with(HashMap::new);
+        if map.len() > 4096 {
+            map.clear();
+        }
+        let seed_of = |r: &(usize, u64)| imp.seeds.iter().find(|s| s.0 == *r).map(|s| s.1);
+        todo.retain(|r| {
+            if imp.written.contains(r) {
+                // the GPU writes it: the completion flush cleans and invalidates what it wrote. The seed does not move
+                // for a GPU write (the frontend bumps it only after a CPU replaceRegion), so the surface stays known
+                // clean: a later commit that reads or writes it again skips it while its seed is the same (331; before,
+                // it was forgotten here and flushed again as "first" by the next frame that sampled it: 3.1 GB per
+                // 10 s in the switcher, flush330.txt)
+                match seed_of(r) {
+                    Some(seed) if map.get(r) == Some(&seed) => {
+                        flush_stat(8, r.1);
+                        return false;
+                    }
+                    Some(seed) => {
+                        map.insert(*r, seed);
+                    }
+                    None => {}
+                }
+                flush_stat(0, r.1);
+                return true;
+            }
+            match seed_of(r) {
+                Some(seed) if map.get(r) == Some(&seed) => {
+                    flush_stat(3, r.1);
+                    false
+                }
+                Some(seed) => {
+                    map.insert(*r, seed);
+                    flush_stat(2, r.1);
+                    true
+                }
+                None => {
+                    flush_stat(1, r.1);
+                    // 332: what the no-seed ranges are (0.7-0.9 GB per 10 s of commit flush in 331)
+                    static TOLD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                    if TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 30 {
+                        note(&format!(
+                            "no-seed commit flush {:#x}+{}{}",
+                            r.0,
+                            r.1,
+                            if imp.attachment_only.contains(r) { " (attachment only)" } else { "" }
+                        ));
+                    }
+                    true
+                }
+            }
+        });
+    }
+    if runtime_flag("commit-civac") {
+        flush_ranges(&todo);
+    } else {
+        clean_ranges(&todo);
+    }
+}
+
+/// 352: the commit flush as a clean (dc cvac) over the readable spans of each range, remembered per range. Before a
+/// GPU read a clean is enough (the bytes reach memory; the lines stay valid in the CPU's caches, so Core Animation's
+/// next writes to its vertex and uniform buffers do not miss); what the GPU writes is cleaned and invalidated at
+/// completion as before. The region walk (one mach_vm_region call per VM region, for CoreAnimation's guard regions
+/// inside a range) ran for every range at every commit -- 4,000-15,000 ranges per 10 s on the replay thread, with
+/// ~1 GB of clean-and-invalidate (prof347, pull351) -- and now runs once per range while its buffer lives
+/// (forget_spans when it is dropped). At commit the client has just encoded with the buffer, so its pages are mapped;
+/// the completion flush, where an unmapped range once crashed WindowServer, still walks every time.
+/// /var/local/relish-nmb-commit-civac: clean and invalidate with a walk every time, as before.
+static SPANS: Mutex<Option<HashMap<(usize, u64), Vec<(usize, u64)>>>> = Mutex::new(None);
+
+fn readable_spans(p: usize, n: u64) -> Vec<(usize, u64)> {
+    extern "C" {
+        static mach_task_self_: u32;
+        fn mach_vm_region(task: u32, address: *mut u64, size: *mut u64, flavor: i32, info: *mut i32, count: *mut u32, object: *mut u32) -> i32;
+    }
+    const VM_REGION_BASIC_INFO_64: i32 = 9;
+    let mut out = Vec::new();
+    let mut at = p as u64;
+    let end = at + n;
+    while at < end {
+        let (mut addr, mut len) = (at, 0u64);
+        // vm_region_basic_info_data_64_t: protection first; VM_REGION_BASIC_INFO_COUNT_64 is 9 ints
+        let mut info = [0i32; 12];
+        let mut count: u32 = 9;
+        let mut object: u32 = 0;
+        let kr = unsafe { mach_vm_region(mach_task_self_, &mut addr, &mut len, VM_REGION_BASIC_INFO_64, info.as_mut_ptr(), &mut count, &mut object) };
+        if kr != 0 || addr >= end {
+            break;
+        }
+        if addr > at {
+            at = addr;
+        }
+        let stop = (addr + len).min(end);
+        if info[0] & 1 != 0 {
+            out.push((at as usize, stop - at));
+        }
+        at = stop;
+    }
+    out
+}
+
+fn cpu_clean(p: usize, n: u64) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // 64-byte lines (rg_cpu_cache_flush: CTR_EL0 is not readable at EL0 here); dc cvac is allowed at EL0 as civac is
+        let mut a = p & !63;
+        let end = p + n as usize;
+        while a < end {
+            unsafe { std::arch::asm!("dc cvac, {0}", in(reg) a, options(nostack, preserves_flags)) };
+            a += 64;
+        }
+        unsafe { std::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    crate::cpu_cache_flush(p as *const u8, n);
+}
+
+fn clean_ranges(ranges: &[(usize, u64)]) {
+    for &r in ranges {
+        let known = SPANS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).get(&r).cloned();
+        let spans = match known {
+            Some(s) => s,
+            None => {
+                let s = readable_spans(r.0, r.1);
+                let readable: u64 = s.iter().map(|x| x.1).sum();
+                if readable < r.1 {
+                    note_refusal(&format!("imported memory {:#x}+{} is not all readable ({} bytes skipped by its clean)", r.0, r.1, r.1 - readable));
+                }
+                let mut m = SPANS.lock().unwrap_or_else(|e| e.into_inner());
+                let map = m.get_or_insert_with(HashMap::new);
+                if map.len() > 8192 {
+                    map.clear();
+                }
+                map.insert(r, s.clone());
+                s
+            }
+        };
+        for (p, n) in spans {
+            cpu_clean(p, n);
+        }
+    }
+}
+
+/// 352: an imported buffer is gone: its range's readable spans are no longer known (another mapping may come there)
+pub(crate) fn forget_spans(contents: usize, length: u64) {
+    if let Some(map) = SPANS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        map.remove(&(contents, length));
+    }
+}
+
+/// 334: a command buffer 40 ms or more from submit to done (the first 40 a process): what it held, by encoder (render
+/// passes with their target, load action, draws and up to 3 pipelines by name; compute dispatches; blits). Submit to
+/// done includes waiting behind other processes' work on the one ring: SpringBoard's reached 272-281 ms (waits333.txt).
+fn note_slow_gpu(ms: f64, recorded: &[Recorded]) {
+    static TOLD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 40 {
+        return;
+    }
+    let names = RENDER_NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut parts: Vec<String> = Vec::new();
+    for r in recorded.iter().take(24) {
+        match r {
+            Recorded::Render(pass, cmds) => {
+                let target = pass.colors.iter().flatten().next().map_or("no color".to_string(), |c| {
+                    let d = c.texture.descriptor();
+                    format!("{}x{} f{} {:?}", d.width, d.height, d.pixel_format, c.load_action)
+                });
+                let draws = cmds.iter().filter(|c| matches!(c, RenderCmd::Draw(..) | RenderCmd::DrawIndexed(..) | RenderCmd::DrawIndirect(..) | RenderCmd::DrawIndexedIndirect(..))).count();
+                let mut pso: Vec<String> = Vec::new();
+                for c in cmds {
+                    if let RenderCmd::Pipeline(p) = c {
+                        let n = names.as_ref().and_then(|m| m.get(&p.id()).cloned()).unwrap_or_else(|| format!("{:#x}", p.id()));
+                        if pso.len() < 3 && !pso.contains(&n) {
+                            pso.push(n);
+                        }
+                    }
+                }
+                parts.push(format!("render {target}: {draws} draws [{}]", pso.join("; ")));
+            }
+            Recorded::Compute(cmds) => {
+                let n = cmds.iter().filter(|c| matches!(c, ComputeCmd::Dispatch(..))).count();
+                parts.push(format!("compute: {n} dispatches"));
+            }
+            Recorded::Blit(cmds) => parts.push(format!("blit: {} copies", cmds.len())),
+        }
+    }
+    drop(names);
+    note(&format!("slow GPU job {ms:.0} ms (submit to done), {} encoders: {}", recorded.len(), parts.join(" | ")));
 }
 
 /// After the completion flush: the job's attachment-only ranges are clean (at most 64 remembered, newest kept).
@@ -2158,6 +3220,7 @@ fn run_render_cmds(enc: &mut crate::render::RenderCommandEncoder<'_>, cmds: &[Re
             RenderCmd::DrawIndirect(ty, b, off) => enc.draw_primitives_indirect(*ty, b, *off),
             RenderCmd::DrawIndexedIndirect(ty, it, ib, ioff, b, off) => enc.draw_indexed_primitives_indirect(*ty, *it, ib, *ioff, b, *off),
             RenderCmd::DepthClamp(clamp) => enc.set_depth_clamp(*clamp),
+            RenderCmd::DepthBias(b, s, c) => enc.set_depth_bias(*b, *s, *c),
         }
     }
 }
@@ -2569,16 +3632,470 @@ impl StepClock {
     }
 }
 
-fn replay(
-    queue: &CommandQueue,
+/// Draw culling (2026-12-19, after ios-redfin's HM_CULL=3, hakios-metal render.cpp cullNote/cullResolve, MIT): in a
+/// render pass, a draw a later opaque rectangle covers completely is not drawn (neither replayed on the CPU nor run on
+/// the GPU). Core Animation fills dirty rectangles and then draws the wallpaper (or a tile background) over them: on
+/// ios-redfin culling those cut Control Center's GPU time from 15 to 8.2 ms (median). Rules, as theirs:
+/// - a cover: CoreAnimation's fixed_vert_lph_spc vertex function (clip position = the 4x4 matrix in the first other
+///   vertex buffer times attribute 0, float2 or float4 with w 1, one z), one instance, not indirect, cull mode none, one
+///   axis-aligned rectangle (six vertices: two triangles sharing a diagonal, or a 4-vertex strip), and an opaque writer
+///   (every attachment it writes with blending off and the full mask, no discard, no sample mask, no framebuffer read,
+///   no memory writes). Its pixels for certain: the rectangle through the matrix and the viewport, rounded inward
+///   (pixel centres, 1/64 px slack), within the viewport and scissor.
+/// - a victim: writes some attachment, no memory writes, single sample, not indirect; its area the viewport and scissor
+///   (and for fixed_vert_lph_spc its vertices' box rounded outward).
+/// - culled when a later cover that is itself drawn overwrites every attachment it writes and holds its area, and no
+///   draw in between that reads an attachment (framebuffer fetch, or sampling one) writes one the cover leaves.
+/// Passes with a depth attachment, several viewports or multisampling are left alone.
+/// /var/local/relish-nmb-no-cull: every draw drawn, as before (read per pass).
+#[derive(Clone, Copy, Default)]
+struct CullNote {
+    victim: bool,
+    cover: bool,
+    full: bool,
+    dead: bool,
+    writes: u8,
+    over: u8,
+    reads: bool,
+    r: [i32; 4],
+    c: [i32; 4],
+}
+
+static CULLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// draw culling's analysis time, microseconds, for the frametimes replay line
+static CULL_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// draw culling's counts since the last frametimes line: draws looked at, possible victims, quad draws whose box was
+/// worked out (and of them one rectangle), covers, and why a quad draw's box could not be worked out
+#[derive(Default)]
+struct CullStats {
+    draws: u64,
+    victims: u64,
+    boxes: u64,
+    rects: u64,
+    covers: u64,
+    why: HashMap<&'static str, u64>,
+}
+static CULL_STATS: Mutex<Option<CullStats>> = Mutex::new(None);
+
+/// The first quad draws whose box could not be worked out, as data (16 a process): what layout iOS 27's vertex
+/// functions really have, if not fixed_vert_lph_spc's.
+fn cull_sample(p: &RenderPipelineState, info: &crate::render::CullInfo, vbs: &HashMap<u32, CullVb<'_>>, c: &RenderCmd, vp: &[f64; 6], wh: (i32, i32), why: &str) {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 16 {
+        return;
+    }
+    let floats = |b: &[u8], n: usize| -> String {
+        (0..n).filter_map(|j| f32_at(b, j * 4)).map(|f| format!("{f}")).collect::<Vec<_>>().join(",")
+    };
+    let mut bufs = Vec::new();
+    let mut keys: Vec<&u32> = vbs.keys().collect();
+    keys.sort();
+    for k in keys {
+        let b = vbs[k].bytes();
+        bufs.push(format!("b{k}[{}]={}", b.map_or(0, |b| b.len()), b.map_or("-".to_string(), |b| floats(b, 24))));
+    }
+    let draw = match c {
+        RenderCmd::Draw(ty, start, count, inst, base) => format!("draw {ty:?} start {start} count {count} inst {inst} base {base}"),
+        RenderCmd::DrawIndexed(ty, count, it, _, off, inst, bv, bi) => {
+            format!("indexed {ty:?} count {count} {it:?} off {off} inst {inst} basevertex {bv} baseinst {bi}")
+        }
+        _ => "?".to_string(),
+    };
+    note(&format!(
+        "cull sample ({why}): {} attr0 {:?} writes {:#x} opaque {:#x} blends {} reads {:#x} side {}; {draw}; viewport {vp:?} target {}x{}; {}",
+        render_name(p.id()).unwrap_or_default(),
+        info.attr0,
+        info.writes,
+        info.opaque,
+        info.blends,
+        info.reads,
+        info.side_effects,
+        wh.0,
+        wh.1,
+        bufs.join(" ")
+    ));
+}
+
+enum CullVb<'a> {
+    Buf(&'a Buffer, u64),
+    Bytes(&'a [u8]),
+}
+
+impl CullVb<'_> {
+    fn bytes(&self) -> Option<&[u8]> {
+        match self {
+            CullVb::Buf(b, off) => {
+                let p = b.contents();
+                if p.is_null() || *off >= b.length() {
+                    return None;
+                }
+                Some(unsafe { std::slice::from_raw_parts(p.add(*off as usize), (b.length() - off) as usize) })
+            }
+            CullVb::Bytes(v) => Some(*v),
+        }
+    }
+}
+
+fn f32_at(b: &[u8], o: usize) -> Option<f32> {
+    b.get(o..o + 4).map(|s| f32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+/// The vertex box of a fixed_vert_lph_spc draw in pixels, and whether it is one axis-aligned rectangle.
+fn cull_vertex_box(
+    info: &crate::render::CullInfo,
+    vbs: &HashMap<u32, CullVb<'_>>,
+    ty: PrimitiveType,
+    count: u32,
+    vertex: &dyn Fn(u32) -> Option<i64>,
+    vp: &[f64; 6],
+) -> std::result::Result<([f64; 4], bool), &'static str> {
+    let (format, offset, bi, stride, per_vertex) = info.attr0.ok_or("no attribute 0")?;
+    let comps = match format {
+        29 => 2, // MTLVertexFormatFloat2
+        31 => 4, // MTLVertexFormatFloat4
+        _ => return Err("attribute 0 not float2/float4"),
+    };
+    let tri = ty == PrimitiveType::Triangle && count >= 3 && count <= 64 && count % 3 == 0;
+    let strip = ty == PrimitiveType::TriangleStrip && count == 4;
+    if !(tri || strip) {
+        return Err("not a triangle list of <=64 or a 4-strip");
+    }
+    if !per_vertex || stride == 0 {
+        return Err("attribute 0 not per vertex");
+    }
+    let src = vbs.get(&bi).ok_or("attribute 0's buffer unbound")?.bytes().ok_or("attribute 0's buffer not CPU-visible")?;
+    // the transform: the first other vertex buffer of index below 8 holding 64 bytes
+    let mut m = None;
+    for k in 0..8u32 {
+        if k == bi {
+            continue;
+        }
+        if let Some(v) = vbs.get(&k) {
+            let b = v.bytes().ok_or("matrix buffer not CPU-visible")?;
+            if b.len() < 64 {
+                return Err("matrix buffer under 64 bytes");
+            }
+            let mut mm = [0f32; 16];
+            for (j, x) in mm.iter_mut().enumerate() {
+                *x = f32_at(b, j * 4).ok_or("matrix read")?;
+            }
+            m = Some(mm);
+            break;
+        }
+    }
+    let m = m.ok_or("no matrix buffer")?;
+    if m.iter().any(|x| !x.is_finite()) {
+        return Err("matrix not finite");
+    }
+    if m[0] == 0.0 || m[5] == 0.0 || [1, 2, 3, 4, 6, 7, 8, 9, 11].iter().any(|&i| m[i] != 0.0) || m[15] != 1.0 {
+        return Err("matrix not an axis-aligned 2D map");
+    }
+    if !(vp.iter().take(4).all(|v| v.is_finite()) && vp[2] > 0.0 && vp[3] > 0.0) {
+        return Err("viewport");
+    }
+    let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+    let (mut vx, mut vy) = ([0f32; 6], [0f32; 6]);
+    let mut z0 = 0f32;
+    for k in 0..count {
+        let v = vertex(k).ok_or("index")?;
+        if v < 0 {
+            return Err("index");
+        }
+        let o = v as usize * stride as usize + offset as usize;
+        let mut q = [0f32, 0.0, 0.0, 1.0];
+        for (j, x) in q.iter_mut().enumerate().take(comps) {
+            *x = f32_at(src, o + j * 4).ok_or("vertex past its buffer")?;
+        }
+        if q[3] != 1.0 || !q[0].is_finite() || !q[1].is_finite() || !q[2].is_finite() {
+            return Err("vertex w not 1 or not finite");
+        }
+        if k == 0 {
+            z0 = q[2];
+        } else if q[2] != z0 {
+            return Err("vertices of different z");
+        }
+        if k < 6 {
+            vx[k as usize] = q[0];
+            vy[k as usize] = q[1];
+        }
+        x0 = x0.min(q[0] as f64);
+        x1 = x1.max(q[0] as f64);
+        y0 = y0.min(q[1] as f64);
+        y1 = y1.max(q[1] as f64);
+    }
+    let cz = m[10] as f64 * z0 as f64 + m[14] as f64;
+    if !(0.0..=1.0).contains(&cz) {
+        return Err("z outside the clip volume");
+    }
+    let ax = vp[0] + (m[0] as f64 * x0 + m[12] as f64 + 1.0) * 0.5 * vp[2];
+    let bx = vp[0] + (m[0] as f64 * x1 + m[12] as f64 + 1.0) * 0.5 * vp[2];
+    let ay = vp[1] + (1.0 - (m[5] as f64 * y0 + m[13] as f64)) * 0.5 * vp[3];
+    let by = vp[1] + (1.0 - (m[5] as f64 * y1 + m[13] as f64)) * 0.5 * vp[3];
+    let b = [ax.min(bx), ay.min(by), ax.max(bx), ay.max(by)];
+    if b.iter().any(|v| !(v.abs() < 1e6)) {
+        return Err("box out of range");
+    }
+    // one rectangle: every vertex a corner; two triangles of three distinct corners sharing a diagonal, or a strip of
+    // the four whose middle two are opposite
+    let mut rect = false;
+    if x0 < x1 && y0 < y1 && count == if tri { 6 } else { 4 } {
+        let mut id = [0u32; 6];
+        let mut ok = true;
+        for k in 0..count as usize {
+            let (lx, hx) = (vx[k] == x0 as f32, vx[k] == x1 as f32);
+            let (ly, hy) = (vy[k] == y0 as f32, vy[k] == y1 as f32);
+            if !(lx || hx) || !(ly || hy) {
+                ok = false;
+                break;
+            }
+            id[k] = (hx as u32) | ((hy as u32) << 1);
+        }
+        if ok {
+            rect = if tri {
+                let distinct = |a: u32, b: u32, c: u32| a != b && a != c && b != c;
+                if !distinct(id[0], id[1], id[2]) || !distinct(id[3], id[4], id[5]) {
+                    false
+                } else {
+                    let ma = (1u32 << id[0]) | (1 << id[1]) | (1 << id[2]);
+                    let mb = (1u32 << id[3]) | (1 << id[4]) | (1 << id[5]);
+                    let sh = ma & mb;
+                    (ma | mb) == 15 && sh.count_ones() == 2 && (sh.trailing_zeros() ^ (31 - sh.leading_zeros())) == 3
+                }
+            } else {
+                let all = (1u32 << id[0]) | (1 << id[1]) | (1 << id[2]) | (1 << id[3]);
+                all == 15 && (id[1] ^ id[2]) == 3
+            };
+        }
+    }
+    Ok((b, rect))
+}
+
+/// The draws of a render pass a later cover hides (true: not drawn), by command index; empty: no culling.
+fn cull_pass(pass: &RenderPassDescriptor, cmds: &[RenderCmd]) -> Vec<bool> {
+    const SLACK: f64 = 1.0 / 64.0;
+    if runtime_flag("no-cull") || pass.depth.is_some() {
+        return Vec::new();
+    }
+    let Some(Some(c0)) = pass.colors.first() else { return Vec::new() };
+    if c0.texture.descriptor().sample_count > 1 {
+        return Vec::new();
+    }
+    let [w, h, _] = c0.texture.level_size(c0.level);
+    let (w, h) = (w as i32, h as i32);
+    let mut present = 0u8;
+    let mut att_mem: Vec<usize> = Vec::new();
+    for (i, c) in pass.colors.iter().enumerate().take(8) {
+        if let Some(c) = c {
+            present |= 1 << i;
+            att_mem.push(c.texture.memory_id());
+        }
+    }
+    let mut pso: Option<RenderPipelineState> = None;
+    // nothing to cull without a cover: a pass none of whose pipelines is an opaque quad writer is left alone (most
+    // passes; this analysis was 10% of the replay before, frametimes replay line of 307)
+    if !cmds.iter().any(|c| matches!(c, RenderCmd::Pipeline(p) if p.is_quad() && p.cull_info().opaque != 0)) {
+        return Vec::new();
+    }
+    let mut vbs: HashMap<u32, CullVb<'_>> = HashMap::new();
+    // texture slots bound to one of the pass's attachments (their count: a draw then may read an attachment)
+    let mut att_slots: HashMap<(u32, u32), bool> = HashMap::new();
+    let mut att_bound = 0usize;
+    let mut vp = [0.0, 0.0, w as f64, h as f64, 0.0, 1.0];
+    let mut sc = [0i32, 0, w, h];
+    let mut cull_none = true;
+    let mut notes: Vec<(usize, CullNote)> = Vec::new();
+    // CoreAnimation's quad vertex functions: iOS 16's fixed_vert_lph_spc (ios-redfin) and, assumed of the same layout
+    // (the matrix in the first other vertex buffer times attribute 0), iOS 27's generated Vfx* ones; the box checks
+    // refuse a layout that is not that, and the frametimes line counts why (cull_sample logs the first few)
+    let is_fixed = |p: &RenderPipelineState| p.is_quad();
+    let mut stats_guard = CULL_STATS.lock().unwrap_or_else(|e| e.into_inner());
+    let stats = stats_guard.get_or_insert_with(CullStats::default);
+    for (ci, c) in cmds.iter().enumerate() {
+        match c {
+            RenderCmd::Bind(Bind::Buffer(1, b, off, i)) => {
+                vbs.insert(*i, CullVb::Buf(b, *off));
+            }
+            RenderCmd::Bind(Bind::Bytes(1, v, i)) => {
+                vbs.insert(*i, CullVb::Bytes(v));
+            }
+            RenderCmd::Bind(Bind::Texture(s, t, i)) => {
+                let is_att = att_mem.contains(&t.memory_id());
+                if att_slots.insert((*s, *i), is_att).unwrap_or(false) {
+                    att_bound -= 1;
+                }
+                if is_att {
+                    att_bound += 1;
+                }
+            }
+            RenderCmd::Bind(_) => {}
+            RenderCmd::Pipeline(p) => pso = Some(p.clone()),
+            RenderCmd::Viewport(v) => vp = *v,
+            RenderCmd::Scissor(s) => {
+                sc = [s[0] as i32, s[1] as i32, (s[0] + s[2]) as i32, (s[1] + s[3]) as i32];
+            }
+            RenderCmd::ViewportAt(..) | RenderCmd::ScissorAt(..) => return Vec::new(),
+            RenderCmd::Raster(cull, _, _) => cull_none = *cull == CullMode::None,
+            RenderCmd::Draw(..) | RenderCmd::DrawIndexed(..) | RenderCmd::DrawIndirect(..) | RenderCmd::DrawIndexedIndirect(..) => {
+                let Some(p) = &pso else { continue };
+                let info = p.cull_info();
+                let mut n = CullNote { writes: info.writes & present, ..Default::default() };
+                let sampled = att_bound > 0;
+                n.reads = info.reads != 0 || sampled;
+                // the draw area: viewport (outward) within the scissor and the target
+                let area = [
+                    (vp[0].floor() as i32).max(sc[0]).max(0),
+                    (vp[1].floor() as i32).max(sc[1]).max(0),
+                    ((vp[0] + vp[2]).ceil() as i32).min(sc[2]).min(w),
+                    ((vp[1] + vp[3]).ceil() as i32).min(sc[3]).min(h),
+                ];
+                n.r = area;
+                let indirect = matches!(c, RenderCmd::DrawIndirect(..) | RenderCmd::DrawIndexedIndirect(..));
+                n.victim = n.writes != 0 && !info.side_effects && info.single_sample && !indirect;
+                let geo = match c {
+                    RenderCmd::Draw(ty, start, count, 1, _) if is_fixed(p) => {
+                        let s = *start as i64;
+                        Some(cull_vertex_box(&info, &vbs, *ty, *count, &|k| Some(s + k as i64), &vp))
+                    }
+                    RenderCmd::DrawIndexed(ty, count, it, ib, off, 1, bv, _) if is_fixed(p) => {
+                        let p8 = ib.contents();
+                        let isz = if *it == IndexType::UInt16 { 2usize } else { 4 };
+                        if p8.is_null() || *off + (*count as u64) * isz as u64 > ib.length() {
+                            Some(Err("index buffer not CPU-visible"))
+                        } else {
+                            let idx = unsafe { std::slice::from_raw_parts(p8.add(*off as usize), *count as usize * isz) };
+                            let bv = *bv as i64;
+                            Some(cull_vertex_box(
+                                &info,
+                                &vbs,
+                                *ty,
+                                *count,
+                                &|k| {
+                                    let k = k as usize * isz;
+                                    let v = if isz == 2 {
+                                        let t = u16::from_le_bytes([idx[k], idx[k + 1]]);
+                                        if t == 0xffff {
+                                            return None;
+                                        }
+                                        t as i64
+                                    } else {
+                                        let t = u32::from_le_bytes([idx[k], idx[k + 1], idx[k + 2], idx[k + 3]]);
+                                        if t == u32::MAX {
+                                            return None;
+                                        }
+                                        t as i64
+                                    };
+                                    Some(v + bv)
+                                },
+                                &vp,
+                            ))
+                        }
+                    }
+                    RenderCmd::Draw(..) | RenderCmd::DrawIndexed(..) if is_fixed(p) => Some(Err("instanced")),
+                    _ => None,
+                };
+                stats.draws += 1;
+                stats.victims += n.victim as u64;
+                if let Some(Err(why)) = &geo {
+                    *stats.why.entry(*why).or_insert(0) += 1;
+                    cull_sample(p, &info, &vbs, c, &vp, (w, h), why);
+                }
+                if let Some(Ok((b, rect))) = geo {
+                    stats.boxes += 1;
+                    stats.rects += rect as u64;
+                    // the pixels whose centres may lie inside the box: rounded outward, within the area
+                    n.r[0] = n.r[0].max((b[0] - 0.5 - SLACK).ceil() as i32);
+                    n.r[1] = n.r[1].max((b[1] - 0.5 - SLACK).ceil() as i32);
+                    n.r[2] = n.r[2].min((b[2] - 0.5 + SLACK).floor() as i32 + 1);
+                    n.r[3] = n.r[3].min((b[3] - 0.5 + SLACK).floor() as i32 + 1);
+                    let over = info.opaque & present;
+                    if rect && cull_none && !info.side_effects && over != 0 && over == n.writes {
+                        // the pixels inside the rectangle for certain: rounded inward, within the area and the viewport
+                        let c = [
+                            area[0].max((b[0] - 0.5 + SLACK).ceil() as i32).max(vp[0].ceil() as i32),
+                            area[1].max((b[1] - 0.5 + SLACK).ceil() as i32).max(vp[1].ceil() as i32),
+                            area[2].min((b[2] - 0.5 - SLACK).floor() as i32 + 1).min((vp[0] + vp[2]).floor() as i32),
+                            area[3].min((b[3] - 0.5 - SLACK).floor() as i32 + 1).min((vp[1] + vp[3]).floor() as i32),
+                        ];
+                        if c[0] < c[2] && c[1] < c[3] {
+                            stats.covers += 1;
+                            n.cover = true;
+                            n.over = over;
+                            n.c = c;
+                            n.full = c == [0, 0, w, h];
+                        }
+                    }
+                }
+                if n.r[0] >= n.r[2] || n.r[1] >= n.r[3] {
+                    n.r = [0; 4];
+                }
+                notes.push((ci, n));
+            }
+            _ => {}
+        }
+    }
+    if !notes.iter().any(|(_, n)| n.cover) {
+        return Vec::new();
+    }
+    let mut culled = 0u64;
+    for di in (0..notes.len()).rev() {
+        let o = notes[di].1;
+        if o.dead || !o.cover {
+            continue;
+        }
+        for ei in (0..di).rev() {
+            let f = notes[ei].1;
+            if f.dead || !f.victim || (f.writes & !o.over) != 0 || f.r[0] >= f.r[2] || f.r[1] >= f.r[3] {
+                continue;
+            }
+            if f.r[0] < o.c[0] || f.r[1] < o.c[1] || f.r[2] > o.c[2] || f.r[3] > o.c[3] {
+                continue;
+            }
+            // a drawn draw in between that reads an attachment and writes one the cover leaves, where it meets F
+            let keep = notes[ei + 1..di].iter().any(|(_, q)| {
+                !q.dead
+                    && q.reads
+                    && (q.writes & !o.over) != 0
+                    && q.r[0] < f.r[2]
+                    && f.r[0] < q.r[2]
+                    && q.r[1] < f.r[3]
+                    && f.r[1] < q.r[3]
+            });
+            if !keep {
+                notes[ei].1.dead = true;
+                culled += 1;
+            }
+        }
+    }
+    if culled == 0 {
+        return Vec::new();
+    }
+    CULLED.fetch_add(culled, std::sync::atomic::Ordering::Relaxed);
+    let mut dead = vec![false; cmds.len()];
+    for (ci, n) in &notes {
+        if n.dead {
+            dead[*ci] = true;
+        }
+    }
+    dead
+}
+
+/// Replays `recorded` onto `cb` after what it holds already (`keep`: the encoders eager replay put there); `finish`:
+/// the command buffer is committed (gallium flush) at the end.
+fn replay_into(
+    mut cb: CommandBuffer,
+    mut keep: Vec<Recorded>,
     recorded: Vec<Recorded>,
     snap: Option<(usize, Vec<Texture>)>,
+    finish: bool,
 ) -> (CommandBuffer, Vec<Recorded>, Vec<(u64, Texture)>) {
     let mut step = StepClock::new();
-    let mut cb = queue.command_buffer();
-    let mut keep = Vec::with_capacity(recorded.len());
+    keep.reserve(recorded.len());
     // the frametimes switch turns the phase clock on too: launch logs a slow commit's phases
-    let on = timing() || runtime_flag("frametimes");
+    // 343: the per-command phase clock only under /var/local/relish-nmb-frametimes-phases (was every frametimes run:
+    // a clock read per replayed command, ~10 per draw with the draw phases, each a kernel trap on the phone, on the
+    // encode thread that is now the frame's longest wait)
+    let on = timing() || runtime_flag("frametimes-phases");
     let mut t = on.then(Instant::now);
     let mut snaps: Vec<(u64, Texture)> = Vec::new();
     for (ri, r) in recorded.into_iter().enumerate() {
@@ -2592,7 +4109,7 @@ fn replay(
                     }
                     match tex.new_like() {
                         Ok(copy) => {
-                            let slices = if d.texture_type.is_array() { d.array_length.max(1) } else { 1 };
+                            let slices = d.texture_type.layers(d.array_length);
                             for level in 0..d.mipmap_level_count.max(1) {
                                 let size = tex.level_size(level);
                                 for slice in 0..slices {
@@ -2612,6 +4129,7 @@ fn replay(
             Recorded::Compute(cmds) => {
                 let mut enc = cb.compute_command_encoder();
                 for c in &cmds {
+                    replay_yield();
                     match c {
                         ComputeCmd::Bind(b) => bind_compute(&mut enc, clone_bind(b)),
                         ComputeCmd::Pipeline(p) => enc.set_compute_pipeline_state(p),
@@ -2673,7 +4191,17 @@ fn replay(
                         }
                         phase(on, 0, &mut t);
                         let mut cur_pipe: Option<u64> = None;
-                        for c in &cmds {
+                        let tc = on.then(Instant::now);
+                        let culled = cull_pass(&pass, &cmds);
+                        if let Some(tc) = tc {
+                            CULL_US.fetch_add(tc.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+                            t = Some(Instant::now());
+                        }
+                        for (ci, c) in cmds.iter().enumerate() {
+                            if culled.get(ci).copied().unwrap_or(false) {
+                                continue;
+                            }
+                            replay_yield();
                             if let RenderCmd::Pipeline(p) = c {
                                 cur_pipe = Some(p.id());
                             }
@@ -2717,6 +4245,7 @@ fn replay(
                                     enc.draw_indexed_primitives_indirect(*ty, *it, ib, *ioff, b, *off)
                                 }
                                 RenderCmd::DepthClamp(clamp) => enc.set_depth_clamp(*clamp),
+                                RenderCmd::DepthBias(b, s, c) => enc.set_depth_bias(*b, *s, *c),
                             }
                             phase(on, which, &mut t);
                             step.lap(|| format!("render {}", ["", "bind", "pipeline", "draw", "state"][which]));
@@ -2770,6 +4299,9 @@ fn replay(
         }
     }
     step.lap(|| "last encoder end".to_string());
+    if !finish {
+        return (cb, keep, snaps);
+    }
     cb.commit();
     // RELISH_NMB_SUBMIT_NOW=1 (or /var/local/relish-nmb-submit-now): the kernel gets the work before commit returns
     // instead of at the completion thread's first fence wait. Off: it did not stop WindowServer's black flicker, made
@@ -2800,7 +4332,7 @@ fn clone_bind(b: &Bind) -> Bind {
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_command_buffer_commit(c: *mut NmbCommandBuffer) -> bool {
-    entry(false, || {
+    entry_split(false, || {
         let cb = unsafe { obj_mut(c, "command buffer") }?;
         if cb.committed {
             return Err("commit of a committed command buffer".into());
@@ -2809,6 +4341,7 @@ pub unsafe extern "C" fn nmb_command_buffer_commit(c: *mut NmbCommandBuffer) -> 
             return Err("commit with an encoder still open".into());
         }
         cb.committed = true;
+        stall_watch_commit();
         let t_commit = timing().then(Instant::now);
         *cb.shared.state.lock().unwrap_or_else(|e| e.into_inner()) = (3, None); // scheduled
         let pending = Pending {
@@ -2820,8 +4353,15 @@ pub unsafe extern "C" fn nmb_command_buffer_commit(c: *mut NmbCommandBuffer) -> 
             signals: std::mem::take(&mut cb.signals),
             t_commit,
             t_commit_dbg: debug_clock(),
+            eager: cb.eager.take(),
+            eager_imp: cb.eager_imp.take(),
         };
         let waits = std::mem::take(&mut cb.waits);
+        // 340: on the replay thread, behind this process's earlier encoders and commits (the order is kept)
+        if replay_thread_on() {
+            replay_send(ReplayJob::Commit { id: cb.replay_id, pending, waits });
+            return Ok(true);
+        }
         if waits.iter().all(|(e, v)| e.value() >= *v) {
             for (f, ctx) in launch(pending)? {
                 later(move || unsafe { f(ctx as *mut c_void) });
@@ -2872,12 +4412,40 @@ struct Pending {
     t_commit: Option<Instant>,
     /// commit time with debug on (slow_note: commit to submit)
     t_commit_dbg: Option<Instant>,
+    /// the encoders eager replay already put on a gallium command buffer (eager_replay)
+    eager: Option<(CommandBuffer, Vec<Recorded>)>,
+    /// 341: their imported ranges, merged (None: walked again at commit, as before)
+    eager_imp: Option<Imported>,
+}
+
+/// 346: patch 0037's switch, as the C side reads it: batches touching shared BOs deferred. 348 (patch 0039): only
+/// under /var/local/relish-nmb-defer-shared. 353 (patch 0040): deferred unless /var/local/relish-nmb-flush-shared.
+fn defer_shared() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::path::Path::new("/var/local/relish-nmb-flush-shared").exists())
+}
+
+/// 353: with the shared batches deferred, the deferred submits are pushed to the submit queue after every this many
+/// encoders replayed early into a command buffer (and at its commit), so the GPU starts on a frame's first passes while
+/// the rest are replayed. /var/local/relish-nmb-flush-every holds the number (default 4; read once).
+fn flush_every() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::fs::read_to_string("/var/local/relish-nmb-flush-every").ok().and_then(|s| s.trim().parse().ok()).filter(|n| *n > 0).unwrap_or(4)
+    })
+}
+
+/// 348: freedreno's threaded submit is on (darwin_device.c) unless /var/local/relish-nmb-sync-submit exists
+fn threaded_submit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::path::Path::new("/var/local/relish-nmb-sync-submit").exists())
 }
 
 /// Replays `p` onto gallium and hands it to the completion thread (the big lock held); its scheduled handlers, for the
 /// caller to run outside the lock.
 fn launch(mut p: Pending) -> Result<Vec<Handler>> {
     let frame_start = runtime_flag("frametimes").then(Instant::now);
+    let run_start = frame_start.map(|_| thread_cpu_ns());
     // frametimes: the phase sums and compile counts before this commit, for the slow-commit line below
     let phases_before = frame_start.map(|_| {
         *COMPILES.lock().unwrap_or_else(|e| e.into_inner()) = [(0, 0.0); 4];
@@ -2887,7 +4455,27 @@ fn launch(mut p: Pending) -> Result<Vec<Handler>> {
             shader_stats(),
         )
     });
-    let (ranges, mirrors, attachment_only) = imported_ranges(&p.recorded);
+    // the commit flush and the mirrors: the encoders not replayed early (eager_replay flushed its own); the completion
+    // flush: every encoder of the command buffer
+    let commit_imp = imported_ranges(&p.recorded);
+    let mirrors = commit_imp.mirrors.clone();
+    let (ranges, attachment_only) = match p.eager.as_mut() {
+        // 341: the early encoders' ranges kept from their replay, merged with the rest's
+        Some((_, early)) if !early.is_empty() && p.eager_imp.is_some() && !runtime_flag("eager-imp-off") => {
+            let imp = merge_imported(p.eager_imp.take().unwrap(), &commit_imp);
+            (completion_ranges(&imp), imp.attachment_only)
+        }
+        Some((_, early)) if !early.is_empty() => {
+            let n = early.len();
+            let mut all = std::mem::take(early);
+            all.append(&mut p.recorded);
+            let imp = imported_ranges(&all);
+            p.recorded = all.split_off(n);
+            *early = all;
+            (completion_ranges(&imp), imp.attachment_only)
+        }
+        _ => (completion_ranges(&commit_imp), commit_imp.attachment_only.clone()),
+    };
     // mirrored no-copy buffers: the caller's bytes in before the replay that reads them
     for m in &mirrors {
         m.mirror_in();
@@ -2949,7 +4537,7 @@ fn launch(mut p: Pending) -> Result<Vec<Handler>> {
     }
     // /var/local/relish-nmb-no-commit-flush: a test (the commit flush left out)
     if !runtime_flag("no-commit-flush") {
-        flush_ranges_for_commit(&ranges, &attachment_only);
+        flush_ranges_for_commit(&commit_imp.ranges, &commit_imp);
     }
     // every render pass straight to memory or tiled in GMEM: force_sysmem()
     unsafe { crate::ffi::rg_set_force_sysmem(force_sysmem()) };
@@ -2975,7 +4563,8 @@ fn launch(mut p: Pending) -> Result<Vec<Handler>> {
         }
         (c.pass, texs)
     });
-    let (done, keep, snaps) = replay(&p.queue, p.recorded, snap);
+    let (gcb, early) = p.eager.take().unwrap_or_else(|| (p.queue.command_buffer(), Vec::new()));
+    let (done, keep, snaps) = replay_into(gcb, early, p.recorded, snap, true);
     let capture = capture.map(|mut c| {
         if let Some(w) = c.whole.as_mut() {
             for a in w.attachments.iter_mut() {
@@ -3015,14 +4604,33 @@ fn launch(mut p: Pending) -> Result<Vec<Handler>> {
             slow_note(&format!("commit to submit {total:.0} ms (replay {ms:.0} ms)"));
         }
     }
+    // 346: with patch 0037 deferring the batches that touch shared surfaces too, the command buffer's work goes to the
+    // kernel here, before commit returns and its scheduled handlers run: an app's waitUntilScheduled then promises the
+    // render server work the kernel already has. Left to the submit thread (345) it could come after the render
+    // server's own job that samples the surface: flicker across everything. One merged submit per command buffer on
+    // this thread instead of one per pass into a surface (~8 a frame in 344). Not under
+    // /var/local/relish-nmb-flush-shared (the passes into surfaces then go at once, and the rest on the submit thread).
+    let words = done.fence_words();
+    let presubmitted = match words {
+        // 348: also with the threaded submit: the queue has the command buffer's work in the kernel before commit
+        // returns (the wait is for the queue to catch up)
+        Some(w) if (defer_shared() || threaded_submit()) && !runtime_flag("lazy-submit") => {
+            let t = Instant::now();
+            let _ = fence_wait_detached(w, 1);
+            wait_stat(5, t, "");
+            true
+        }
+        _ => false,
+    };
     let job = InFlight {
-        words: done.fence_words(),
+        words,
+        presubmitted,
         cb: Locked((done, keep)),
         shared: p.shared,
         completed: p.completed,
         ranges,
         attachment_only,
-        frame: frame_start.map(|t| (t, Instant::now())),
+        frame: frame_start.map(|t| (t, Instant::now(), thread_cpu_ns().saturating_sub(run_start.unwrap_or(0)))),
         times: p.t_commit.map(|t| (t, Instant::now())),
         signals: p.signals,
         capture: Locked(capture),
@@ -3050,14 +4658,18 @@ pub unsafe extern "C" fn nmb_command_buffer_enqueue(c: *mut NmbCommandBuffer) ->
 /// Scheduling happens inside commit, so once committed it has happened.
 #[no_mangle]
 pub unsafe extern "C" fn nmb_command_buffer_wait_scheduled(c: *mut NmbCommandBuffer) -> bool {
-    let shared = entry(None, || Ok(Some(unsafe { obj(c, "command buffer") }?.shared.clone())));
+    // 341: no driver lock (the command buffer's shared state is its own, behind its own mutex): Core Animation's
+    // waitUntilScheduled waited here for the lock behind the encode thread's replays, up to 29 ms (slow entries
+    // nmb_command_buffer_wait_scheduled, pull340.txt). /var/local/relish-nmb-heap-queries-locked: locked, as before.
+    let shared = entry_unlocked(None, || Ok(Some(unsafe { obj(c, "command buffer") }?.shared.clone())));
     shared.is_some_and(|s| s.state.lock().unwrap_or_else(|e| e.into_inner()).0 >= 3)
 }
 
 /// 0 completed in time, 1 timed out (timeout_ms 0: no bound). Waits without the lock.
 #[no_mangle]
 pub unsafe extern "C" fn nmb_command_buffer_wait(c: *mut NmbCommandBuffer, timeout_ms: u64) -> i32 {
-    let Some(shared) = entry(None, || {
+    // 341: the lookup without the driver lock, as nmb_command_buffer_wait_scheduled
+    let Some(shared) = entry_unlocked(None, || {
         let cb = unsafe { obj(c, "command buffer") }?;
         if !cb.committed {
             return Err("wait on a command buffer that was not committed".into());
@@ -3066,6 +4678,8 @@ pub unsafe extern "C" fn nmb_command_buffer_wait(c: *mut NmbCommandBuffer, timeo
     }) else {
         return 1;
     };
+    let t_wait = Instant::now();
+    let _timed = Timed(3, t_wait, "cb wait");
     let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
     let deadline = (timeout_ms != 0).then(|| std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms));
     while st.0 < 4 {
@@ -3133,18 +4747,18 @@ fn new_encoder(c: *mut NmbCommandBuffer, kind: EncKind) -> Result<*mut NmbEncode
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_compute_encoder_new(c: *mut NmbCommandBuffer) -> *mut NmbEncoder {
-    entry(std::ptr::null_mut(), || new_encoder(c, EncKind::Compute(Vec::new())))
+    entry_split(std::ptr::null_mut(), || new_encoder(c, EncKind::Compute(Vec::new())))
 }
 
 /// MTLDispatchTypeConcurrent and Serial both run in order here.
 #[no_mangle]
 pub unsafe extern "C" fn nmb_compute_encoder_with_dispatch(c: *mut NmbCommandBuffer, _dispatch_type: u64) -> *mut NmbEncoder {
-    entry(std::ptr::null_mut(), || new_encoder(c, EncKind::Compute(Vec::new())))
+    entry_split(std::ptr::null_mut(), || new_encoder(c, EncKind::Compute(Vec::new())))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_blit_encoder_new(c: *mut NmbCommandBuffer) -> *mut NmbEncoder {
-    entry(std::ptr::null_mut(), || new_encoder(c, EncKind::Blit(Vec::new())))
+    entry_split(std::ptr::null_mut(), || new_encoder(c, EncKind::Blit(Vec::new())))
 }
 
 #[repr(C)]
@@ -3187,9 +4801,6 @@ fn load(l: u64) -> LoadAction {
 }
 
 fn pass(n: &NmbRenderPassDescriptor) -> Result<RenderPassDescriptor> {
-    if !n.visibility.is_null() {
-        return Err("visibility result buffers are not supported yet".into());
-    }
     let mut colors = Vec::new();
     for a in &n.colors {
         let Some(t) = (unsafe { a.texture.as_ref() }) else {
@@ -3230,7 +4841,7 @@ fn pass(n: &NmbRenderPassDescriptor) -> Result<RenderPassDescriptor> {
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_render_encoder_new(c: *mut NmbCommandBuffer, desc: *const NmbRenderPassDescriptor) -> *mut NmbEncoder {
-    entry(std::ptr::null_mut(), || {
+    entry_split(std::ptr::null_mut(), || {
         let n = unsafe { obj(desc, "pass descriptor") }?;
         if debug() {
             let a = |x: &NmbPassAttachment| {
@@ -3244,15 +4855,36 @@ pub unsafe extern "C" fn nmb_render_encoder_new(c: *mut NmbCommandBuffer, desc: 
         if p.colors.is_empty() && p.depth.is_none() {
             return Err("a render pass without attachments is not supported yet".into());
         }
-        new_encoder(c, EncKind::Render(Some(p), Vec::new()))
+        let e = new_encoder(c, EncKind::Render(Some(p), Vec::new()))?;
+        if let Some(vb) = unsafe { n.visibility.as_ref() } {
+            let area = n.width.max(1) * n.height.max(1) * n.samples.max(1);
+            VIS.lock().unwrap_or_else(|e| e.into_inner()).push((e as usize, Locked(vb.buf.clone()), area));
+            VIS_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(e)
     })
 }
 
+/// 358: visibility result buffers (occlusion queries), answered "visible": the render encoders with one, by encoder,
+/// with the pass's area (samples). setVisibilityResultMode: Boolean writes 1 and Counting the pass's area at its offset
+/// when it is set, so a game culling by them draws everything (correct, if not the saving it hoped for) instead of
+/// being refused (minecraftpe, 2026-12-20: "visibility result buffers are not supported yet", a black screen).
+static VIS: Mutex<Vec<(usize, Locked<Buffer>, u64)>> = Mutex::new(Vec::new());
+static VIS_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 #[no_mangle]
 pub unsafe extern "C" fn nmb_encoder_end(e: *mut NmbEncoder) -> bool {
-    entry(false, || {
+    entry_split(false, || {
         if e.is_null() {
             return Err("encoder is null".into());
+        }
+        // 358: its visibility buffer forgotten (VIS)
+        if VIS_N.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+            let mut v = VIS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(i) = v.iter().position(|x| x.0 == e as usize) {
+                v.swap_remove(i);
+                VIS_N.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         let enc = unsafe { Box::from_raw(e) };
         let cb = unsafe { obj_mut(enc.cb, "command buffer") }?;
@@ -3262,9 +4894,439 @@ pub unsafe extern "C" fn nmb_encoder_end(e: *mut NmbEncoder) -> bool {
             EncKind::Render(p, c) => Recorded::Render(p.ok_or("render encoder without its pass")?, c),
             EncKind::Blit(c) => Recorded::Blit(c),
         });
+        eager_replay(cb);
         Ok(true)
     })
 }
+
+/// Eager replay (2026-12-19): an ended encoder is replayed onto gallium at once, while the client records the next,
+/// instead of every encoder at commit. backboardd ends ~64 encoders a Control Center frame and their replay took ~7 ms
+/// of CPU (15 ms and more in heavy frames) between its commit and the GPU starting, longer than a 89.6 Hz frame. The
+/// work still reaches the kernel only as freedreno flushes it and the command buffer's own fence comes at commit.
+/// Kept at commit, as before: event waits (no eager replay once the command buffer waits on an event), mirrored no-copy
+/// buffers and shadow textures (an encoder using one stops eager replay: it and the rest replay at commit, in order),
+/// and the debug captures (no eager replay with debug on). The imported memory an early encoder uses is cache-flushed
+/// when it is replayed rather than at commit. /var/local/relish-nmb-no-eager: everything at commit, as before (read
+/// at every encoder end).
+fn eager_replay(cb: &mut NmbCommandBuffer) {
+    if cb.eager_stopped {
+        return;
+    }
+    // only when every earlier encoder went early: the one just ended is the only one waiting
+    if cb.recorded.len() != 1 || !cb.waits.is_empty() || debug() || runtime_flag("no-eager") || runtime_flag("nan-check") {
+        cb.eager_stopped = true;
+        return;
+    }
+    // 341: the encoder's imported ranges walked once (the mirror check, the flush and commit's completion ranges)
+    let imp = imported_ranges(&cb.recorded);
+    if !imp.mirrors.is_empty() || !shadow_textures(&cb.recorded).is_empty() {
+        cb.eager_stopped = true;
+        return;
+    }
+    let recorded = std::mem::take(&mut cb.recorded);
+    // 340: replayed on the replay thread, off the client's thread
+    if replay_thread_on() {
+        replay_send(ReplayJob::Encoder { id: cb.replay_id, queue: cb.queue.clone(), recorded, imp: Some(imp) });
+        return;
+    }
+    let first = cb.eager.is_none();
+    replay_early(&mut cb.eager, &mut cb.eager_flushed, &cb.queue, recorded, Some(&imp));
+    cb.eager_imp = match cb.eager_imp.take() {
+        Some(a) => Some(merge_imported(a, &imp)),
+        None if first => Some(imp),
+        None => None,
+    };
+}
+
+/// An ended encoder replayed onto the command buffer's gallium command buffer, its imported memory cache-flushed first
+/// (once per command buffer): eager_replay's work, on the client's thread or the replay thread.
+fn replay_early(
+    eager: &mut Option<(CommandBuffer, Vec<Recorded>)>,
+    eager_flushed: &mut Vec<((usize, u64), bool)>,
+    queue: &CommandQueue,
+    recorded: Vec<Recorded>,
+    known: Option<&Imported>,
+) {
+    let walked;
+    let imp = match known {
+        Some(i) => i,
+        None => {
+            walked = imported_ranges(&recorded);
+            &walked
+        }
+    };
+    let (ranges, attachment_only) = (imp.ranges.clone(), imp.attachment_only.clone());
+    // 354: timed only with frametimes on (two clock reads an encoder, each a kernel trap, 10-15k encoders per 10 s)
+    let t0 = runtime_flag("frametimes").then(Instant::now);
+    let fresh: Vec<(usize, u64)> = ranges
+        .into_iter()
+        .filter(|r| {
+            let att = attachment_only.contains(r);
+            !(eager_flushed.contains(&(*r, false)) || (att && eager_flushed.contains(&(*r, true))))
+        })
+        .collect();
+    if !fresh.is_empty() && !runtime_flag("no-commit-flush") {
+        flush_ranges_for_commit(&fresh, imp);
+    }
+    for r in fresh {
+        eager_flushed.push((r, attachment_only.contains(&r)));
+    }
+    if eager.is_none() {
+        unsafe { crate::ffi::rg_set_force_sysmem(force_sysmem()) };
+        unsafe { crate::ffi::rg_set_binning(!runtime_flag("nobin")) };
+        unsafe { crate::ffi::rg_set_alias_sample_flush(runtime_flag("alias-sample-flush")) };
+    }
+    let (gcb, keep) = eager.take().unwrap_or_else(|| (queue.command_buffer(), Vec::new()));
+    let (gcb, keep, _) = replay_into(gcb, keep, recorded, None, false);
+    if defer_shared() && keep.len() % flush_every() == 0 {
+        unsafe { crate::ffi::darwin_flush_pending() };
+    }
+    EAGER_ENCODERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Some(t0) = t0 {
+        EAGER_US.fetch_add(t0.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+    *eager = Some((gcb, keep));
+}
+
+// ---- 360: the stall watchdog ----------------------------------------------------------------------------------------
+// In an app (not the render server): once it has committed 2 command buffers (361; 30 in 360), a thread checks every second; when no
+// commit came for 2.5 s it notes every thread's stack (each thread suspended only while its registers and frame chain
+// are read with mach_vm_read_overwrite, no allocation meanwhile; symbols from dladdr after), once a stall, 4 times a
+// process. For apps that stop drawing (minecraftpe, 2026-12-20: one frame per screen rotation): where they wait.
+// /var/local/relish-nmb-no-stall-watch: off.
+
+static STALL_COMMITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static STALL_LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn stall_ms() -> u64 {
+    static T0: OnceLock<Instant> = OnceLock::new();
+    T0.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+fn stall_watch_commit() {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        if replay_thread_on() || std::path::Path::new("/var/local/relish-nmb-no-stall-watch").exists() {
+            return false;
+        }
+        extern "C" {
+            fn getprogname() -> *const c_char;
+        }
+        let me = unsafe { CStr::from_ptr(getprogname()) }.to_string_lossy().to_string();
+        // the system's own GPU clients are not watched (they draw on demand)
+        !matches!(me.as_str(), "backboardd" | "SpringBoard" | "MercuryPosterExtension" | "WidgetRenderer_Default" | "iconservicesagent" | "mediaanalysisd")
+    });
+    if !on {
+        return;
+    }
+    STALL_LAST_MS.store(stall_ms(), std::sync::atomic::Ordering::Relaxed);
+    // 361: from the 2nd commit (was the 30th: minecraftpe stops after ~4, so 360 never watched it)
+    if STALL_COMMITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 2 {
+        let _ = std::thread::Builder::new().name("relish-stall-watch".into()).spawn(stall_watch);
+    }
+}
+
+fn stall_watch() {
+    let mut dumps = 0;
+    let mut dumped_at = 0u64;
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(1000));
+        let last = STALL_LAST_MS.load(std::sync::atomic::Ordering::Relaxed);
+        if stall_ms().saturating_sub(last) < 2500 || last == dumped_at {
+            continue;
+        }
+        dumped_at = last;
+        dumps += 1;
+        note(&format!("stall: no command buffer committed for {} ms ({} committed); thread stacks:", stall_ms() - last, STALL_COMMITS.load(std::sync::atomic::Ordering::Relaxed)));
+        dump_thread_stacks();
+        if dumps >= 4 {
+            return;
+        }
+    }
+}
+
+fn dump_thread_stacks() {
+    extern "C" {
+        static mach_task_self_: u32;
+        fn task_threads(task: u32, list: *mut *mut u32, count: *mut u32) -> i32;
+        fn mach_thread_self() -> u32;
+        fn thread_suspend(t: u32) -> i32;
+        fn thread_resume(t: u32) -> i32;
+        fn thread_get_state(t: u32, flavor: i32, state: *mut u32, count: *mut u32) -> i32;
+        fn mach_vm_read_overwrite(task: u32, addr: u64, size: u64, data: u64, out: *mut u64) -> i32;
+        fn mach_port_deallocate(task: u32, name: u32) -> i32;
+        fn vm_deallocate(task: u32, addr: usize, size: usize) -> i32;
+        fn pthread_from_mach_thread_np(t: u32) -> *mut c_void;
+        fn pthread_getname_np(th: *mut c_void, name: *mut c_char, len: usize) -> i32;
+        fn dladdr(addr: *const c_void, info: *mut DlInfo) -> i32;
+    }
+    #[repr(C)]
+    struct DlInfo {
+        fname: *const c_char,
+        fbase: *mut c_void,
+        sname: *const c_char,
+        saddr: *mut c_void,
+    }
+    const MASK: u64 = 0x0000_007F_FFFF_FFFF;
+    let task = unsafe { mach_task_self_ };
+    let me = unsafe { mach_thread_self() };
+    let (mut list, mut count) = (std::ptr::null_mut::<u32>(), 0u32);
+    if unsafe { task_threads(task, &mut list, &mut count) } != 0 {
+        return;
+    }
+    let threads: Vec<u32> = unsafe { std::slice::from_raw_parts(list, count as usize) }.to_vec();
+    let mut stacks: Vec<(u32, [u64; 24], usize)> = Vec::with_capacity(threads.len());
+    for &t in &threads {
+        if t == me {
+            continue;
+        }
+        let mut pcs = [0u64; 24];
+        let mut n = 0;
+        if unsafe { thread_suspend(t) } == 0 {
+            // ARM_THREAD_STATE64 (flavor 6, 68 words): x0-x28, fp, lr, sp, pc, cpsr, flags
+            let mut st = [0u64; 34];
+            let mut words: u32 = 68;
+            if unsafe { thread_get_state(t, 6, st.as_mut_ptr().cast(), &mut words) } == 0 {
+                let (mut fp, lr, pc) = (st[29] & MASK, st[30] & MASK, st[32] & MASK);
+                pcs[0] = pc;
+                pcs[1] = lr;
+                n = 2;
+                while n < pcs.len() && fp != 0 && fp % 8 == 0 {
+                    let mut frame = [0u64; 2];
+                    let mut got = 0u64;
+                    if unsafe { mach_vm_read_overwrite(task, fp, 16, frame.as_mut_ptr() as u64, &mut got) } != 0 || got != 16 {
+                        break;
+                    }
+                    let ret = frame[1] & MASK;
+                    if ret == 0 {
+                        break;
+                    }
+                    pcs[n] = ret;
+                    n += 1;
+                    let next = frame[0] & MASK;
+                    if next <= fp {
+                        break;
+                    }
+                    fp = next;
+                }
+            }
+            unsafe { thread_resume(t) };
+        }
+        stacks.push((t, pcs, n));
+    }
+    for (t, pcs, n) in stacks {
+        let mut name = [0 as c_char; 64];
+        let th = unsafe { pthread_from_mach_thread_np(t) };
+        if !th.is_null() {
+            unsafe { pthread_getname_np(th, name.as_mut_ptr(), name.len()) };
+        }
+        let tname = unsafe { CStr::from_ptr(name.as_ptr()) }.to_string_lossy().to_string();
+        let frames: Vec<String> = pcs[..n]
+            .iter()
+            .map(|&pc| {
+                let mut info = DlInfo { fname: std::ptr::null(), fbase: std::ptr::null_mut(), sname: std::ptr::null(), saddr: std::ptr::null_mut() };
+                if unsafe { dladdr(pc as *const c_void, &mut info) } == 0 || info.fname.is_null() {
+                    return format!("{pc:#x}");
+                }
+                let image = unsafe { CStr::from_ptr(info.fname) }.to_string_lossy();
+                let image = image.rsplit('/').next().unwrap_or("?").to_string();
+                let off = pc - info.fbase as u64;
+                if info.sname.is_null() {
+                    format!("{image}+{off:#x}")
+                } else {
+                    let sym = unsafe { CStr::from_ptr(info.sname) }.to_string_lossy();
+                    format!("{image}+{off:#x} {sym}+{:#x}", pc - info.saddr as u64)
+                }
+            })
+            .collect();
+        note(&format!("stall thread {t:#x} \"{tname}\": {}", frames.join(" <- ")));
+    }
+    for &t in &threads {
+        unsafe { mach_port_deallocate(task, t) };
+    }
+    unsafe { vm_deallocate(task, list as usize, count as usize * 4) };
+}
+
+// ---- 340: the replay thread ---------------------------------------------------------------------------------------
+
+/// The replay thread (340): for the processes named in /var/local/relish-nmb-replay-thread-for (one a line, read when
+/// the process starts), ended encoders are replayed onto gallium and command buffers committed on a thread of relish's
+/// own, in the order the client ended and committed them, instead of on the client's thread. backboardd spent ~4 ms
+/// of each frame on Core Animation's thread in eager replay (encoders replayed early 2.2-2.3 s per 10 s, pull339.txt)
+/// with the 11.1 ms frame budget already tight; on the replay thread Core Animation records its next work while the
+/// last is replayed. Every job runs under the driver lock, as everything that touches relish's objects does; a waiter
+/// (waitUntilCompleted) waits for the completion as before, which comes only after the replay thread submitted. Off
+/// with debug on.
+fn replay_thread_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        // 350: /var/local/relish-nmb-replay-thread-off: off for every process (the install script lists backboardd)
+        if debug() || std::path::Path::new("/var/local/relish-nmb-replay-thread-off").exists() {
+            return false;
+        }
+        extern "C" {
+            fn getprogname() -> *const c_char;
+        }
+        let me = unsafe { CStr::from_ptr(getprogname()) }.to_string_lossy().to_string();
+        let on = std::fs::read_to_string("/var/local/relish-nmb-replay-thread-for")
+            .map(|s| s.lines().any(|l| l.trim() == me))
+            .unwrap_or(false);
+        if on {
+            note(&format!("replay thread: {me} replays its encoders and commits on relish-nmb-replay"));
+        }
+        on
+    })
+}
+
+enum ReplayJob {
+    /// an ended encoder of command buffer `id`, replayed early onto its gallium command buffer (350: with its imported
+    /// ranges, walked on the encode thread)
+    Encoder { id: u64, queue: CommandQueue, recorded: Vec<Recorded>, imp: Option<Imported> },
+    /// command buffer `id` committed: its early encoders joined to the rest, and launched (or, waiting on events, on
+    /// an event-wait thread as before)
+    Commit { id: u64, pending: Pending, waits: Vec<(Arc<EventInner>, u64)> },
+    /// command buffer `id` released without a commit
+    Forget(u64),
+}
+
+/// Sends a job to the replay thread (called under the driver lock: the job's objects move, nothing is cloned).
+fn replay_send(job: ReplayJob) {
+    if replayer().lock().unwrap_or_else(|e| e.into_inner()).send(Locked(job)).is_err() {
+        note("the replay thread is gone");
+    }
+}
+
+fn replayer() -> &'static Mutex<std::sync::mpsc::Sender<Locked<ReplayJob>>> {
+    static TX: OnceLock<Mutex<std::sync::mpsc::Sender<Locked<ReplayJob>>>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Locked<ReplayJob>>();
+        std::thread::Builder::new()
+            .name("relish-nmb-replay".into())
+            .spawn(move || {
+                extern "C" {
+                    fn pthread_set_qos_class_self_np(qos: u32, relative_priority: i32) -> i32;
+                }
+                unsafe { pthread_set_qos_class_self_np(0x21, 0) }; // user-interactive, as the completion thread
+                // each command buffer's early encoders: (gallium command buffer and what it names, ranges flushed)
+                let mut early: HashMap<u64, Early> = HashMap::new();
+                // 351: the jobs waiting when the lock is taken are done under that one holding (each encoder's replay
+                // still lends it to Core Animation between commands, replay_yield): 350 took it again for every
+                // encoder and waited 0.5-0.9 s per 10 s behind Core Animation's texture creation (pull350.txt).
+                // The scheduled handlers of the commits launched run once it is let go.
+                // 358: the next job polled for a while before the thread parks: each encoder end that found it parked
+                // woke it with a kernel call from the frontend's encode thread (SyncWaker::notify from replay_send
+                // ~220 samples, the replay thread's park ~150, prof357-switcher.txt); polling, the sender sees no
+                // sleeper and makes none. /var/local/relish-nmb-replay-spin: the polls (default 4096, ~1-2 ms; 0: park
+                // at once as before), read when the thread starts.
+                let polls: u32 = std::fs::read_to_string("/var/local/relish-nmb-replay-spin")
+                    .ok()
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(4096)
+                    .min(1 << 20);
+                let next_job = || -> Option<Locked<ReplayJob>> {
+                    for _ in 0..polls {
+                        match rx.try_recv() {
+                            Ok(j) => return Some(j),
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => return None,
+                            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                                for _ in 0..16 {
+                                    std::hint::spin_loop();
+                                }
+                            }
+                        }
+                    }
+                    rx.recv().ok()
+                };
+                while let Some(first) = next_job() {
+                    let mut scheduled: Vec<Handler> = Vec::new();
+                    let g = big();
+                    HELD.with(|h| *h.borrow_mut() = Some(g));
+                    let held = hold_sampled().then(Instant::now);
+                    let mut next = Some(first);
+                    let mut n = 0;
+                    while let Some(job) = next.take() {
+                        // a commit ends the holding: its scheduled handlers (Core Animation's waitUntilScheduled)
+                        // do not wait for the next frame's encoders
+                        let commit = matches!(job.0, ReplayJob::Commit { .. });
+                        replay_job(job.0, &mut early, &mut scheduled);
+                        n += 1;
+                        // at most 32 jobs a holding, then the lock goes back to the others for a moment
+                        if !commit && n < 32 {
+                            next = rx.try_recv().ok();
+                        }
+                    }
+                    if let Some(t) = held {
+                        hold_stat("replay thread", t);
+                    }
+                    drop(HELD.with(|h| h.borrow_mut().take()));
+                    run_later();
+                    for (f, ctx) in scheduled {
+                        unsafe { f(ctx as *mut c_void) };
+                    }
+                }
+            })
+            .expect("relish-nmb-replay thread");
+        Mutex::new(tx)
+    })
+}
+
+/// 351: one replay-thread job, under the driver lock (held as an entry holds it); the scheduled handlers of a commit
+/// launched here go to `scheduled`, for after the lock
+type Early = (Option<(CommandBuffer, Vec<Recorded>)>, Vec<((usize, u64), bool)>);
+fn replay_job(job: ReplayJob, early: &mut HashMap<u64, Early>, scheduled: &mut Vec<Handler>) {
+    match job {
+        ReplayJob::Encoder { id, queue, recorded, imp } => {
+            let e = early.entry(id).or_insert_with(|| (None, Vec::new()));
+            let r = catch_unwind(AssertUnwindSafe(|| replay_early(&mut e.0, &mut e.1, &queue, recorded, imp.as_ref())));
+            if r.is_err() {
+                note("relish-metal panicked replaying an encoder on the replay thread");
+            }
+        }
+        ReplayJob::Commit { id, mut pending, waits } => {
+            if let Some((eager, _)) = early.remove(&id) {
+                pending.eager = eager;
+            }
+            if waits.iter().all(|(e, v)| e.value() >= *v) {
+                match catch_unwind(AssertUnwindSafe(|| launch(pending))) {
+                    Ok(Ok(s)) => scheduled.extend(s),
+                    Ok(Err(e)) => note_refusal(&format!("command buffer failed on the replay thread: {e}")),
+                    Err(_) => note("relish-metal panicked launching a command buffer on the replay thread"),
+                }
+            } else {
+                // as commit does: a thread waits for the events, then launches under the lock
+                let pending = Locked(pending);
+                let _ = std::thread::Builder::new().name("relish-nmb-event-wait".into()).spawn(move || {
+                    for (e, v) in &waits {
+                        if !e.wait(*v, 2000) {
+                            note(&format!("a command buffer's event wait for value {v} timed out (2 s): it runs anyway"));
+                        }
+                    }
+                    let pending = pending;
+                    let scheduled = {
+                        let _g = big();
+                        launch(pending.0).unwrap_or_else(|e| {
+                            note(&format!("a command buffer that waited on an event: {e}"));
+                            Vec::new()
+                        })
+                    };
+                    run_later();
+                    for (f, ctx) in scheduled {
+                        unsafe { f(ctx as *mut c_void) };
+                    }
+                });
+            }
+        }
+        ReplayJob::Forget(id) => {
+            early.remove(&id);
+        }
+    }
+}
+
+/// eager replay's time (flush and replay), microseconds, for the frametimes line
+static EAGER_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// encoders replayed early, for the frametimes line
+static EAGER_ENCODERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_encoder_discard(e: *mut NmbEncoder) {
@@ -3298,7 +5360,7 @@ fn stage_of(enc: &NmbEncoder, stage: u32) -> Result<u32> {
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_encoder_set_buffer(e: *mut NmbEncoder, stage: u32, b: *mut NmbBuffer, offset: u64, index: u32) -> bool {
-    entry(false, || {
+    entry_split(false, || {
         let enc = unsafe { obj_mut(e, "encoder") }?;
         let stage = stage_of(enc, stage)?;
         let buf = unsafe { obj(b, "buffer") }?.buf.clone();
@@ -3309,7 +5371,7 @@ pub unsafe extern "C" fn nmb_encoder_set_buffer(e: *mut NmbEncoder, stage: u32, 
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_encoder_set_buffer_offset(e: *mut NmbEncoder, stage: u32, offset: u64, index: u32) -> bool {
-    entry(false, || {
+    entry_split(false, || {
         let enc = unsafe { obj_mut(e, "encoder") }?;
         let stage = stage_of(enc, stage)?;
         let buf = enc.slots.get(&(stage, index)).cloned().ok_or("setBufferOffset on a slot without a buffer")?;
@@ -3319,7 +5381,7 @@ pub unsafe extern "C" fn nmb_encoder_set_buffer_offset(e: *mut NmbEncoder, stage
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_encoder_set_bytes(e: *mut NmbEncoder, stage: u32, bytes: *const c_void, length: usize, index: u32) -> bool {
-    entry(false, || {
+    entry_split(false, || {
         let enc = unsafe { obj_mut(e, "encoder") }?;
         let stage = stage_of(enc, stage)?;
         let data = if length == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(bytes as *const u8, length) }.to_vec() };
@@ -3330,7 +5392,7 @@ pub unsafe extern "C" fn nmb_encoder_set_bytes(e: *mut NmbEncoder, stage: u32, b
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_encoder_set_texture(e: *mut NmbEncoder, stage: u32, t: *mut NmbTexture, index: u32) -> bool {
-    entry(false, || {
+    entry_split(false, || {
         let enc = unsafe { obj_mut(e, "encoder") }?;
         let stage = stage_of(enc, stage)?;
         let Some(t) = (unsafe { t.as_ref() }) else { return Ok(true) }; // unbinding: nothing to replay
@@ -3340,7 +5402,7 @@ pub unsafe extern "C" fn nmb_encoder_set_texture(e: *mut NmbEncoder, stage: u32,
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_encoder_set_sampler(e: *mut NmbEncoder, stage: u32, s: *mut NmbSampler, index: u32) -> bool {
-    entry(false, || {
+    entry_split(false, || {
         let enc = unsafe { obj_mut(e, "encoder") }?;
         let stage = stage_of(enc, stage)?;
         let Some(s) = (unsafe { s.as_ref() }) else { return Ok(true) };
@@ -3371,7 +5433,7 @@ fn blit_cmds(e: *mut NmbEncoder) -> Result<&'static mut Vec<BlitCmd>> {
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_compute_set_pipeline(e: *mut NmbEncoder, p: *mut NmbComputePipeline) -> bool {
-    entry(false, || {
+    entry_split(false, || {
         let pso = unsafe { obj(p, "pipeline") }?.pso.clone();
         compute_cmds(e)?.push(ComputeCmd::Pipeline(pso));
         Ok(true)
@@ -3380,7 +5442,7 @@ pub unsafe extern "C" fn nmb_compute_set_pipeline(e: *mut NmbEncoder, p: *mut Nm
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_compute_set_threadgroup_memory(e: *mut NmbEncoder, length: u32, index: u32) -> bool {
-    entry(false, || {
+    entry_split(false, || {
         compute_cmds(e)?.push(ComputeCmd::Threadgroup(length, index));
         Ok(true)
     })
@@ -3393,7 +5455,7 @@ fn three(p: *const u64) -> Result<[u32; 3]> {
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_compute_dispatch(e: *mut NmbEncoder, size: *const u64, per_group: *const u64, threads: bool) -> bool {
-    entry(false, || {
+    entry_split(false, || {
         let (n, per) = (three(size)?, three(per_group)?);
         let cmds = compute_cmds(e)?;
         if debug() {
@@ -3415,7 +5477,7 @@ pub unsafe extern "C" fn nmb_compute_dispatch(e: *mut NmbEncoder, size: *const u
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_render_set_pipeline(e: *mut NmbEncoder, p: *mut NmbRenderPipeline) -> bool {
-    entry(false, || {
+    entry_split(false, || {
         let pso = unsafe { obj(p, "pipeline") }?.pso.clone();
         render_cmds(e)?.push(RenderCmd::Pipeline(pso));
         Ok(true)
@@ -3424,7 +5486,7 @@ pub unsafe extern "C" fn nmb_render_set_pipeline(e: *mut NmbEncoder, p: *mut Nmb
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_render_set_depth_stencil(e: *mut NmbEncoder, s: *mut NmbDepthStencil) -> bool {
-    entry(false, || {
+    entry_split(false, || {
         let dss = unsafe { s.as_ref() }.and_then(|s| s.dss.clone());
         render_cmds(e)?.push(RenderCmd::DepthStencil(dss));
         Ok(true)
@@ -3433,7 +5495,7 @@ pub unsafe extern "C" fn nmb_render_set_depth_stencil(e: *mut NmbEncoder, s: *mu
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_render_set_viewport(e: *mut NmbEncoder, v: *const f64) -> bool {
-    entry(false, || {
+    entry_split(false, || {
         let v = unsafe { std::slice::from_raw_parts(v.as_ref().ok_or("viewport is null")?, 6) };
         render_cmds(e)?.push(RenderCmd::Viewport([v[0], v[1], v[2], v[3], v[4], v[5]]));
         Ok(true)
@@ -3450,7 +5512,7 @@ pub unsafe extern "C" fn nmb_render_set_viewports(e: *mut NmbEncoder, values: *c
     if count == 0 {
         return true;
     }
-    entry(false, || {
+    entry_split(false, || {
         let v = unsafe { std::slice::from_raw_parts(values.as_ref().ok_or("viewports are null")?, 6 * count) };
         let cmds = render_cmds(e)?;
         cmds.push(RenderCmd::Viewport([v[0], v[1], v[2], v[3], v[4], v[5]]));
@@ -3464,7 +5526,7 @@ pub unsafe extern "C" fn nmb_render_set_viewports(e: *mut NmbEncoder, values: *c
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_render_set_scissor(e: *mut NmbEncoder, r: *const u64) -> bool {
-    entry(false, || {
+    entry_split(false, || {
         let r = unsafe { std::slice::from_raw_parts(r.as_ref().ok_or("scissor is null")?, 4) };
         render_cmds(e)?.push(RenderCmd::Scissor([r[0] as u32, r[1] as u32, r[2] as u32, r[3] as u32]));
         Ok(true)
@@ -3480,7 +5542,7 @@ pub unsafe extern "C" fn nmb_render_set_scissors(e: *mut NmbEncoder, values: *co
     if count == 0 {
         return true;
     }
-    entry(false, || {
+    entry_split(false, || {
         let r = unsafe { std::slice::from_raw_parts(values.as_ref().ok_or("scissors are null")?, 4 * count) };
         let cmds = render_cmds(e)?;
         cmds.push(RenderCmd::Scissor([r[0] as u32, r[1] as u32, r[2] as u32, r[3] as u32]));
@@ -3494,7 +5556,7 @@ pub unsafe extern "C" fn nmb_render_set_scissors(e: *mut NmbEncoder, values: *co
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_render_set_raster(e: *mut NmbEncoder, cull: u64, winding: u64, fill: u64) -> bool {
-    entry(false, || {
+    entry_split(false, || {
         let cull = match cull {
             1 => CullMode::Front,
             2 => CullMode::Back,
@@ -3508,7 +5570,7 @@ pub unsafe extern "C" fn nmb_render_set_raster(e: *mut NmbEncoder, cull: u64, wi
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_render_set_stencil_reference(e: *mut NmbEncoder, front: u32, back: u32) -> bool {
-    entry(false, || {
+    entry_split(false, || {
         render_cmds(e)?.push(RenderCmd::StencilRef(front, back));
         Ok(true)
     })
@@ -3516,21 +5578,23 @@ pub unsafe extern "C" fn nmb_render_set_stencil_reference(e: *mut NmbEncoder, fr
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_render_set_blend_color(e: *mut NmbEncoder, c: *const f32) -> bool {
-    entry(false, || {
+    entry_split(false, || {
         let c = unsafe { std::slice::from_raw_parts(c.as_ref().ok_or("color is null")?, 4) };
         render_cmds(e)?.push(RenderCmd::BlendColor([c[0], c[1], c[2], c[3]]));
         Ok(true)
     })
 }
 
-/// Only no bias yet.
+/// relish 364: depth bias (gallium's polygon offset; was refused unless zero, which refused Minecraft's command buffers).
 #[no_mangle]
-pub unsafe extern "C" fn nmb_render_set_depth_bias(_e: *mut NmbEncoder, bias: f32, slope_scale: f32, _clamp: f32) -> bool {
-    if bias != 0.0 || slope_scale != 0.0 {
-        set_error("depth bias is not supported yet");
-        return false;
-    }
-    true
+pub unsafe extern "C" fn nmb_render_set_depth_bias(e: *mut NmbEncoder, bias: f32, slope_scale: f32, clamp: f32) -> bool {
+    entry_split(false, || {
+        if !bias.is_finite() || !slope_scale.is_finite() || !clamp.is_finite() {
+            return Err("depth bias is not a finite number".into());
+        }
+        render_cmds(e)?.push(RenderCmd::DepthBias(bias, slope_scale, clamp));
+        Ok(true)
+    })
 }
 
 /// The store actions: gallium always stores what a pass drew.
@@ -3566,7 +5630,7 @@ fn index_type(t: u64) -> IndexType {
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_render_draw(e: *mut NmbEncoder, prim: u64, start: u32, count: u32, instances: u32, base_instance: u32) -> bool {
-    entry(false, || {
+    entry_split(false, || {
         render_cmds(e)?.push(RenderCmd::Draw(primitive(prim)?, start, count, instances, base_instance));
         Ok(true)
     })
@@ -3584,7 +5648,7 @@ pub unsafe extern "C" fn nmb_render_draw_indexed(
     base_vertex: i32,
     base_instance: u32,
 ) -> bool {
-    entry(false, || {
+    entry_split(false, || {
         let ib = unsafe { obj(indices, "index buffer") }?.buf.clone();
         render_cmds(e)?.push(RenderCmd::DrawIndexed(primitive(prim)?, count, index_type(it), ib, offset, instances, base_vertex, base_instance));
         Ok(true)
@@ -3593,7 +5657,7 @@ pub unsafe extern "C" fn nmb_render_draw_indexed(
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_render_draw_indirect(e: *mut NmbEncoder, prim: u64, indirect: *mut NmbBuffer, offset: u64) -> bool {
-    entry(false, || {
+    entry_split(false, || {
         let b = unsafe { obj(indirect, "indirect buffer") }?.buf.clone();
         render_cmds(e)?.push(RenderCmd::DrawIndirect(primitive(prim)?, b, offset));
         Ok(true)
@@ -3610,7 +5674,7 @@ pub unsafe extern "C" fn nmb_render_draw_indexed_indirect(
     indirect: *mut NmbBuffer,
     indirect_offset: u64,
 ) -> bool {
-    entry(false, || {
+    entry_split(false, || {
         let ib = unsafe { obj(indices, "index buffer") }?.buf.clone();
         let b = unsafe { obj(indirect, "indirect buffer") }?.buf.clone();
         render_cmds(e)?.push(RenderCmd::DrawIndexedIndirect(primitive(prim)?, index_type(it), ib, index_offset, b, indirect_offset));
@@ -3627,7 +5691,7 @@ pub unsafe extern "C" fn nmb_blit_copy_buffer(
     dof: u64,
     size: u64,
 ) -> bool {
-    entry(false, || {
+    entry_split(false, || {
         let (s, d) = (unsafe { obj(s, "source") }?.buf.clone(), unsafe { obj(d, "destination") }?.buf.clone());
         blit_cmds(e)?.push(BlitCmd::CopyBuffer(s, so, d, dof, size));
         Ok(true)
@@ -3636,7 +5700,7 @@ pub unsafe extern "C" fn nmb_blit_copy_buffer(
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_blit_fill_buffer(e: *mut NmbEncoder, b: *mut NmbBuffer, start: u64, end: u64, value: u8) -> bool {
-    entry(false, || {
+    entry_split(false, || {
         let b = unsafe { obj(b, "buffer") }?.buf.clone();
         blit_cmds(e)?.push(BlitCmd::Fill(b, start, end, value));
         Ok(true)
@@ -3656,7 +5720,7 @@ pub unsafe extern "C" fn nmb_blit_copy_texture(
     dl: u64,
     dorig: *const u64,
 ) -> bool {
-    entry(false, || {
+    entry_split(false, || {
         let (st, dt) = (unsafe { obj(s, "source") }?.tex.clone(), unsafe { obj(d, "destination") }?.tex.clone());
         if debug() {
             dlog!("blit texture {:#x} -> {:#x}", st.id(), dt.id());
@@ -3675,10 +5739,16 @@ pub unsafe extern "C" fn nmb_command_buffer_keep(_c: *const NmbCommandBuffer, _w
     true
 }
 
-/// IOSurface seeds tell the bridge when the CPU wrote a surface (to skip copies); relish-metal reads surfaces in
-/// place, so it needs none.
+/// IOSurface seeds tell when a CPU wrote a surface: relish-metal keeps the reader on the buffer and skips the commit
+/// flush of a surface the GPU only reads while its seed has not changed (SEED_CLEAN, 329). The frontend keeps the
+/// surface (the reader's context) until the buffer is released.
 #[no_mangle]
-pub unsafe extern "C" fn nmb_buffer_set_surface_seed_source(_b: *mut NmbBuffer, _seed: *const c_void, _context: *const c_void) -> bool {
+pub unsafe extern "C" fn nmb_buffer_set_surface_seed_source(b: *mut NmbBuffer, seed: *const c_void, context: *const c_void) -> bool {
+    if b.is_null() {
+        return false;
+    }
+    let _g = big();
+    unsafe { (*b).buf.set_seed_source(seed as usize, context as usize) };
     true
 }
 
@@ -4423,25 +6493,180 @@ pub unsafe extern "C" fn nmb_binary_archive_add_compute_descriptor(_a: *mut NmbB
     true
 }
 
-// ---- pipeline reflection: not yet (Metal lets a pipeline come without it)
+// ---- pipeline reflection (358) ----------------------------------------------------------------------------------
+// The `reflection:` of a pipeline's creation, as the frontend's JSON (NativeBridgeMetalFrontend.mm reflectionJSON):
+// {"vertex":[..],"fragment":[..]} for a render pipeline, {"bindings":[..]} for a compute one, each argument with its
+// name, type (MTLBindingType, which MTLArgumentType's first values are), access, index, use and its buffer, threadgroup
+// or texture details. metal2vulkan derives it from the functions' AIR (RenderPipelineDescriptor::reflection). Refused
+// before ("pipeline reflection is not supported yet": minecraftpe, 2026-12-20, which reads its uniforms' layout from it).
 
-#[no_mangle]
-pub unsafe extern "C" fn nmb_render_pipeline_reflection(_d: *const c_void) -> *mut c_void {
-    entry(std::ptr::null_mut(), || Err("pipeline reflection is not supported yet".into()))
+pub struct NmbReflection {
+    json: CString,
+}
+
+/// the device of the last render pipeline made (a render pipeline's reflection needs one; the frontend asks for it
+/// right after making the pipeline)
+static REFLECT_DEV: Mutex<Option<Locked<Device>>> = Mutex::new(None);
+
+fn rj_struct(st: &metal2vulkan::reflection::StructType) -> String {
+    let m: Vec<String> = st.members().iter().map(rj_member).collect();
+    format!("{{\"members\":[{}]}}", m.join(","))
+}
+
+fn rj_member(m: &metal2vulkan::reflection::StructMember) -> String {
+    let mut f = vec![
+        format!("\"name\":{}", jstr(m.name())),
+        format!("\"offset\":{}", m.offset()),
+        format!("\"dataType\":{}", u32::from(m.data_type())),
+        format!("\"argumentIndex\":{}", m.argument_index()),
+    ];
+    if let Some(x) = m.struct_type() {
+        f.push(format!("\"struct\":{}", rj_struct(x)));
+    }
+    if let Some(x) = m.array_type() {
+        f.push(format!("\"array\":{}", rj_array(x)));
+    }
+    if let Some(x) = m.pointer_type() {
+        f.push(format!("\"pointer\":{}", rj_pointer(x)));
+    }
+    if let Some(x) = m.texture_reference_type() {
+        f.push(format!("\"texture\":{}", rj_texref(x)));
+    }
+    format!("{{{}}}", f.join(","))
+}
+
+fn rj_array(a: &metal2vulkan::reflection::ArrayType) -> String {
+    let mut f = vec![
+        format!("\"elementType\":{}", u32::from(a.element_type())),
+        format!("\"length\":{}", a.array_length()),
+        format!("\"stride\":{}", a.stride()),
+        format!("\"argumentIndexStride\":{}", a.argument_index_stride()),
+    ];
+    if let Some(x) = a.element_struct_type() {
+        f.push(format!("\"struct\":{}", rj_struct(x)));
+    }
+    if let Some(x) = a.element_array_type() {
+        f.push(format!("\"array\":{}", rj_array(x)));
+    }
+    if let Some(x) = a.element_pointer_type() {
+        f.push(format!("\"pointer\":{}", rj_pointer(x)));
+    }
+    if let Some(x) = a.element_texture_reference_type() {
+        f.push(format!("\"texture\":{}", rj_texref(x)));
+    }
+    format!("{{{}}}", f.join(","))
+}
+
+fn rj_pointer(p: &metal2vulkan::reflection::PointerType) -> String {
+    let mut f = vec![
+        format!("\"elementType\":{}", u32::from(p.element_type())),
+        format!("\"access\":{}", u32::from(p.access())),
+        format!("\"alignment\":{}", p.alignment()),
+        format!("\"size\":{}", p.data_size()),
+        format!("\"argumentBuffer\":{}", p.element_is_argument_buffer()),
+    ];
+    if let Some(x) = p.element_struct_type() {
+        f.push(format!("\"struct\":{}", rj_struct(x)));
+    }
+    if let Some(x) = p.element_array_type() {
+        f.push(format!("\"array\":{}", rj_array(x)));
+    }
+    format!("{{{}}}", f.join(","))
+}
+
+fn rj_texref(t: &metal2vulkan::reflection::TextureReferenceType) -> String {
+    format!(
+        "{{\"dataType\":{},\"textureType\":{},\"access\":{},\"depth\":{}}}",
+        u32::from(t.texture_data_type()),
+        u32::from(t.texture_type()),
+        u32::from(t.access()),
+        t.is_depth_texture()
+    )
+}
+
+fn rj_binding(b: &metal2vulkan::reflection::Binding) -> String {
+    let mut f = vec![
+        format!("\"name\":{}", jstr(b.name())),
+        format!("\"type\":{}", u32::from(b.binding_type())),
+        format!("\"access\":{}", u32::from(b.access())),
+        format!("\"index\":{}", b.index()),
+        format!("\"used\":{}", b.is_used()),
+        format!("\"argument\":{}", b.is_argument()),
+    ];
+    if let Some(x) = b.buffer() {
+        let mut g = vec![
+            format!("\"alignment\":{}", x.buffer_alignment()),
+            format!("\"size\":{}", x.buffer_data_size()),
+            format!("\"dataType\":{}", u32::from(x.buffer_data_type())),
+        ];
+        if let Some(st) = x.buffer_struct_type() {
+            g.push(format!("\"struct\":{}", rj_struct(st)));
+        }
+        if let Some(pt) = x.buffer_pointer_type() {
+            g.push(format!("\"pointer\":{}", rj_pointer(pt)));
+        }
+        f.push(format!("\"buffer\":{{{}}}", g.join(",")));
+    }
+    if let Some(x) = b.threadgroup() {
+        f.push(format!(
+            "\"threadgroup\":{{\"alignment\":{},\"size\":{}}}",
+            x.threadgroup_memory_alignment(),
+            x.threadgroup_memory_data_size()
+        ));
+    }
+    if let Some(x) = b.texture() {
+        f.push(format!(
+            "\"texture\":{{\"textureType\":{},\"dataType\":{},\"depth\":{},\"arrayLength\":{}}}",
+            u32::from(x.texture_type()),
+            u32::from(x.texture_data_type()),
+            x.is_depth_texture(),
+            x.array_length()
+        ));
+    }
+    format!("{{{}}}", f.join(","))
+}
+
+fn rj_list(bs: &[metal2vulkan::reflection::Binding]) -> String {
+    let v: Vec<String> = bs.iter().map(rj_binding).collect();
+    format!("[{}]", v.join(","))
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn nmb_compute_pipeline_reflection(_d: *const c_void) -> *mut c_void {
-    entry(std::ptr::null_mut(), || Err("pipeline reflection is not supported yet".into()))
+pub unsafe extern "C" fn nmb_render_pipeline_reflection(desc: *const NmbRenderPipelineDescriptor) -> *mut NmbReflection {
+    entry(std::ptr::null_mut(), || {
+        let dev = REFLECT_DEV.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|d| d.0.clone()).ok_or("no device made a render pipeline yet")?;
+        let (vf, rd) = render_rd_parts(desc)?;
+        let r = dev.render_reflection(&vf.lib, &rd)?;
+        let json = format!("{{\"vertex\":{},\"fragment\":{}}}", rj_list(r.vertex_bindings()), rj_list(r.fragment_bindings()));
+        Ok(boxed(NmbReflection { json: CString::new(json).map_err(|_| "reflection with a NUL")? }))
+    })
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn nmb_reflection_json(_r: *const c_void) -> *const c_char {
-    c"{}".as_ptr()
+pub unsafe extern "C" fn nmb_compute_pipeline_reflection(desc: *const NmbComputePipelineDescriptor) -> *mut NmbReflection {
+    entry(std::ptr::null_mut(), || {
+        let n = unsafe { obj(desc, "descriptor") }?;
+        let f = unsafe { obj(n.function, "function") }?;
+        let mut fd = f.desc.clone();
+        if n.linked_count + n.private_linked_count != 0 {
+            fd = fd.with_linked(linked_functions(n.linked, n.linked_count, n.private_linked, n.private_linked_count)?);
+        }
+        let cd = metal2vulkan::pipeline::ComputePipelineDescriptor::new(metal2vulkan::pipeline::StageSource::Function(fd));
+        let r = cd.reflection(&metal2vulkan::Budget::standard())?;
+        let json = format!("{{\"bindings\":{}}}", rj_list(r.bindings()));
+        Ok(boxed(NmbReflection { json: CString::new(json).map_err(|_| "reflection with a NUL")? }))
+    })
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn nmb_reflection_release(_r: *mut c_void) {}
+pub unsafe extern "C" fn nmb_reflection_json(r: *const NmbReflection) -> *const c_char {
+    unsafe { r.as_ref() }.map_or(std::ptr::null(), |r| r.json.as_ptr())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nmb_reflection_release(r: *mut NmbReflection) {
+    unsafe { release(r) }
+}
 
 // ---- events (MTLEvent, MTLSharedEvent within the process), fences, barriers
 
@@ -4477,6 +6702,7 @@ impl EventInner {
     }
     /// Until the value is at least `v`: true, or false after `timeout_ms` (0: no bound).
     fn wait(&self, v: u64, timeout_ms: u64) -> bool {
+        let _timed = Timed(4, Instant::now(), "event wait");
         let mut cur = self.value.lock().unwrap_or_else(|e| e.into_inner());
         let deadline = (timeout_ms != 0).then(|| Instant::now() + std::time::Duration::from_millis(timeout_ms));
         while *cur < v {
@@ -4599,7 +6825,8 @@ pub unsafe extern "C" fn nmb_encoder_use_heap(_e: *mut NmbEncoder, _c: *const Nm
     true
 }
 
-/// gallium orders the passes and draws of one context, and flushes between render and compute work as needed.
+/// gallium orders the passes and draws of one context, and flushes between render and compute work as needed; every
+/// dispatch waits for the ones before it (rg_dispatch_barrier), so a compute encoder's barriers are always there.
 #[no_mangle]
 pub unsafe extern "C" fn nmb_encoder_memory_barrier(_e: *mut NmbEncoder, _after: u64, _before: u64) -> bool {
     true
@@ -4768,7 +6995,7 @@ pub unsafe extern "C" fn nmb_blit_texture_to_buffer_options(
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_blit_generate_mipmaps(e: *mut NmbEncoder, t: *mut NmbTexture) -> bool {
-    entry(false, || {
+    entry_split(false, || {
         let tex = unsafe { obj(t, "texture") }?.tex.clone();
         blit_cmds(e)?.push(BlitCmd::Mipmaps(tex));
         Ok(true)
@@ -4782,6 +7009,8 @@ fn texture_type_of(kind: u64) -> Result<TextureType> {
         0 | 2 => TextureType::D2,
         1 | 3 => TextureType::D2Array,
         4 => TextureType::D2Multisample,
+        5 => TextureType::Cube,
+        6 => TextureType::CubeArray,
         7 => TextureType::D3,
         8 => TextureType::D2MultisampleArray,
         t => return Err(format!("texture type {t} is not supported yet").into()),
@@ -4906,14 +7135,32 @@ pub unsafe extern "C" fn nmb_render_set_line_width(_e: *mut NmbEncoder, _width: 
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn nmb_render_set_visibility_mode(_e: *mut NmbEncoder, mode: u64, _offset: u64) -> bool {
-    entry(false, || if mode == 0 { Ok(true) } else { Err("occlusion queries (visibility mode) are not supported yet".into()) })
+pub unsafe extern "C" fn nmb_render_set_visibility_mode(e: *mut NmbEncoder, mode: u64, offset: u64) -> bool {
+    entry(false, || {
+        if mode == 0 || VIS_N.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            return Ok(true);
+        }
+        let v = VIS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, b, area)) = v.iter().find(|x| x.0 == e as usize) {
+            let (p, len) = (b.0.contents() as usize, b.0.length());
+            if p != 0 && offset + 8 <= len {
+                let value: u64 = if mode == 1 { 1 } else { *area };
+                unsafe { std::ptr::write_unaligned((p + offset as usize) as *mut u64, value) };
+                cpu_clean(p + offset as usize, 8);
+            }
+            static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !TOLD.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                note("visibility results (occlusion queries) answered as visible: every draw is counted as passing");
+            }
+        }
+        Ok(true)
+    })
 }
 
 /// MTLDepthClipMode: 0 clip, 1 clamp
 #[no_mangle]
 pub unsafe extern "C" fn nmb_render_set_depth_clip_mode(e: *mut NmbEncoder, mode: u64) -> bool {
-    entry(false, || {
+    entry_split(false, || {
         render_cmds(e)?.push(RenderCmd::DepthClamp(mode == 1));
         Ok(true)
     })
@@ -5244,7 +7491,7 @@ pub struct NmbHeap {
     size: u64,
     items: RefCell<Vec<HeapItem>>,
     /// MTLPurgeableState: 2 nonvolatile, 3 volatile, 4 empty
-    purgeable: std::cell::Cell<u64>,
+    purgeable: std::sync::atomic::AtomicU64,
     /// MTLHeapType (0 automatic, 1 placement, 2 sparse)
     ty: u64,
     /// Placement heaps: the texture made at each offset (its descriptor key, its size). Another texture asked for at the
@@ -5309,7 +7556,8 @@ fn heap_texture_size(d: &NmbTextureDescriptor) -> Result<[u64; 2]> {
         total += align_up(w.div_ceil(bw as u64) * bpp, 64) * h.div_ceil(bh as u64) * z;
         (w, h, z) = ((w / 2).max(1), (h / 2).max(1), (z / 2).max(1));
     }
-    total *= desc.array_length as u64 * desc.sample_count as u64;
+    // 358: a cube's 6 faces (a cube array's 6 a cube) as layers
+    total *= desc.texture_type.layers(desc.array_length).max(desc.array_length) as u64 * desc.sample_count as u64;
     Ok([align_up(total.max(1), HEAP_ALIGN), HEAP_ALIGN])
 }
 
@@ -5321,7 +7569,7 @@ pub unsafe extern "C" fn nmb_heap_new(d: *mut NmbDevice, ty: u64, size: u64, _op
             dev,
             size,
             items: RefCell::new(Vec::new()),
-            purgeable: std::cell::Cell::new(2),
+            purgeable: std::sync::atomic::AtomicU64::new(2),
             ty,
             placed: RefCell::new(Vec::new()),
             parked: RefCell::new(Vec::new()),
@@ -5337,7 +7585,58 @@ pub unsafe extern "C" fn nmb_heap_release(h: *mut NmbHeap) {
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_heap_size(h: *const NmbHeap) -> u64 {
-    entry(0, || Ok(unsafe { obj(h, "heap") }?.size))
+    entry_unlocked(0, || Ok(unsafe { obj(h, "heap") }?.size))
+}
+
+/// 350: an encoder entry of the recording (encoder creation, its commands, its end, the commit): with the replay
+/// thread on (replay_thread_on: the processes in /var/local/relish-nmb-replay-thread-for), without the driver lock.
+/// They touch only the encoder and its command buffer (the encode thread's own: the frontend calls them from it, in
+/// order) and clone the objects the commands name (atomic counts since 350); the frontend keeps each named object
+/// alive until the command buffer completes, so no clone dropped here is the last. Everything that replays them runs
+/// on the replay thread under the lock. /var/local/relish-nmb-recording-locked: under the lock (a test; read once).
+fn entry_split<T, F: FnOnce() -> Result<T>>(fail: T, f: F) -> T {
+    static LOCKED: OnceLock<bool> = OnceLock::new();
+    if !replay_thread_on() || *LOCKED.get_or_init(|| std::path::Path::new("/var/local/relish-nmb-recording-locked").exists()) {
+        return entry(fail, f);
+    }
+    let out = match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => {
+            note_refusal(&e.to_string());
+            set_error(e.to_string());
+            fail
+        }
+        Err(p) => {
+            let what = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned());
+            note(&format!("relish-metal panicked in a recording entry: {}", what.unwrap_or_default()));
+            fail
+        }
+    };
+    run_later();
+    out
+}
+
+/// 336: an entry that touches nothing the driver lock guards (a heap's fixed size, its purgeable state, a texture
+/// size computation): no lock, so it does not wait behind a replay. Core Animation's heap queries waited up to 66 ms for
+/// the lock while another thread's encoder end held it (slow entry nmb_heap_size / nmb_heap_set_purgeable_state beside
+/// nmb_encoder_end, pool335.txt). /var/local/relish-nmb-heap-queries-locked: as before.
+fn entry_unlocked<T, F: FnOnce() -> Result<T>>(fail: T, f: F) -> T {
+    static LOCKED: OnceLock<bool> = OnceLock::new();
+    if *LOCKED.get_or_init(|| std::path::Path::new("/var/local/relish-nmb-heap-queries-locked").exists()) {
+        return entry(fail, f);
+    }
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => {
+            note_refusal(&e.to_string());
+            set_error(e.to_string());
+            fail
+        }
+        Err(_) => {
+            note("relish-metal panicked in an unlocked entry");
+            fail
+        }
+    }
 }
 
 #[no_mangle]
@@ -5347,7 +7646,7 @@ pub unsafe extern "C" fn nmb_heap_used_size(h: *const NmbHeap) -> u64 {
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_heap_allocated_size(h: *const NmbHeap) -> u64 {
-    entry(0, || Ok(unsafe { obj(h, "heap") }?.size))
+    entry_unlocked(0, || Ok(unsafe { obj(h, "heap") }?.size))
 }
 
 #[no_mangle]
@@ -5362,13 +7661,10 @@ pub unsafe extern "C" fn nmb_heap_max_available_size(h: *const NmbHeap, alignmen
 /// Answers the previous state; the memory is never discarded (so never Empty).
 #[no_mangle]
 pub unsafe extern "C" fn nmb_heap_set_purgeable_state(h: *const NmbHeap, state: u64) -> u64 {
-    entry(0, || {
+    entry_unlocked(0, || {
         let h = unsafe { obj(h, "heap") }?;
-        let before = h.purgeable.get();
-        if state == 2 || state == 3 {
-            h.purgeable.set(state);
-        }
-        Ok(before)
+        use std::sync::atomic::Ordering::Relaxed;
+        Ok(if state == 2 || state == 3 { h.purgeable.swap(state, Relaxed) } else { h.purgeable.load(Relaxed) })
     })
 }
 
@@ -5392,11 +7688,15 @@ pub unsafe extern "C" fn nmb_heap_new_texture(
     if let Some(r) = unsafe { alias_reused.as_mut() } {
         *r = false;
     }
-    entry(std::ptr::null_mut(), || {
+    // 355: a texture neither parked, placed nor pooled is made in three steps: the lookups under the driver lock, the
+    // gallium resource without it (its BO a kernel BoAlloc when the BO cache has none, ~300 us: 400-700 a 10 s in
+    // backboardd, each one lent the lock by a replay in progress, which waited it out: replay_yield ~240 of the replay
+    // thread's ~1,600 samples, prof354), then the texture under the lock again.
+    // /var/local/relish-nmb-heap-locked-create: all of it under the lock, as before (a diagnostic)
+    let pending: std::cell::RefCell<Option<(TextureDescriptor, usize)>> = std::cell::RefCell::new(None);
+    let got = entry_polite(std::ptr::null_mut(), || {
         let h = unsafe { obj(h, "heap") }?;
         let raw = unsafe { obj(d, "descriptor") }?;
-        let raw_desc = raw;
-        let size = heap_texture_size(raw)?[0];
         let key = heap_key(raw);
         // /var/local/relish-nmb-no-heap-alias: every heap texture new and empty, as before (a diagnostic)
         let alias = !runtime_flag("no-heap-alias");
@@ -5429,26 +7729,56 @@ pub unsafe extern "C" fn nmb_heap_new_texture(
                 }
             }
         }
-        let tex = h.dev.new_texture(&texture_desc(raw)?)?;
-        if debug() {
-            dlog!("heap texture {:#x}: format {} {}x{} heap type {} offset {offset:#x}", tex.id(), raw.format, raw.width, raw.height, h.ty);
+        let desc = texture_desc(raw)?;
+        if runtime_flag("heap-locked-create") {
+            let tex = h.dev.new_texture(&desc)?;
+            return heap_texture_keep(h, raw, offset, tex);
         }
-        if alias && h.ty == 1 && offset != u64::MAX {
-            let mut placed = h.placed.borrow_mut();
-            // a new texture over [offset, offset + size) ends the places it overlaps
-            placed.retain(|e| e.0 + e.1 <= offset || offset + size <= e.0);
-            placed.push((offset, size, key, tex.clone()));
-        }
-        {
-            let mut made = h.made.borrow_mut();
-            if made.len() > 4096 {
-                made.clear();
+        match h.dev.texture_pool_take(&desc)? {
+            Some(rt) => {
+                let tex = h.dev.texture_from_raw(&desc, rt)?;
+                heap_texture_keep(h, raw, offset, tex)
             }
-            made.insert(tex.id(), (key, offset));
+            None => {
+                *pending.borrow_mut() = Some((desc, h.dev.raw_device()));
+                Ok(std::ptr::null_mut())
+            }
         }
-        h.keep(HeapItem::Texture(tex.clone(), size));
-        Ok(boxed(NmbTexture { tex: swizzled(tex, raw_desc) }))
+    });
+    let Some((desc, dev)) = pending.into_inner() else {
+        return got;
+    };
+    let rt = unsafe { crate::create_raw_texture(dev, &desc) };
+    entry_polite(std::ptr::null_mut(), || {
+        let h = unsafe { obj(h, "heap") }?;
+        let raw = unsafe { obj(d, "descriptor") }?;
+        let tex = h.dev.texture_from_raw(&desc, rt)?;
+        heap_texture_keep(h, raw, offset, tex)
     })
+}
+
+/// a new heap texture: its placement, what the heap made and keeps (nmb_heap_new_texture)
+fn heap_texture_keep(h: &NmbHeap, raw: &NmbTextureDescriptor, offset: u64, tex: Texture) -> Result<*mut NmbTexture> {
+    let size = heap_texture_size(raw)?[0];
+    let key = heap_key(raw);
+    if debug() {
+        dlog!("heap texture {:#x}: format {} {}x{} heap type {} offset {offset:#x}", tex.id(), raw.format, raw.width, raw.height, h.ty);
+    }
+    if !runtime_flag("no-heap-alias") && h.ty == 1 && offset != u64::MAX {
+        let mut placed = h.placed.borrow_mut();
+        // a new texture over [offset, offset + size) ends the places it overlaps
+        placed.retain(|e| e.0 + e.1 <= offset || offset + size <= e.0);
+        placed.push((offset, size, key, tex.clone()));
+    }
+    {
+        let mut made = h.made.borrow_mut();
+        if made.len() > 4096 {
+            made.clear();
+        }
+        made.insert(tex.id(), (key, offset));
+    }
+    h.keep(HeapItem::Texture(tex.clone(), size));
+    Ok(boxed(NmbTexture { tex: swizzled(tex, raw) }))
 }
 
 /// An aliasable heap texture the client released, parked: a new texture of the same descriptor at the same place gets
@@ -5460,7 +7790,7 @@ pub unsafe extern "C" fn nmb_heap_cache_aliasable_texture(h: *const NmbHeap, t: 
     if let Some(e) = unsafe { evicted.as_mut() } {
         *e = 0;
     }
-    entry(false, || {
+    entry_polite(false, || {
         if runtime_flag("no-heap-alias") {
             return Ok(false);
         }
@@ -5495,7 +7825,7 @@ pub unsafe extern "C" fn nmb_device_heap_texture_size_and_align(
     desc: *const NmbTextureDescriptor,
     out: *mut u64,
 ) -> bool {
-    entry(false, || {
+    entry_unlocked(false, || {
         let sa = heap_texture_size(unsafe { obj(desc, "descriptor") }?)?;
         unsafe { std::ptr::copy_nonoverlapping(sa.as_ptr(), out, 2) };
         Ok(true)
@@ -6064,11 +8394,13 @@ fn cap_texture_fields(dir: &str, t: &Texture, texs: &mut HashMap<u64, String>) -
         TextureType::D3 => 7,
         TextureType::D2Multisample => 4,
         TextureType::D2MultisampleArray => 8,
+            TextureType::Cube => 5,
+            TextureType::CubeArray => 6,
     };
     let bpp = unsafe { crate::ffi::rg_format_bytes(d.pixel_format) };
     let mut levels = Vec::new();
     if bpp != 0 && d.sample_count <= 1 && crate::format_block(d.pixel_format) == (1, 1) {
-        let slices = if d.texture_type.is_array() { d.array_length.max(1) } else { 1 };
+        let slices = d.texture_type.layers(d.array_length);
         for level in 0..d.mipmap_level_count.max(1) {
             let (w, h) = ((d.width >> level).max(1), (d.height >> level).max(1));
             let depth = if d.texture_type == TextureType::D3 { (d.depth >> level).max(1) } else { 1 };
@@ -6212,11 +8544,13 @@ fn capture_write(c: Capture) {
                     TextureType::D3 => 7,
                     TextureType::D2Multisample => 4,
                     TextureType::D2MultisampleArray => 8,
+            TextureType::Cube => 5,
+            TextureType::CubeArray => 6,
                 };
                 let bpp = unsafe { crate::ffi::rg_format_bytes(d.pixel_format) };
                 let mut levels = Vec::new();
                 if bpp != 0 && d.sample_count <= 1 && crate::format_block(d.pixel_format) == (1, 1) {
-                    let slices = if d.texture_type.is_array() { d.array_length.max(1) } else { 1 };
+                    let slices = d.texture_type.layers(d.array_length);
                     for level in 0..d.mipmap_level_count.max(1) {
                         let (w, h) = ((d.width >> level).max(1), (d.height >> level).max(1));
                         let depth = if d.texture_type == TextureType::D3 { (d.depth >> level).max(1) } else { 1 };

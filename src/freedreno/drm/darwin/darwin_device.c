@@ -2,6 +2,9 @@
  * freedreno drm backend for Darwin: device (connection to the NativeAdreno user client).
  * Copyright 2026 Project Relish. SPDX-License-Identifier: MIT
  */
+#include <unistd.h>
+#include <dlfcn.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,7 +23,7 @@
 #define DARWIN_TUNNEL_MAGIC 0x4e544e4cu
 
 /* FD_DARWIN_STATS=1: how many kernel calls of each method, and their time, printed when the device goes away */
-static uint64_t call_count[32], call_ns[32];
+static uint64_t call_count[32], call_ns[32], call_max[32];
 static bool stats = false;
 
 static kern_return_t darwin_call_raw(struct fd_device *dev, uint32_t method, const void *in, size_t in_size, void *out,
@@ -34,20 +37,51 @@ darwin_call(struct fd_device *dev, uint32_t method, const void *in, size_t in_si
    uint64_t t0 = os_time_get_nano();
    kern_return_t kr = darwin_call_raw(dev, method, in, in_size, out, out_size);
    p_atomic_inc(&call_count[method & 31]);
-   p_atomic_add(&call_ns[method & 31], os_time_get_nano() - t0);
+   const uint64_t dt = os_time_get_nano() - t0;
+   p_atomic_add(&call_ns[method & 31], dt);
+   for (uint64_t m = p_atomic_read(&call_max[method & 31]); dt > m;) {
+      const uint64_t seen = p_atomic_cmpxchg(&call_max[method & 31], m, dt);
+      if (seen == m)
+         break;
+      m = seen;
+   }
    return kr;
+}
+
+static const char *const method_names[32] = {
+   [NativeAdrenoMethodQuery] = "Query", [NativeAdrenoMethodBoAlloc] = "BoAlloc", [NativeAdrenoMethodBoMap] = "BoMap",
+   [NativeAdrenoMethodBoFree] = "BoFree", [NativeAdrenoMethodSubmit] = "Submit", [NativeAdrenoMethodWaitFence] = "WaitFence",
+   [NativeAdrenoMethodGetTimestamp] = "GetTimestamp", [NativeAdrenoMethodGetStatus] = "GetStatus",
+   [NativeAdrenoMethodSetMetadata] = "SetMetadata", [NativeAdrenoMethodBoCpuMap] = "BoCpuMap",
+   [NativeAdrenoMethodBoCpuUnmap] = "BoCpuUnmap", [NativeAdrenoMethodGetDeviceInfo] = "GetDeviceInfo",
+};
+
+/* relish 2026-12-19: the counts, wall time and longest call of each method since the last take (then zeroed), for the
+ * frametimes line ("frametimes kernel calls"); on when FD_DARWIN_STATS is set or /var/local/relish-nmb-frametimes
+ * exists when the device opens. Returns false when the stats are off. */
+bool
+darwin_stats_take(uint64_t count[32], uint64_t ns[32], uint64_t max_ns[32])
+{
+   if (!stats)
+      return false;
+   for (unsigned i = 0; i < 32; i++) {
+      count[i] = p_atomic_xchg(&call_count[i], 0);
+      ns[i] = p_atomic_xchg(&call_ns[i], 0);
+      max_ns[i] = p_atomic_xchg(&call_max[i], 0);
+   }
+   return true;
+}
+
+const char *
+darwin_method_name(unsigned method)
+{
+   return method < 32 && method_names[method] ? method_names[method] : "?";
 }
 
 static void
 print_stats(void)
 {
-   static const char *const names[32] = {
-      [NativeAdrenoMethodQuery] = "Query", [NativeAdrenoMethodBoAlloc] = "BoAlloc", [NativeAdrenoMethodBoMap] = "BoMap",
-      [NativeAdrenoMethodBoFree] = "BoFree", [NativeAdrenoMethodSubmit] = "Submit", [NativeAdrenoMethodWaitFence] = "WaitFence",
-      [NativeAdrenoMethodGetTimestamp] = "GetTimestamp", [NativeAdrenoMethodGetStatus] = "GetStatus",
-      [NativeAdrenoMethodSetMetadata] = "SetMetadata", [NativeAdrenoMethodBoCpuMap] = "BoCpuMap",
-      [NativeAdrenoMethodBoCpuUnmap] = "BoCpuUnmap", [NativeAdrenoMethodGetDeviceInfo] = "GetDeviceInfo",
-   };
+   const char *const *names = method_names;
    for (unsigned i = 0; i < 32; i++) {
       if (call_count[i])
          fprintf(stderr, "darwin stats: %-14s %8llu calls, %10.3f ms, %7.2f us each\n", names[i] ? names[i] : "?",
@@ -117,7 +151,7 @@ static const struct fd_device_funcs funcs = {
 struct fd_device *
 darwin_device_new(void)
 {
-   stats = debug_get_bool_option("FD_DARWIN_STATS", false);
+   stats = debug_get_bool_option("FD_DARWIN_STATS", false) || access("/var/local/relish-nmb-frametimes", F_OK) == 0;
    const char *service_name = getenv("FD_DARWIN_SERVICE");
    if (!service_name || !*service_name)
       service_name = "IOAcceleratorES";
@@ -184,6 +218,15 @@ darwin_device_new(void)
    simple_mtx_init(&d->address_space_lock, mtx_plain);
    simple_mtx_init(&d->submit_lock, mtx_plain);
    simple_mtx_init(&d->zombie_lock, mtx_plain);
+   /* relish-gpu 348: freedreno's threaded submit (as virtio's backend): a flushed batch is queued to a submit thread
+    * of its own ("relish-sq", user-interactive: darwin_pipe.c) instead of going to the kernel on the thread that
+    * flushed it. In backboardd every render pass into a surface flushed its batch inside the replay of the next pass
+    * on the encode thread, and a kernel submit waits itself when the GPU's 8 job slots are taken (up to 17 ms, 347);
+    * deferring them to the commit instead (patch 0037, 345-347) left the GPU idle until the commit: GPU time per
+    * command buffer 2.7-6 ms from 0.5-2.4. Waits on a fence (fd_pipe_flush, fd_fence_flush) wait for the queue to
+    * catch up, so ordering is as before. /var/local/relish-nmb-sync-submit: on the flushing thread, as before. */
+   if (access("/var/local/relish-nmb-sync-submit", F_OK) != 0)
+      util_queue_init(&dev->submit_queue, "relish-sq", 8, 1, 0, NULL);
    return dev;
 }
 
@@ -198,22 +241,61 @@ darwin_wait_why(const char *why)
    darwin_why = why;
 }
 
-/* A wait over 100 ms goes to relish-metal's log: fence, why, how long, and how far the GPU had got. */
+/* 334: the calling thread's return addresses (frame-pointer walk, at most 10), as offsets in librelish_nmb.dylib
+ * ("+OFFSET", to symbolize against out/ios27/librelish_nmb.dylib) or raw addresses elsewhere ("@ADDR") */
+static void
+caller_frames(char *out, size_t size)
+{
+   Dl_info info;
+   uintptr_t base = 0;
+   if (dladdr((const void *)caller_frames, &info))
+      base = (uintptr_t)info.dli_fbase;
+   size_t len = 0;
+   out[0] = 0;
+   uintptr_t *fp = (uintptr_t *)__builtin_frame_address(0);
+   for (int i = 0; i < 10 && fp && len + 24 < size; i++) {
+      if ((uintptr_t)fp & 7)
+         break;
+      uintptr_t ret = fp[1] & ((1ull << 47) - 1);
+      uintptr_t *next = (uintptr_t *)(fp[0] & ((1ull << 47) - 1));
+      if (!ret)
+         break;
+      if (base && ret >= base && ret - base < (64u << 20))
+         len += snprintf(out + len, size - len, " +%lx", (unsigned long)(ret - base));
+      else
+         len += snprintf(out + len, size - len, " @%lx", (unsigned long)ret);
+      if (next <= fp || (uintptr_t)next - (uintptr_t)fp > (1u << 20))
+         break;
+      fp = next;
+   }
+}
+
+/* A wait over 100 ms (334: over 20 ms, the first 60 a process, with the thread and its callers) goes to relish-metal's
+ * log: fence, why, how long, and how far the GPU had got. */
 static void
 note_slow_wait(struct fd_device *dev, uint32_t fence, uint64_t start, int result)
 {
    uint64_t ms = (os_time_get_nano() - start) / 1000000;
-   if (ms < 100 || !relish_note_c)
+   if (ms < 20 || !relish_note_c)
       return;
+   char thread[32] = "?", frames[260];
+   pthread_getname_np(pthread_self(), thread, sizeof(thread));
+   /* the completion thread waits for the GPU by design: only its waits over 100 ms, as before */
+   if (ms < 100 && !strcmp(thread, "relish-nmb-completion"))
+      return;
+   static unsigned told;
+   if (ms < 100 && p_atomic_inc_return(&told) > 60)
+      return;
+   caller_frames(frames, sizeof(frames));
    struct darwin_device *d = to_darwin_device(dev);
    simple_mtx_lock(&d->submit_lock);
    uint32_t oldest = d->inflight_count ? d->inflight[0] : 0, newest = d->inflight_count ? d->inflight[d->inflight_count - 1] : 0;
    unsigned n = d->inflight_count;
    simple_mtx_unlock(&d->submit_lock);
-   char line[256];
-   snprintf(line, sizeof(line), "slow: darwin fence %u wait %llu ms (%s; %s; %u in flight %u..%u)", fence,
+   char line[640];
+   snprintf(line, sizeof(line), "slow: darwin fence %u wait %llu ms (%s; %s; %u in flight %u..%u) thread %s, callers%s", fence,
             (unsigned long long)ms, darwin_why ? darwin_why : "?", result == 0 ? "done" : result == -ETIME ? "timed out" : "failed",
-            n, oldest, newest);
+            n, oldest, newest, thread[0] ? thread : "?", frames);
    relish_note_c(line);
 }
 
@@ -255,11 +337,21 @@ darwin_known_passed(struct fd_device *dev, uint32_t fence)
 /* Waits for a kernel fence in short kernel waits (the connection is never held for long). 0 = done, -ETIME = timed out. */
 static int darwin_wait_kfence_inner(struct fd_device *dev, uint32_t fence, uint64_t timeout_ns);
 
+/* 334: this thread's time in kernel fence waits, ever (relish-metal's slow-entry notes take differences) */
+static __thread uint64_t darwin_thread_wait_total;
+
+uint64_t
+darwin_thread_wait_ns(void)
+{
+   return darwin_thread_wait_total;
+}
+
 int
 darwin_wait_kfence(struct fd_device *dev, uint32_t fence, uint64_t timeout_ns)
 {
    uint64_t start = os_time_get_nano();
    int r = darwin_wait_kfence_inner(dev, fence, timeout_ns);
+   darwin_thread_wait_total += os_time_get_nano() - start;
    note_slow_wait(dev, fence, start, r);
    darwin_why = NULL;
    return r;

@@ -1,0 +1,20 @@
+relish-gpu: batches touching shared BOs are deferred only under /var/local/relish-nmb-defer-shared; no compiled shader changes.
+X-Relish-Cache-Id: same
+
+diff -ru a/src/freedreno/drm/freedreno_ringbuffer_sp.c b/src/freedreno/drm/freedreno_ringbuffer_sp.c
+--- a/src/freedreno/drm/freedreno_ringbuffer_sp.c	2026-12-21 01:39:16.262008042 +0000
++++ b/src/freedreno/drm/freedreno_ringbuffer_sp.c	2026-12-21 01:39:16.273008042 +0000
+@@ -419,9 +419,12 @@
+     * once, inside the replay of the next pass on the encode thread (6,850 kernel submits per 10 s in backboardd,
+     * ~8 a frame, pull344.txt). Other processes see the work by the commit's submit, as for every other batch.
+     * /var/local/relish-nmb-flush-shared: flushed at once, as before (read once). */
++   /* relish-gpu (0039): only under /var/local/relish-nmb-defer-shared now: with the threaded submit (348) a pass into a
++    * surface is queued to the submit thread at once, and the GPU starts on it while the next pass is replayed;
++    * deferred to the commit, the GPU waited for the whole frame (GPU time 2.7-6 ms a command buffer, pull347.txt) */
+    static int defer_shared = -1;
+    if (defer_shared < 0)
+-      defer_shared = access("/var/local/relish-nmb-flush-shared", F_OK) != 0;
++      defer_shared = access("/var/local/relish-nmb-defer-shared", F_OK) == 0;
+    if (defer_shared)
+       has_shared = false;
+ #endif

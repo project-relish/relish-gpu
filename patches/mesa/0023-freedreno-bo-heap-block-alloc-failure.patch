@@ -1,0 +1,18 @@
+--- a/src/freedreno/drm/freedreno_bo_heap.c	2026-12-13 22:12:30.770001389 +0000
++++ b/src/freedreno/drm/freedreno_bo_heap.c	2026-12-13 22:12:30.781001389 +0000
+@@ -309,6 +309,15 @@
+       heap->blocks[idx] = fd_bo_new(
+             heap->dev, FD_BO_HEAP_BLOCK_SIZE, heap->flags | _FD_BO_HINT_HEAP,
+             "heap-%x-block-%u", heap->flags, idx);
++      /* relish-gpu: the kernel may refuse the block (NativeAdreno's pool policy): give the range back and fail,
++       * as a full heap does, instead of dereferencing NULL (WindowServer, 2026-12-13: SIGSEGV at 0x18 in
++       * fd_bo_mark_for_dump under fd_submit_new_ringbuffer) */
++      if (!heap->blocks[idx]) {
++         util_vma_heap_free(&heap->heap, s->offset, size);
++         simple_mtx_unlock(&heap->lock);
++         free(s);
++         return NULL;
++      }
+       if (heap->flags == RING_FLAGS)
+          fd_bo_mark_for_dump(heap->blocks[idx]);
+    }

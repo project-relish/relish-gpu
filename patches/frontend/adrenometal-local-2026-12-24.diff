@@ -1,0 +1,1197 @@
+# local changes to UniXNU/AdrenoMetal at e349d5a21c1f0644180f33ac88097b05fda8f966 (git apply)
+diff --git a/NativeAdrenoMetalPlugin.mm b/NativeAdrenoMetalPlugin.mm
+index eb6395a..8929205 100644
+--- a/NativeAdrenoMetalPlugin.mm
++++ b/NativeAdrenoMetalPlugin.mm
+@@ -111,6 +111,28 @@ static bool readTask(uintptr_t address, void *out, size_t size) {
+ // 40 other places in QuartzCore read the same byte (XR formats, backdrop compute, ASTC ...). Holding the byte at 0 turned all of them, and the
+ // tablet drew light blue blocks. Here the byte stays 1 and only this branch is made a NOP, so the framebuffer is chosen as on a real device and
+ // nothing else changes. Marks 0x6E40 unreadable, 0x6E41 other instruction, 0x6E42 patched, 0x6E50|stage failures.
++// hotdogg 2026-11-30: the boot arguments plus /var/local/gpu-args (one line of the same name=value words), so a GPU switch can be
++// set without a new boot image (hotdogg's boot-args are cut at 607 bytes). Read as each process starts; a process whose sandbox
++// cannot read the file sees the boot arguments alone. Same contract as sysctlbyname("kern.bootargs", args, size, ...): 0 on success.
++#include <fcntl.h>
++static int gpuBootArgs(char *args, size_t *size) {
++    const size_t cap = *size;
++    if (sysctlbyname("kern.bootargs", args, size, nullptr, 0) != 0) return -1;
++    size_t n = strnlen(args, cap);
++    int fd = open("/var/local/gpu-args", O_RDONLY | O_CLOEXEC);
++    if (fd >= 0) {
++        if (n + 2 < cap) {
++            args[n++] = ' ';
++            ssize_t r = read(fd, args + n, cap - n - 1);
++            if (r > 0) n += (size_t) r;
++        }
++        close(fd);
++        args[n < cap ? n : cap - 1] = 0;
++        for (char *c = args; *c; c++) if (*c == '\n' || *c == '\t' || *c == '\r') *c = ' ';
++        *size = strlen(args) + 1;
++    }
++    return 0;
++}
+ // The boot argument token that starts with prefix (a whole name, or name=value), or nullptr: a name is matched only at the start of the
+ // command line or after a space, so "log=1" does not find "cache-log=1".
+ static const char *bootArgToken(const char *args, const char *prefix) {
+@@ -122,7 +144,7 @@ static bool readTask(uintptr_t address, void *out, size_t size) {
+ static bool bootArgSet(const char *key) {
+     char args[1100] = {};
+     size_t size = sizeof args - 1;
+-    if (sysctlbyname("kern.bootargs", args, &size, nullptr, 0) != 0) return false;
++    if (gpuBootArgs(args, &size) != 0) return false;
+     const char *at = bootArgToken(args, key);
+     const size_t length = strlen(key);
+     return at && (at[length] == 0 || at[length] == ' ');
+@@ -131,7 +153,7 @@ static bool bootArgValue(const char *prefix, char *out, size_t outCap) {
+     if (!out || outCap < 2) return false;
+     char args[1100] = {};
+     size_t size = sizeof args - 1;
+-    if (sysctlbyname("kern.bootargs", args, &size, nullptr, 0) != 0) return false;
++    if (gpuBootArgs(args, &size) != 0) return false;
+     const char *at = bootArgToken(args, prefix);
+     if (!at) return false;
+     const char *val = at + strlen(prefix);
+@@ -351,7 +373,7 @@ static id deviceForPort(unsigned port) {
+         {
+             char args[1100] = {};
+             size_t size = sizeof args - 1;
+-            if (sysctlbyname("kern.bootargs", args, &size, nullptr, 0) == 0)
++            if (gpuBootArgs(args, &size) == 0)
+                 if (const char *at = bootArgToken(args, "tu-debug=")) {
+                     char value[64] = {};
+                     strlcpy(value, at + strlen("tu-debug="), sizeof value);
+@@ -366,6 +388,35 @@ static id deviceForPort(unsigned port) {
+                     setenv("MESA_LOG_FILE", log, 0);
+                 }
+         }
++        // dump-cb=NAME:FIRST[:COUNT] (2026-11-18): NATIVE_METAL_DUMP_CB=FIRST:COUNT in the processes whose name starts with NAME, with their
++        // standard error (where the dump goes) appended to /private/var/tmp/NativeAdrenoMetal.trace/dump-NAME-PID.log: an app's stderr
++        // goes nowhere. Each dumped command buffer's passes, draws and attachments as brightness grids: does the app draw black itself?
++        {
++            char args[1100] = {};
++            size_t size = sizeof args - 1;
++            if (gpuBootArgs(args, &size) == 0)
++                if (const char *at = bootArgToken(args, "dump-cb=")) {
++                    char value[96] = {};
++                    strlcpy(value, at + strlen("dump-cb="), sizeof value);
++                    value[strcspn(value, " ")] = 0;
++                    char *range = strchr(value, ':');
++                    const char *name = getprogname();
++                    if (range && range > value && name && !strncmp(name, value, (size_t)(range - value))) {
++                        *range++ = 0;
++                        setenv("NATIVE_METAL_DUMP_CB", range, 1);
++                        char log[160];
++                        mkdir("/private/var/tmp/NativeAdrenoMetal.trace", 0755);
++                        snprintf(log, sizeof log, "/private/var/tmp/NativeAdrenoMetal.trace/dump-%s-%d.log", name, (int)getpid());
++                        // A sandboxed app may not write there: its own tmp directory then.
++                        if (!freopen(log, "a", stderr)) {
++                            snprintf(log, sizeof log, "%sdump-%s-%d.log", NSTemporaryDirectory().fileSystemRepresentation, name, (int)getpid());
++                            if (!freopen(log, "a", stderr)) strlcpy(log, "(no file)", sizeof log);
++                        }
++                        setvbuf(stderr, nullptr, _IOLBF, 0);
++                        os_log(OS_LOG_DEFAULT, "NativeAdrenoMetal: dump-cb %{public}s into %{public}s", range, log);
++                    }
++                }
++        }
+         // Turnip chooses each pass's rendering: tile memory (GMEM) or system memory, by its own rules (a pass with a memoryless
+         // attachment or a feedback loop in tile memory, a pass of few draws in system memory, the others by the bandwidth each would
+         // take). A pass in system memory has no tile load and store, which is what a screen-size pass that
+@@ -495,15 +546,37 @@ static id deviceForPort(unsigned port) {
+             // metal-flow=<bits>: 1 the lowering thread, 2 commit submission, 4 the warm pass; all three without the argument.
+             char args[1100] = {}, flow[16] = "";
+             size_t size = sizeof args - 1;
+-            if (sysctlbyname("kern.bootargs", args, &size, nullptr, 0) == 0)
++            if (gpuBootArgs(args, &size) == 0)
+                 if (const char *at = bootArgToken(args, "metal-flow=")) {
+                     strlcpy(flow, at + strlen("metal-flow="), sizeof flow);
+                     flow[strcspn(flow, " ")] = 0;
+                 }
+             if (flow[0]) setenv("NATIVE_METAL_FLOW", flow, 1);
+             else unsetenv("NATIVE_METAL_FLOW");
++            // 2026-11-20: /var/local/sweet-rs-atcall (read as each process starts): the render server (backboardd) lowers its render
++            // calls on its own encode thread (the frontend's, gEncodeThread) instead of handing them on to the runtime's lowering
++            // thread: metal-flow bit 1 off there, bits 2 and 4 kept. A scroll profile (outputs/ui-bb-busiest.txt) had the encode
++            // thread ~20% blocked waiting for the lowering thread (end_encoding's room for ends in flight, encoder discard, ends
++            // settled), while CoreAnimation waits for both at every commit (commitAndWaitUntilSubmitted). Other processes unchanged.
++            if (!flow[0] && strcmp(getprogname(), "backboardd") == 0 && access("/var/local/sweet-rs-atcall", F_OK) == 0)
++                setenv("NATIVE_METAL_FLOW", "6", 1);
+         }
+         if (bootArgSet("wallpaper-freeze=1")) setenv("NATIVE_METAL_FREEZE_WALLPAPER", "1", 1);
++        // rs-blur8=1 (hotdogg 2026-12-07, also from /var/local/gpu-args): the render server's RGBA16Float textures and targets made
++        // RGBA8Unorm (NativeBridgeMetalFrontend.mm blur8On): half the memory traffic of the backdrop and blur passes.
++        if (bootArgSet("rs-blur8=1")) setenv("NATIVE_METAL_BLUR8", "1", 1); else unsetenv("NATIVE_METAL_BLUR8");
++        // rs-tiled=1 (hotdogg 2026-12-07, also from /var/local/gpu-args): in the render server, surfaces it only samples (of 65,536
++        // texels or more; rs-tiled-min=N texels) go in optimal images, copied in only when the surface changed (runtime patch 0026;
++        // needs the kernel's surface write generations: sysctl kern.sweet_gpu_surfgen=1, else every use copies).
++        if (bootArgSet("rs-tiled=1") && !strcmp(getprogname(), "backboardd")) {
++            setenv("METAL2VULKAN_OVER_SURFACES", "1", 1);
++            char minpx[24] = {};
++            if (bootArgValue("rs-tiled-min=", minpx, sizeof minpx)) setenv("METAL2VULKAN_OVER_SURFACES_MIN_PX", minpx, 1);
++            // rs-tiled-rt=1: also surfaces whose textures are declared render targets (CoreAnimation declares most that way).
++            if (bootArgSet("rs-tiled-rt=1")) setenv("METAL2VULKAN_OVER_SURFACES_RT", "1", 1); else unsetenv("METAL2VULKAN_OVER_SURFACES_RT");
++        } else {
++            unsetenv("METAL2VULKAN_OVER_SURFACES");
++        }
+         // log-gpu=1: the GPU stack's log lines (NSLog, the pipeline journal); off without it.
+         if (bootArgSet("log-gpu=1")) setenv("SHENG_LOG_GPU", "1", 1);
+         else unsetenv("SHENG_LOG_GPU");
+@@ -514,7 +587,7 @@ static id deviceForPort(unsigned port) {
+         if (!strcmp(getprogname(), "iconservicesagent")) {
+             char args[1100] = {};
+             size_t size = sizeof args - 1;
+-            if (sysctlbyname("kern.bootargs", args, &size, nullptr, 0) == 0)
++            if (gpuBootArgs(args, &size) == 0)
+                 if (const char *at = bootArgToken(args, "icon-cb=")) {
+                     unsigned first = 0, count = 0, pass = 0, skipFirst = 0, skipLast = 0;
+                     const int fields = sscanf(at + strlen("icon-cb="), "%u:%u:%u:%u:%u", &first, &count, &pass, &skipFirst, &skipLast);
+@@ -639,7 +712,16 @@ static id deviceForPort(unsigned port) {
+         setenv("CA_ALLOW_EDR_MIRRORING", "0", 1);
+ #if !TARGET_OS_OSX
+         // The stored option values and the framebuffer branch are addresses of iPadOS 27's QuartzCore (24A446).
+-        if (void *start = dlsym(RTLD_DEFAULT, "CARenderServerStart")) {
++        // hotdogg 2026-11-30: on any other build these addresses are other data (or unmapped): the writes below corrupted every
++        // process's QuartzCore on iOS 27.2 24B119 (black wallpaper, glitches) and backboardd's reader thread faulted 30 s after each
++        // start (a respring every ~35 s). Only on the build they were taken from; other builds get the environment options above alone.
++        static const bool quartzCoreKnown = [] {
++            char build[32] = {};
++            size_t size = sizeof build - 1;
++            return sysctlbyname("kern.osversion", build, &size, nullptr, 0) == 0 && !strcmp(build, "24A446");
++        }();
++        if (!quartzCoreKnown) gpu->mark(0x6E0F);
++        if (void *start = quartzCoreKnown ? dlsym(RTLD_DEFAULT, "CARenderServerStart") : nullptr) {
+             const uintptr_t slide = (uintptr_t)ptrauth_strip(start, ptrauth_key_function_pointer) - 0x1846dce88;
+             const float one = 1.0f, never = 1e30f;
+             gpu->mark(writeTask(0x1e7021014 + slide, &one, sizeof one) ? 0x6E01 : 0x6EF1);
+@@ -951,7 +1033,7 @@ static uint64_t hostTicks(double seconds) {
+     char args[1100] = {};
+     size_t size = sizeof args - 1;
+     unsigned hz = 120;
+-    if (sysctlbyname("kern.bootargs", args, &size, nullptr, 0) == 0)
++    if (publish::gpuBootArgs(args, &size) == 0)
+         if (const char *at = publish::bootArgToken(args, "vsync=")) {
+             const int value = atoi(at + 6);
+             if (value >= 30 && value <= 240) hz = (unsigned)value;
+@@ -988,3 +1070,6 @@ static uint64_t hostTicks(double seconds) {
+     os_log(OS_LOG_DEFAULT, "NativeAdrenoMetal: free wakeup on (%.2f ms)", refresh * 1e3);
+ }
+ #endif
++
++// 2026-12-07: UIKit in-process animations at the panel rate (from OneiOS, MIT; see the header).
++#include "OneiOSDisplayLinks.h"
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index 53f0c96..2faac15 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -3983,6 +3983,7 @@ static bool rsEarlyScheduled() {
+  static const bool on=isRenderServer() && access("/var/local/g10-rs-early-scheduled",F_OK)==0;
+  return on;
+ }
++static std::atomic<uint64_t> gMidFrameNoWait;   // 365: commitAndWaitUntilSubmitted, below
+ static std::atomic<uint64_t> gSchedSkipped,gScanoutWaits,gScanoutWaitUs,gScanoutWaitMaxUs;
+ static void atomicMax(std::atomic<uint64_t> &a,uint64_t v){uint64_t c=a.load(std::memory_order_relaxed);while(v>c && !a.compare_exchange_weak(c,v,std::memory_order_relaxed)){}}
+ static void schedWaitNote(uint64_t drainUs,uint64_t groupUs) {
+@@ -4002,10 +4003,10 @@ static void schedWaitNote(uint64_t drainUs,uint64_t groupUs) {
+  const uint64_t wall=(uint64_t)time(nullptr);
+  fprintf(f,"%02llu:%02llu:%02lluZ FRONTEND[%d %s]: waitUntilScheduled %.0f s: %llu waits, drain %.0f ms (max %.1f), scheduling "
+          "group %.0f ms (max %.1f), %llu over 5 ms; encode thread busy %.0f ms in %llu batches, queue wait %.0f ms (max %.1f); "
+-         "returned at once %llu; scanout waits %llu, %.0f ms (max %.1f)\n",
++         "returned at once %llu; scanout waits %llu, %.0f ms (max %.1f); mid-frame ends not waited for %llu\n",
+          (unsigned long long)(wall%86400/3600),(unsigned long long)(wall%3600/60),(unsigned long long)(wall%60),getpid(),getprogname(),
+          (now-last)/1e6,(unsigned long long)n,dr/1000.0,drm/1000.0,gr/1000.0,grm/1000.0,(unsigned long long)o5,busy/1000.0,
+-         (unsigned long long)bt,qu/1000.0,qm/1000.0,(unsigned long long)sk,(unsigned long long)sw,swu/1000.0,swm/1000.0);
++         (unsigned long long)bt,qu/1000.0,qm/1000.0,(unsigned long long)sk,(unsigned long long)sw,swu/1000.0,swm/1000.0,(unsigned long long)gMidFrameNoWait.exchange(0));
+  fclose(f);
+ }
+ static EncodeThread &encodeThread() {
+@@ -5538,6 +5539,7 @@ static void initOnce() {
+ @implementation NBCommandBuffer {
+  std::vector<IOSurfaceRef> _countedSurfaces;
+  CpuProfFront _cpuProf;
++ bool _signalsEvent;   // relish 365: another queue or process may wait for it (commitAndWaitUntilSubmitted)
+ }
+ - (void)setLabel:(NSString *)label {
+  [super setLabel:label];
+@@ -5743,8 +5745,21 @@ - (void)encodeCacheHintFinalize:(uint64_t)tag resourceGroups:(const id __unsafe_
+ // The kernel driver's own submission times are not recorded: 0 is Metal's answer where they are unavailable.
+ - (CFTimeInterval)kernelStartTime {return 0;}
+ - (CFTimeInterval)kernelEndTime {return 0;}
++// relish 365: Core Animation also ends its command buffer in the middle of a frame (MetalContext::flush from set_surface,
++// for a blur's mip chain or a clipped array) and waited here for the encode and replay threads each time (~40% of its
++// waits in late frames, hitch 1224-071450). Only what someone else reads has to be in the kernel by now: a surface (349:
++// the display takes it at the swap). A command buffer that drew only into the render server's own textures is read by its
++// later command buffers alone, and those are replayed and submitted after it. The frame's last one writes the surface and
++// waits, for itself and so for all before it. /var/local/relish-mid-frame-wait: waits every time, as before.
++static bool midFrameWait() {
++ static const bool on=access("/var/local/relish-mid-frame-wait",F_OK)==0;
++ return on;
++}
+ - (BOOL)commitAndWaitUntilSubmitted {
++ const bool mine=isRenderServer() && !midFrameWait() && !self.nativePresentation && !_surfaces.count && !_rotatedWrites.count && encodedWork.passes &&
++  !encodedWork.dispatches && !_signalsEvent;
+  [(id<MTLCommandBuffer>)self commit];
++ if(mine && !self.failedLocally){gMidFrameNoWait.fetch_add(1,std::memory_order_relaxed);return YES;}
+  const uint64_t began=nowUs();
+  if(glass8Switches().drainWait) {
+   if(glass8Switches().schedDrain)[self waitUntilScheduled];
+@@ -6188,6 +6203,7 @@ - (void)enqueue {
+ - (void)event:(id<MTLEvent>)event value:(uint64_t)value signal:(bool)signal {
+  if(![(id)event isKindOfClass:[NBEvent class]]){[self refuse:@"foreign event"];return;}
+  if(self.committed){[self refuse:@"event encoded after commit"];return;}
++ if(signal)_signalsEvent=true;
+  ENCODE(NmbEvent *handle=[(NBEvent *)event handle];
+         if(!(signal?nmb_command_buffer_signal_event(self->_handle,handle,value):nmb_command_buffer_wait_event(self->_handle,handle,value)))
+          [self refuse:[NSString stringWithFormat:@"%s: %@",signal?"encodeSignalEvent":"encodeWaitForEvent",lastError()]]);
+@@ -8355,9 +8371,11 @@ static uint64_t askAnswer(id self,SEL cmd,NSUInteger arg) {
+ static BOOL flagArgAnswer(id self,SEL cmd,NSUInteger arg) {return askAnswer(self,cmd,arg)!=0;}
+ static BOOL (*gFamilyAnswer)(id,SEL,NSUInteger);
+ static bool renderBoxCaller(const void *address) {
+- static std::atomic<uintptr_t> cache[32]{};
++ // relish 365: 1024 slots (was 32): MTLPixelFormatGetInfoForDevice alone asks from more call sites than 32 slots hold
++ // apart, so Core Animation's thread ran dladdr (a symbol search in Metal's symbol table) again for its new textures
++ static std::atomic<uintptr_t> cache[1024]{};
+  const uintptr_t pc=(uintptr_t)address;
+- const size_t slot=((pc>>2)^(pc>>11))%32;
++ const size_t slot=(size_t)(((uint64_t)(pc>>2)*0x9E3779B97F4A7C15ull)>>54);
+  const uintptr_t cached=cache[slot].load(std::memory_order_acquire);
+  if((cached&~uintptr_t(1))==pc)return (cached&1)!=0;
+  Dl_info caller{};
+diff --git a/bridge/NativeMetalBufferArena.rs b/bridge/NativeMetalBufferArena.rs
+index 33219a2..581dbde 100644
+--- a/bridge/NativeMetalBufferArena.rs
++++ b/bridge/NativeMetalBufferArena.rs
+@@ -54,30 +54,33 @@ impl BufferArena {
+                 .filter_map(Weak::upgrade)
+                 .filter(|chunk| chunk.class == class)
+             {
++                let capacities = [chunk.capacity];
+                 let place = chunk
+                     .places
+                     .lock()
+                     .unwrap_or_else(|e| e.into_inner())
+-                    .reserve(length, ALIGNMENT, None, chunk.capacity);
+-                if let Ok((id, offset)) = place {
++                    .reserve(length, ALIGNMENT, None, &capacities);
++                if let Ok((id, _, offset)) = place {
+                     return Ok(Arc::new(Allocation { chunk, id, offset }));
+                 }
+             }
+             let chunk = make_chunk(device, class, GRANULE)?;
+-            let (id, offset) = chunk
++            let capacities = [chunk.capacity];
++            let (id, _, offset) = chunk
+                 .places
+                 .lock()
+                 .unwrap_or_else(|e| e.into_inner())
+-                .reserve(length, ALIGNMENT, None, chunk.capacity)?;
++                .reserve(length, ALIGNMENT, None, &capacities)?;
+             chunks.push(Arc::downgrade(&chunk));
+             return Ok(Arc::new(Allocation { chunk, id, offset }));
+         }
+         let chunk = make_chunk(device, class, length)?;
+-        let (id, offset) = chunk
++        let capacities = [chunk.capacity];
++        let (id, _, offset) = chunk
+             .places
+             .lock()
+             .unwrap_or_else(|e| e.into_inner())
+-            .reserve(length, ALIGNMENT, None, chunk.capacity)?;
++            .reserve(length, ALIGNMENT, None, &capacities)?;
+         Ok(Arc::new(Allocation { chunk, id, offset }))
+     }
+ }
+diff --git a/bridge/NativeMetalHeap.rs b/bridge/NativeMetalHeap.rs
+index 6dbdc8a..f71ab0f 100644
+--- a/bridge/NativeMetalHeap.rs
++++ b/bridge/NativeMetalHeap.rs
+@@ -3,11 +3,19 @@
+ use crate::resources::{Buffer, PurgeableState, ResourceOptions, StorageMode};
+ use crate::texture::{Texture, TextureDescriptor};
+ use metal2vulkan_runtime as rt;
+-use std::collections::BTreeMap;
++use std::collections::{BTreeMap, HashMap};
+ use std::sync::{
+     Arc, Mutex, Weak,
+-    atomic::{AtomicBool, AtomicU64, Ordering},
++    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+ };
++use std::time::{Duration, Instant};
++
++static ALIAS_REUSED: AtomicU64 = AtomicU64::new(0);
++static ALIAS_EVICTED: AtomicU64 = AtomicU64::new(0);
++static ALIAS_PARKED: AtomicU64 = AtomicU64::new(0);
++pub(crate) fn alias_texture_stats() -> [u64; 3] {
++    [ALIAS_REUSED.swap(0, Ordering::Relaxed), ALIAS_EVICTED.swap(0, Ordering::Relaxed), ALIAS_PARKED.load(Ordering::Relaxed)]
++}
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum HeapType {
+@@ -42,14 +50,19 @@ impl HeapDescriptor {
+ #[derive(Default)]
+ pub(crate) struct Placements {
+     next: u64,
+-    ranges: BTreeMap<u64, (u64, u64)>,
++    // id -> (backing block, start, end). Automatic heaps may grow by adding blocks.
++    ranges: BTreeMap<u64, (usize, u64, u64)>,
+ }
+ impl Placements {
+-    pub(crate) fn release(&mut self, id: u64) {
+-        self.ranges.remove(&id);
++    pub(crate) fn release(&mut self, id: u64) -> Option<usize> {
++        self.ranges.remove(&id).map(|(block, _, _)| block)
+     }
+-    fn gaps(&self, size: u64) -> Vec<(u64, u64)> {
+-        let mut ranges: Vec<_> = self.ranges.values().copied().collect();
++    fn block_empty(&self, block: usize) -> bool {
++        !self.ranges.values().any(|(which, _, _)| *which == block)
++    }
++    fn gaps(&self, block: usize, size: u64) -> Vec<(u64, u64)> {
++        let mut ranges: Vec<_> = self.ranges.values().filter_map(|(which, start, end)|
++            (*which == block).then_some((*start, *end))).collect();
+         ranges.sort_unstable();
+         let mut gaps = Vec::new();
+         let mut at = 0;
+@@ -69,85 +82,237 @@ impl Placements {
+         size: u64,
+         align: u64,
+         offset: Option<u64>,
+-        capacity: u64,
+-    ) -> Result<(u64, u64), String> {
++        capacities: &[u64],
++    ) -> Result<(u64, usize, u64), String> {
+         if size == 0 || !align.is_power_of_two() {
+             return Err("invalid heap allocation size or alignment".into());
+         }
+-        let start = match offset {
+-            Some(start) if start.is_multiple_of(align) => start,
+-            Some(_) => return Err("heap offset does not meet resource alignment".into()),
+-            None => self
+-                .gaps(capacity)
+-                .into_iter()
+-                .find_map(|(start, end)| {
++        let (block, start) = match offset {
++            Some(start) => {
++                if !start.is_multiple_of(align) { return Err("heap offset does not meet resource alignment".into()); }
++                let capacity = *capacities.first().ok_or("heap has no backing block")?;
++                let end = start.checked_add(size).filter(|end| *end <= capacity).ok_or("resource exceeds heap")?;
++                if self.ranges.values().any(|(which, a, b)| *which == 0 && start < *b && *a < end) {
++                    return Err("heap offset overlaps a live resource".into());
++                }
++                (0, start)
++            }
++            None => capacities.iter().enumerate().find_map(|(block, capacity)| {
++                self.gaps(block, *capacity).into_iter().find_map(|(start, end)| {
+                     let aligned = start.checked_add(align - 1)? & !(align - 1);
+-                    (aligned.checked_add(size)? <= end).then_some(aligned)
++                    (aligned.checked_add(size)? <= end).then_some((block, aligned))
+                 })
+-                .ok_or("heap has no room for the resource")?,
++            }).ok_or("heap has no room for the resource")?,
+         };
+-        let end = start
+-            .checked_add(size)
+-            .filter(|end| *end <= capacity)
+-            .ok_or("resource exceeds heap")?;
++        let end = start.checked_add(size).ok_or("heap placement overflow")?;
+         let id = self.next;
+         self.next = self
+             .next
+             .checked_add(1)
+             .ok_or("heap placement IDs exhausted")?;
+-        self.ranges.insert(id, (start, end));
+-        Ok((id, start))
++        self.ranges.insert(id, (block, start, end));
++        Ok((id, block, start))
++    }
++    fn used_size(&self) -> u64 { self.ranges.values().map(|(_, start, end)| end - start).sum() }
++}
++struct BackingBlock { block: Option<rt::Block>, size: u64, idle_since: Option<Instant>, idle_generation: u64, parked: usize }
++struct AliasEntry { descriptor: HeapTextureSizeKey, block: usize, offset: u64, last_used: u64, texture: Texture }
++#[derive(Default)]
++struct Allocator { blocks: Vec<BackingBlock>, placements: Placements, alias_textures: Vec<AliasEntry> }
++impl Drop for Allocator {
++    fn drop(&mut self) {
++        // Queue image/view destruction before releasing any backing heap blocks.
++        drop(std::mem::take(&mut self.alias_textures));
++        drop(std::mem::take(&mut self.blocks));
+     }
+ }
++type HeapTextureSizeKey = [u64; 18];
++fn texture_size_key(d: &TextureDescriptor) -> HeapTextureSizeKey {
++    [d.texture_type.as_raw() as u64, d.pixel_format.as_raw() as u64, d.width, d.height, d.depth,
++     d.mipmap_level_count, d.sample_count, d.array_length, d.usage.as_raw() as u64, d.resource_options.raw(),
++     d.rotation, u64::from(d.framebuffer_only), u64::from(d.is_drawable), d.swizzle.red.as_raw() as u64,
++     d.swizzle.green.as_raw() as u64, d.swizzle.blue.as_raw() as u64, d.swizzle.alpha.as_raw() as u64,
++     u64::from(d.allow_gpu_optimized_contents)]
++}
+ struct Inner {
+     device: rt::Device,
+-    block: rt::Block,
+     kind: HeapType,
+     size: u64,
++    grow_size: u64,
++    max_size: u64,
+     options: ResourceOptions,
+-    placements: Mutex<Placements>,
++    memory_class: rt::MemoryClass,
++    allocator: Mutex<Allocator>,
++    texture_sizes: Mutex<HashMap<HeapTextureSizeKey, rt::SizeAndAlign>>,
+     state: AtomicU64,
++    alias_clock: AtomicU64,
+ }
+ /// Does not keep the heap or device alive. Runtime resources retain this lease while GPU work refers to them.
+ pub struct Lease {
+     heap: Weak<Inner>,
+     id: u64,
+-    aliasable: AtomicBool,
++    block: usize,
++    offset: u64,
++    // One atomic word makes aliasing and command-buffer holds race-free. The high bit marks
++    // aliasable; the remaining bits count in-flight GPU command buffers.
++    gpu_state: AtomicUsize,
++    released: AtomicBool,
++}
++const LEASE_ALIASABLE: usize = 1usize << (usize::BITS - 1);
++const LEASE_GPU_MASK: usize = !LEASE_ALIASABLE;
++const EMPTY_GROWTH_BLOCK_IDLE: Duration = Duration::from_secs(5);
++fn release_idle_growth_block(heap: Weak<Inner>, index: usize, generation: u64) {
++    std::thread::sleep(EMPTY_GROWTH_BLOCK_IDLE);
++    let Some(heap) = heap.upgrade() else { return; };
++    let block = {
++        let mut allocator = heap.allocator.lock().unwrap_or_else(|e| e.into_inner());
++        if index == 0 || !allocator.placements.block_empty(index) { return; }
++        let Some(backing) = allocator.blocks.get_mut(index) else { return; };
++        if backing.parked != 0 { return; }
++        if backing.idle_generation != generation
++            || backing.idle_since.is_none_or(|since| since.elapsed() < EMPTY_GROWTH_BLOCK_IDLE)
++        { return; }
++        backing.idle_since = None;
++        backing.size = 0;
++        backing.block.take()
++    };
++    if let Some(block) = block { let _ = heap.device.release_block(block); }
++}
++fn schedule_growth_trim(heap: Weak<Inner>, index: usize, generation: u64) {
++    let _ = std::thread::Builder::new().name("nmb-heap-trim".into())
++        .spawn(move || release_idle_growth_block(heap, index, generation));
+ }
+ impl Lease {
+     pub fn make_aliasable(&self) {
+-        if !self.aliasable.swap(true, Ordering::AcqRel) {
++        let old = self.gpu_state.fetch_or(LEASE_ALIASABLE, Ordering::AcqRel);
++        if old & LEASE_ALIASABLE == 0 && old & LEASE_GPU_MASK == 0 {
+             self.release();
+         }
+     }
++    /// A command-owned token: the allocator cannot reuse the range until this token is dropped
++    /// after the runtime reports GPU completion for the command buffer.
++    pub fn hold_for_gpu(self: &Arc<Self>) -> crate::ownership::Owner {
++        // If the caller tries to use an already-aliasable resource, that violates Metal's
++        // lifetime contract. Do not resurrect its placement; the resource's ordinary owner is
++        // still retained by the command buffer for safe object lifetime.
++        let mut state = self.gpu_state.load(Ordering::Acquire);
++        loop {
++            if state & LEASE_ALIASABLE != 0 {
++                return Arc::new(LeaseGpuUse(None));
++            }
++            assert!(state & LEASE_GPU_MASK != LEASE_GPU_MASK, "heap lease GPU-use count overflow");
++            match self.gpu_state.compare_exchange_weak(state, state + 1, Ordering::AcqRel, Ordering::Acquire) {
++                Ok(_) => break,
++                Err(next) => state = next,
++            }
++        }
++        Arc::new(LeaseGpuUse(Some(Arc::clone(self))))
++    }
+     pub fn is_aliasable(&self) -> bool {
+-        self.aliasable.load(Ordering::Acquire)
++        self.gpu_state.load(Ordering::Acquire) & LEASE_ALIASABLE != 0
+     }
+     fn release(&self) {
++        if self.released.swap(true, Ordering::AcqRel) { return; }
+         if let Some(heap) = self.heap.upgrade() {
+-            heap.placements
+-                .lock()
+-                .unwrap_or_else(|e| e.into_inner())
+-                .ranges
+-                .remove(&self.id);
++            let mut allocator = heap.allocator.lock().unwrap_or_else(|e| e.into_inner());
++            let Some(index) = allocator.placements.release(self.id) else { return; };
++            if index == 0 || !allocator.placements.block_empty(index) { return; }
++            let Some(backing) = allocator.blocks.get_mut(index) else { return; };
++            if backing.parked != 0 { return; }
++            if backing.block.is_none() { return; }
++            backing.idle_since = Some(Instant::now());
++            backing.idle_generation = backing.idle_generation.wrapping_add(1);
++            let generation = backing.idle_generation;
++            let weak = Arc::downgrade(&heap);
++            drop(allocator);
++            schedule_growth_trim(weak, index, generation);
+         }
+     }
+ }
+-impl Drop for Lease {
++struct LeaseGpuUse(Option<Arc<Lease>>);
++impl Drop for LeaseGpuUse {
+     fn drop(&mut self) {
+-        if !self.aliasable.load(Ordering::Relaxed) {
+-            self.release();
++        let Some(lease) = &self.0 else { return; };
++        let old = lease.gpu_state.fetch_sub(1, Ordering::AcqRel);
++        debug_assert!(old & LEASE_GPU_MASK > 0);
++        if old & LEASE_ALIASABLE != 0 && old & LEASE_GPU_MASK == 1 {
++            lease.release();
+         }
+     }
+ }
++impl Drop for Lease {
++    fn drop(&mut self) {
++        if self.gpu_state.load(Ordering::Relaxed) & LEASE_ALIASABLE == 0 { self.release(); }
++    }
++}
+ #[derive(Clone)]
+ pub struct Heap(Arc<Inner>);
++impl Drop for Inner {
++    fn drop(&mut self) {
++        if let Ok(allocator) = self.allocator.get_mut() {
++            ALIAS_PARKED.fetch_sub(allocator.alias_textures.len() as u64, Ordering::Relaxed);
++        }
++    }
++}
+ impl Heap {
++    /// Park a retired aliasable image without reserving its heap range. Its backing block is
++    /// pinned until reuse/eviction so the VkImage never outlives the memory it is bound to.
++    pub(crate) fn cache_aliasable_texture(&self, texture: &Texture) -> Result<usize, String> {
++        let lease = texture.lease.as_ref().ok_or("alias texture is not heap placed")?;
++        if !lease.is_aliasable() || !lease.released.load(Ordering::Acquire) {
++            return Err("alias texture placement is still in use".into());
++        }
++        let owner = lease.heap.upgrade().ok_or("alias texture heap expired")?;
++        if !Arc::ptr_eq(&owner, &self.0) { return Err("alias texture belongs to another heap".into()); }
++        let key = texture_size_key(&texture.descriptor);
++        let mut allocator = self.0.allocator.lock().unwrap_or_else(|e| e.into_inner());
++        let backing = allocator.blocks.get_mut(lease.block).ok_or("alias texture backing block missing")?;
++        if backing.block.is_none() { return Err("alias texture backing block was trimmed".into()); }
++        backing.parked += 1;
++        ALIAS_PARKED.fetch_add(1, Ordering::Relaxed);
++        backing.idle_since = None;
++        backing.idle_generation = backing.idle_generation.wrapping_add(1);
++        let clock = self.0.alias_clock.fetch_add(1, Ordering::Relaxed) + 1;
++        let mut removed = Vec::new();
++        let mut trims = Vec::new();
++        if let Some(pos) = allocator.alias_textures.iter().position(|e| e.descriptor == key && e.block == lease.block && e.offset == lease.offset) {
++            let old = allocator.alias_textures.remove(pos);
++            allocator.blocks[old.block].parked -= 1;
++            ALIAS_PARKED.fetch_sub(1, Ordering::Relaxed);
++            removed.push(old.texture);
++            if old.block != 0 && allocator.blocks[old.block].parked == 0 && allocator.placements.block_empty(old.block) {
++                let backing = &mut allocator.blocks[old.block];backing.idle_since=Some(Instant::now());backing.idle_generation=backing.idle_generation.wrapping_add(1);trims.push((old.block,backing.idle_generation));
++            }
++        }
++        allocator.alias_textures.push(AliasEntry { descriptor: key, block: lease.block, offset: lease.offset, last_used: clock, texture: texture.clone() });
++        while allocator.alias_textures.len() > 256 {
++            let pos = allocator.alias_textures.iter().enumerate().min_by_key(|(_, e)| e.last_used).map(|(i, _)| i).unwrap();
++            let old = allocator.alias_textures.remove(pos);
++            allocator.blocks[old.block].parked -= 1;
++            ALIAS_PARKED.fetch_sub(1, Ordering::Relaxed);
++            ALIAS_EVICTED.fetch_add(1, Ordering::Relaxed);
++            removed.push(old.texture);
++            if old.block != 0 && allocator.blocks[old.block].parked == 0 && allocator.placements.block_empty(old.block) {
++                let backing = &mut allocator.blocks[old.block];backing.idle_since=Some(Instant::now());backing.idle_generation=backing.idle_generation.wrapping_add(1);trims.push((old.block,backing.idle_generation));
++            }
++        }
++        let evicted = removed.len();
++        drop(allocator);
++        for (index,generation) in trims { schedule_growth_trim(Arc::downgrade(&self.0),index,generation); }
++        drop(removed);
++        Ok(evicted)
++    }
+     pub(crate) fn block_id_on(&self, device: &rt::Device) -> Result<rt::BlockId, String> {
+         if !std::ptr::eq(self.0.device.raw().device, device.raw().device) {
+             return Err("heap belongs to another runtime device".into());
+         }
+-        Ok(self.0.block.id)
++        self.block_ids_on(device)?.into_iter().next().ok_or_else(|| "heap has no backing block".into())
++    }
++    pub(crate) fn block_ids_on(&self, device: &rt::Device) -> Result<Vec<rt::BlockId>, String> {
++        if !std::ptr::eq(self.0.device.raw().device, device.raw().device) {
++            return Err("heap belongs to another runtime device".into());
++        }
++        Ok(self.0.allocator.lock().unwrap_or_else(|e| e.into_inner()).blocks.iter().filter_map(|b| b.block.as_ref().map(|block| block.id)).collect())
+     }
+ 
+     pub fn new(device: &rt::Device, descriptor: &HeapDescriptor) -> Result<Self, String> {
+@@ -163,30 +328,34 @@ impl Heap {
+         let block = device
+             .take_block(class, descriptor.size)
+             .map_err(|e| format!("heap memory: {e:?}"))?;
++        let grow_size = descriptor.size;
+         Ok(Self(Arc::new(Inner {
+             device: device.clone(),
+-            block,
+             kind: descriptor.kind,
+             size: descriptor.size,
++            grow_size,
++            // Frontend base sizing is already 2x Metal's request. Allow one more base block
++            // of growth, which is 2x the original requested size, then fall back standalone.
++            max_size: descriptor.size.saturating_mul(2),
+             options: descriptor.options,
+-            placements: Mutex::default(),
++            memory_class: class,
++            allocator: Mutex::new(Allocator { blocks: vec![BackingBlock { block: Some(block), size: descriptor.size, idle_since: None, idle_generation: 0, parked: 0 }], placements: Placements::default(), alias_textures: Vec::new() }),
++            texture_sizes: Mutex::new(HashMap::new()),
+             state: AtomicU64::new(2),
++            alias_clock: AtomicU64::new(1),
+         })))
+     }
+     pub fn size(&self) -> u64 {
+         self.0.size
+     }
+     pub fn used_size(&self) -> u64 {
+-        let gaps: u64 = self
+-            .0
+-            .placements
++        self.0.allocator
+             .lock()
+             .unwrap_or_else(|e| e.into_inner())
+-            .gaps(self.0.size)
+-            .iter()
+-            .map(|(a, b)| b - a)
+-            .sum();
+-        self.0.size - gaps
++            .placements.used_size()
++    }
++    pub fn allocated_size(&self) -> u64 {
++        self.0.allocator.lock().unwrap_or_else(|e| e.into_inner()).blocks.iter().filter(|b| b.block.is_some()).map(|b| b.size).sum()
+     }
+     pub fn max_available_size(&self, alignment: u64) -> Result<u64, String> {
+         let align = alignment.max(1);
+@@ -196,13 +365,8 @@ impl Heap {
+         if self.0.kind != HeapType::Automatic {
+             return Ok(0);
+         }
+-        Ok(self
+-            .0
+-            .placements
+-            .lock()
+-            .unwrap_or_else(|e| e.into_inner())
+-            .gaps(self.0.size)
+-            .iter()
++        let allocator = self.0.allocator.lock().unwrap_or_else(|e| e.into_inner());
++        Ok(allocator.blocks.iter().enumerate().flat_map(|(index, block)| allocator.placements.gaps(index, block.size))
+             .filter_map(|(start, end)| {
+                 let start = start.checked_add(align - 1)? & !(align - 1);
+                 Some(end.saturating_sub(start))
+@@ -214,30 +378,52 @@ impl Heap {
+         &self,
+         requirement: rt::SizeAndAlign,
+         offset: Option<u64>,
+-    ) -> Result<(Arc<Lease>, u64), String> {
++    ) -> Result<(Arc<Lease>, usize, u64), String> {
+         if (self.0.kind == HeapType::Placement) != offset.is_some() {
+             return Err("heap allocation call does not match heap type".into());
+         }
+-        let (id, start) = self
+-            .0
+-            .placements
+-            .lock()
+-            .unwrap_or_else(|e| e.into_inner())
+-            .reserve(requirement.size, requirement.align, offset, self.0.size)?;
++        let mut allocator = self.0.allocator.lock().unwrap_or_else(|e| e.into_inner());
++        let capacities: Vec<u64> = allocator.blocks.iter().map(|b| if b.block.is_some() { b.size } else { 0 }).collect();
++        let reserved = allocator.placements.reserve(requirement.size, requirement.align, offset, &capacities);
++        let (id, block_index, start) = match reserved {
++            Ok(found) => found,
++            Err(ref reason) if self.0.kind == HeapType::Automatic && offset.is_none() && *reason == "heap has no room for the resource" => {
++                // Automatic heaps may grow, but never beyond max_size. If a resource cannot fit
++                // under that cap, the Objective-C frontend falls back to a standalone texture.
++                let allocated: u64 = allocator.blocks.iter().filter(|b| b.block.is_some()).map(|b| b.size).sum();
++                let remaining = self.0.max_size.saturating_sub(allocated);
++                let need = requirement.size;
++                if remaining < need { return Err("automatic heap growth limit reached".into()); }
++                let rounded_need = need.checked_add(4095).ok_or("heap growth size overflow")? & !4095;
++                let growth = self.0.grow_size.max(rounded_need).min(remaining);
++                let block = self.0.device.take_block(self.0.memory_class, growth).map_err(|e| format!("heap growth memory: {e:?}"))?;
++                allocator.blocks.push(BackingBlock { block: Some(block), size: growth, idle_since: None, idle_generation: 0, parked: 0 });
++                let capacities: Vec<u64> = allocator.blocks.iter().map(|b| if b.block.is_some() { b.size } else { 0 }).collect();
++                allocator.placements.reserve(requirement.size, requirement.align, None, &capacities)?
++            }
++            Err(reason) => return Err(reason),
++        };
++        if let Some(backing) = allocator.blocks.get_mut(block_index) { backing.idle_since = None; }
+         Ok((
+             Arc::new(Lease {
+                 heap: Arc::downgrade(&self.0),
+                 id,
+-                aliasable: AtomicBool::new(false),
++                block: block_index,
++                offset: start,
++                gpu_state: AtomicUsize::new(0),
++                released: AtomicBool::new(false),
+             }),
++            block_index,
+             start,
+         ))
+     }
+-    fn range(&self) -> rt::HeapRange {
++    fn range(&self, block_index: usize) -> rt::HeapRange {
++        let allocator = self.0.allocator.lock().unwrap_or_else(|e| e.into_inner());
++        let backing = allocator.blocks[block_index].block.as_ref().expect("live heap placement has backing");
+         rt::HeapRange {
+-            block: self.0.block.id,
++            block: backing.id,
+             offset: 0,
+-            len: self.0.size,
++            len: backing.len,
+         }
+     }
+     pub fn new_buffer(&self, length: u64, options: ResourceOptions) -> Result<Buffer, String> {
+@@ -264,39 +450,62 @@ impl Heap {
+             .0
+             .device
+             .heap_buffer_size_and_align(length, options.raw());
+-        let (lease, offset) = self.place(requirement, offset)?;
++        let (lease, block_index, offset) = self.place(requirement, offset)?;
+         let raw = self
+             .0
+             .device
+-            .new_heap_buffer(self.range(), offset, length)
++            .new_heap_buffer(self.range(block_index), offset, length)
+             .map_err(|e| format!("heap buffer: {e:?}"))?;
+         Ok(Buffer::placed(raw, self.0.device.clone(), options, lease))
+     }
+-    pub fn new_texture(&self, descriptor: &TextureDescriptor) -> Result<Texture, String> {
++    pub fn new_texture(&self, descriptor: &TextureDescriptor) -> Result<(Texture, bool), String> {
+         self.texture(descriptor, None)
+     }
+     pub fn new_texture_at_offset(
+         &self,
+         descriptor: &TextureDescriptor,
+         offset: u64,
+-    ) -> Result<Texture, String> {
++    ) -> Result<(Texture, bool), String> {
+         self.texture(descriptor, Some(offset))
+     }
++    pub(crate) fn texture_size_and_align(&self, descriptor: &TextureDescriptor) -> Result<rt::SizeAndAlign, String> {
++        let key = texture_size_key(descriptor);
++        if let Some(answer) = self.0.texture_sizes.lock().unwrap_or_else(|e| e.into_inner()).get(&key).copied() {
++            return Ok(answer);
++        }
++        let answer = self.0.device.heap_texture_size_and_align(&descriptor.runtime()?)
++            .map_err(|e| format!("heap texture size: {e:?}"))?;
++        let mut cache = self.0.texture_sizes.lock().unwrap_or_else(|e| e.into_inner());
++        if cache.len() >= 512 { cache.clear(); }
++        cache.insert(key, answer);
++        Ok(answer)
++    }
+     fn texture(
+         &self,
+         descriptor: &TextureDescriptor,
+         offset: Option<u64>,
+-    ) -> Result<Texture, String> {
++    ) -> Result<(Texture, bool), String> {
+         if descriptor.resource_options.storage_mode() != self.0.options.storage_mode() {
+             return Err("texture storage mode differs from its heap".into());
+         }
+         let d = descriptor.runtime()?;
+-        let requirement = self
+-            .0
+-            .device
+-            .heap_texture_size_and_align(&d)
+-            .map_err(|e| format!("heap texture size: {e:?}"))?;
+-        let (lease, offset) = self.place(requirement, offset)?;
++        let requirement = self.texture_size_and_align(descriptor)?;
++        let (lease, block_index, offset) = self.place(requirement, offset)?;
++        let cached = {
++            let mut allocator = self.0.allocator.lock().unwrap_or_else(|e| e.into_inner());
++            let key = texture_size_key(descriptor);
++            allocator.alias_textures.iter().position(|e| e.descriptor == key && e.block == block_index && e.offset == offset)
++                .map(|pos| {
++                    let entry = allocator.alias_textures.remove(pos);
++                    allocator.blocks[entry.block].parked -= 1;
++                    ALIAS_PARKED.fetch_sub(1, Ordering::Relaxed);
++                    ALIAS_REUSED.fetch_add(1, Ordering::Relaxed);
++                    entry.texture
++                })
++        };
++        if let Some(cached) = cached {
++            return Ok((cached.rebind_placed(lease, requirement.size), true));
++        }
+         let index = if crate::texture::texture_needs_index(d.pixel_format, d.usage) {
+             Some(crate::ownership::reserve(&self.0.device, rt::IndexClass::Texture)?)
+         } else {
+@@ -305,16 +514,18 @@ impl Heap {
+         let raw = self
+             .0
+             .device
+-            .new_heap_texture(&d, index.as_ref().map(|r| r.index()), self.range(), offset)
++            .new_heap_texture(&d, index.as_ref().map(|r| r.index()), self.range(block_index), offset)
+             .map_err(|e| format!("heap texture: {e:?}"))?;
+-        Ok(Texture::placed(
++        Ok((Texture::placed(
+             raw,
+             descriptor.clone(),
+             self.0.device.clone(),
+             lease,
+             index,
+             requirement.size,
+-        ))
++            block_index,
++            offset,
++        ), false))
+     }
+     pub fn set_purgeable_state(&self, state: PurgeableState) -> Result<PurgeableState, String> {
+         let previous = self.0.state.load(Ordering::Relaxed);
+@@ -331,21 +542,21 @@ mod tests {
+     #[test]
+     fn automatic_placements_hold_ranges_until_released() {
+         let mut placements = Placements::default();
+-        let (first, _) = placements.reserve(128, 64, None, 512).unwrap();
+-        assert_eq!(placements.reserve(128, 256, None, 512).unwrap().1, 256);
+-        assert!(placements.reserve(300, 64, None, 512).is_err());
+-        placements.ranges.remove(&first);
+-        assert_eq!(placements.reserve(256, 64, None, 512).unwrap().1, 0);
++        let capacities = [512];
++        let (first, _, _) = placements.reserve(128, 64, None, &capacities).unwrap();
++        assert_eq!(placements.reserve(128, 256, None, &capacities).unwrap().2, 256);
++        assert!(placements.reserve(300, 64, None, &capacities).is_err());
++        placements.release(first);
++        assert_eq!(placements.reserve(256, 64, None, &capacities).unwrap().2, 0);
+     }
+     #[test]
+     fn explicit_placement_checks_overflow_and_alignment() {
+         let mut placements = Placements::default();
+-        assert!(placements.reserve(128, 64, Some(1), 512).is_err());
++        let capacities = [512];
++        assert!(placements.reserve(128, 64, Some(1), &capacities).is_err());
+         assert!(
+-            placements
+-                .reserve(128, 64, Some(u64::MAX - 63), u64::MAX)
+-                .is_err()
++            placements.reserve(128, 64, Some(u64::MAX - 63), &capacities).is_err()
+         );
+-        assert_eq!(placements.reserve(128, 64, Some(64), 512).unwrap().1, 64);
++        assert_eq!(placements.reserve(128, 64, Some(64), &capacities).unwrap().2, 64);
+     }
+ }
+diff --git a/bridge/NativeMetalObjects.h b/bridge/NativeMetalObjects.h
+index 9618273..8070bb4 100644
+--- a/bridge/NativeMetalObjects.h
++++ b/bridge/NativeMetalObjects.h
+@@ -37,6 +37,8 @@ const void *nmb_function_constant_air(size_t *length);
+ /* loader: a library exporting vkGetInstanceProcAddr (Turnip on the tablet). cache: a writable directory for translated shaders. */
+ NmbDevice *nmb_device_open(const char *loader, const char *cache);
+ void nmb_device_release(NmbDevice *);
++/* Clear idle compiled pipeline/module entries after shader priming; returns the number removed. Live states remain valid. */
++uint64_t nmb_device_clear_compiled_pipeline_states(const NmbDevice *);
+ size_t nmb_device_name(const NmbDevice *, char *out, size_t size);
+ uint64_t nmb_device_max_buffer_length(const NmbDevice *);
+ // Pipeline makings (count, total us, longest us, waited us, failed), sink messages (info, warning+), shader cache hits/misses/writes.
+@@ -195,8 +197,11 @@ uint64_t nmb_heap_allocated_size(const NmbHeap *);
+ uint64_t nmb_heap_max_available_size(const NmbHeap *, uint64_t alignment);
+ uint64_t nmb_heap_set_purgeable_state(const NmbHeap *, uint64_t state);
+ NmbBuffer *nmb_heap_new_buffer(const NmbHeap *, uint64_t length, uint64_t options, uint64_t offset);
+-NmbTexture *nmb_heap_new_texture(const NmbHeap *, const struct NmbTextureDescriptor *, uint64_t offset);
++NmbTexture *nmb_heap_new_texture(const NmbHeap *, const struct NmbTextureDescriptor *, uint64_t offset, bool *alias_reused);
++bool nmb_heap_cache_aliasable_texture(const NmbHeap *, const NmbTexture *, uint64_t *evicted);
++bool nmb_heap_alias_texture_stats(uint64_t out[3]); /* reuse hits, LRU evictions, parked entries */
+ bool nmb_device_heap_texture_size_and_align(const NmbDevice *, const struct NmbTextureDescriptor *, uint64_t out[2]); /* size, align */
++bool nmb_heap_texture_size_and_align(const NmbHeap *, const struct NmbTextureDescriptor *, uint64_t out[2]); /* cached per heap */
+ bool nmb_device_heap_buffer_size_and_align(const NmbDevice *, uint64_t length, uint64_t options, uint64_t out[2]);
+ NmbTexture *nmb_texture_new(NmbDevice *, const struct NmbTextureDescriptor *);
+ /* A linear texture over a buffer's bytes; iosurface marks the buffer as standing for a surface without planes (Metal's IOSurface rules). */
+@@ -226,6 +231,7 @@ uint64_t nmb_buffer_set_purgeable_state(const NmbBuffer *, uint64_t state);
+ bool nmb_texture_hold(const NmbTexture *);
+ void nmb_texture_unhold(const NmbTexture *);
+ uint64_t nmb_texture_allocated_size(const NmbTexture *);
++uint64_t nmb_texture_native_image_id(const NmbTexture *);
+ uint64_t nmb_device_current_allocated_size(const NmbDevice *);
+ bool nmb_texture_make_aliasable(const NmbTexture *);
+ bool nmb_texture_is_aliasable(const NmbTexture *);
+@@ -503,6 +509,8 @@ void nmb_gpu_diagnostic_hook(void (*hook)(uint32_t,uint64_t,uint64_t,uint64_t));
+    shared take, private take; first-use waits/ns; held releases/bytes.
+    Version-1 statistics queries return false under runtime v2; their layouts are not equivalent. */
+ bool nmb_device_runtime_metrics(const NmbDevice *, uint64_t *out);
++/* version, reaper lock holds/total ns/max ns, creation waits/total ns/max ns,
++   skipped reaper looks (8 u64 words). */
+ /* Version-3 Phase-1 observation metrics (48 u64 words; does not require SHENG_DIAG=1).
+    Writes min(capacity_u64, 48) words into out and stores actual written count in *out_written when non-null.
+    Layout: [0]=3; [1..3] bound_dispatches, address_dispatches, rendering_interrupts;
+diff --git a/bridge/NativeMetalObjects.rs b/bridge/NativeMetalObjects.rs
+index 7a2ac80..884c630 100644
+--- a/bridge/NativeMetalObjects.rs
++++ b/bridge/NativeMetalObjects.rs
+@@ -674,6 +674,11 @@ pub extern "C" fn nmb_device_release(device: *mut NmbDevice) {
+     release(device)
+ }
+ 
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_device_clear_compiled_pipeline_states(device: *const NmbDevice) -> u64 {
++    guard(0, || Ok(get(device)?.0.clear_compiled_pipeline_states() as u64))
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_device_name(device: *const NmbDevice, out: *mut c_char, size: usize) -> usize {
+     guard(0, || {
+@@ -1124,7 +1129,7 @@ pub extern "C" fn nmb_heap_used_size(heap: *const NmbHeap) -> u64 {
+ 
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_heap_allocated_size(heap: *const NmbHeap) -> u64 {
+-    guard(0, || Ok(get(heap)?.0.bytes()))
++    guard(0, || Ok(get(heap)?.0.peek().map_or(0, |heap| heap.allocated_size())))
+ }
+ 
+ #[unsafe(no_mangle)]
+@@ -1167,12 +1172,36 @@ pub extern "C" fn nmb_heap_new_buffer(heap: *const NmbHeap, length: u64, options
+ 
+ /// A texture in the heap, placed as `nmb_heap_new_buffer` places a buffer.
+ #[unsafe(no_mangle)]
+-pub extern "C" fn nmb_heap_new_texture(heap: *const NmbHeap, descriptor: *const NmbTextureDescriptor, offset: u64) -> *mut NmbTexture {
++pub extern "C" fn nmb_heap_new_texture(heap: *const NmbHeap, descriptor: *const NmbTextureDescriptor, offset: u64, alias_reused: *mut bool) -> *mut NmbTexture {
+     guard(std::ptr::null_mut(), || {
+         let (tie, heap) = (get(heap)?.0.tie(), get(heap)?.0.live()?);
+         let descriptor = texture_descriptor(descriptor)?;
+-        let texture = if offset == u64::MAX { heap.new_texture(&descriptor) } else { heap.new_texture_at_offset(&descriptor, offset) };
+-        Ok(boxed(NmbTexture(Resource::tied(texture.map_err(e("heap texture"))?, tie))))
++        let (texture, reused) = if offset == u64::MAX { heap.new_texture(&descriptor) } else { heap.new_texture_at_offset(&descriptor, offset) }.map_err(e("heap texture"))?;
++        if !alias_reused.is_null() { unsafe { *alias_reused = reused; } }
++        Ok(boxed(NmbTexture(Resource::tied(texture, tie))))
++    })
++}
++
++/// Keep a retired aliasable texture's image/view alive while its allocator range is free.
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_heap_cache_aliasable_texture(heap: *const NmbHeap, texture: *const NmbTexture, evicted: *mut u64) -> bool {
++    guard(false, || {
++        let heap = get(heap)?.0.live()?;
++        let texture = get(texture)?.0.live()?;
++        let count = heap.cache_aliasable_texture(&*texture)? as u64;
++        if !evicted.is_null() { unsafe { *evicted = count; } }
++        Ok(true)
++    })
++}
++
++/// Snapshot alias cache activity: hits and LRU evictions since last read, plus current parked count.
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_heap_alias_texture_stats(out: *mut u64) -> bool {
++    guard(false, || {
++        if out.is_null() { return Err("null heap alias stats output".into()); }
++        let values = crate::heap::alias_texture_stats();
++        unsafe { std::slice::from_raw_parts_mut(out, 3).copy_from_slice(&values); }
++        Ok(true)
+     })
+ }
+ 
+@@ -1188,6 +1217,17 @@ pub extern "C" fn nmb_device_heap_texture_size_and_align(device: *const NmbDevic
+     })
+ }
+ 
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_heap_texture_size_and_align(heap: *const NmbHeap, descriptor: *const NmbTextureDescriptor, out: *mut u64) -> bool {
++    guard(false, || {
++        let descriptor = texture_descriptor(descriptor)?;
++        let answer = get(heap)?.0.live()?.texture_size_and_align(&descriptor)?;
++        let out = unsafe { std::slice::from_raw_parts_mut(out, 2) };
++        (out[0], out[1]) = (answer.size, answer.align);
++        Ok(true)
++    })
++}
++
+ /// `heapBufferSizeAndAlignWithLength:options:`, as `nmb_device_heap_texture_size_and_align` answers a texture.
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_device_heap_buffer_size_and_align(device: *const NmbDevice, length: u64, options_word: u64, out: *mut u64) -> bool {
+@@ -3114,15 +3154,15 @@ pub extern "C" fn nmb_encoder_use_heap(encoder: *mut NmbEncoder, command: *const
+                                       heap: *const NmbHeap, stages: u64) -> bool {
+     guard(false, || {
+         let heap = get(heap)?.0.live()?;
+-        let block = heap.block_id_on(&get(command)?.1)?;
++        let blocks = heap.block_ids_on(&get(command)?.1)?;
+         match &mut get_mut(encoder)?.kind {
+-            NmbEncoderKind::Compute(c) => c.use_heap(block),
++            NmbEncoderKind::Compute(c) => for block in blocks { c.use_heap(block).map_err(e("use heap"))?; },
+             NmbEncoderKind::Render(r) => {
+                 raw::<RenderStages>(stages, "render stages")?;
+-                r.use_heap(block)
++                for block in blocks { r.use_heap(block).map_err(e("use heap"))?; }
+             },
+             _ => return Err("heap declarations require a compute or render encoder".into()),
+-        }.map_err(e("use heap"))?;
++        }
+         Ok(true)
+     })
+ }
+@@ -3750,6 +3790,10 @@ pub extern "C" fn nmb_texture_allocated_size(texture: *const NmbTexture) -> u64
+     guard(0, || Ok(get(texture)?.0.bytes()))
+ }
+ #[unsafe(no_mangle)]
++pub extern "C" fn nmb_texture_native_image_id(texture: *const NmbTexture) -> u64 {
++    guard(0, || Ok(get(texture)?.0.live()?.native_image_id()))
++}
++#[unsafe(no_mangle)]
+ pub extern "C" fn nmb_device_current_allocated_size(device: *const NmbDevice) -> u64 {
+     guard(0, || {
+         let g = get(device)?.0.counters().gauges();
+@@ -4151,11 +4195,11 @@ impl PipelineOptions {
+ pub extern "C" fn nmb_command_buffer_keep(command: *const NmbCommandBuffer, resource: *const c_void, kind: u32) -> bool {
+     guard(false, || {
+         let owner: Owner = match kind {
+-            0 => get(resource.cast::<NmbBuffer>())?.0.live()?.ownership.clone(),
++            0 => get(resource.cast::<NmbBuffer>())?.0.live()?.command_ownership(),
+             1 => {
+                 let tex = get(resource.cast::<NmbTexture>())?.0.live()?;
+                 tex.refresh_ycbcr_for_use(get(command)?.2)?;
+-                tex.ownership.clone()
++                tex.command_ownership()
+             },
+             2 => get(resource.cast::<NmbSampler>())?.1.clone(),
+             3 => get(resource.cast::<NmbComputePipeline>())?.0.ownership.clone(),
+diff --git a/bridge/NativeMetalResources.rs b/bridge/NativeMetalResources.rs
+index 946a277..756b527 100644
+--- a/bridge/NativeMetalResources.rs
++++ b/bridge/NativeMetalResources.rs
+@@ -111,6 +111,11 @@ impl Buffer {
+         }
+         Ok(())
+     }
++    pub fn command_ownership(&self) -> Arc<crate::ownership::Ownership> {
++        let mut owners: Vec<crate::ownership::Owner> = vec![self.ownership.clone()];
++        if let Some(lease)=&self.lease { owners.push(lease.hold_for_gpu()); }
++        crate::ownership::Ownership::new(owners)
++    }
+     pub fn is_aliasable(&self) -> bool {
+         self.lease
+             .as_ref()
+diff --git a/bridge/NativeMetalTexture.rs b/bridge/NativeMetalTexture.rs
+index 9e47a6d..04ec3a7 100644
+--- a/bridge/NativeMetalTexture.rs
++++ b/bridge/NativeMetalTexture.rs
+@@ -102,10 +102,10 @@ impl TextureDescriptor {
+ #[derive(Clone)]
+ pub struct Texture {
+     raw: rt::Texture,
+-    descriptor: TextureDescriptor,
++    pub(crate) descriptor: TextureDescriptor,
+     device: rt::Device,
+     state: Arc<AtomicU64>,
+-    lease: Option<Arc<crate::heap::Lease>>,
++    pub(crate) lease: Option<Arc<crate::heap::Lease>>,
+     pub(crate) ownership: Arc<crate::ownership::Ownership>,
+     backing_size: u64,
+     backing: Arc<crate::ownership::Ownership>,
+@@ -125,6 +125,8 @@ impl Texture {
+         lease: Arc<crate::heap::Lease>,
+         index: Option<crate::ownership::Reservation>,
+         backing_size: u64,
++        _block: usize,
++        _offset: u64,
+     ) -> Self {
+         let backing = crate::ownership::Ownership::new(vec![lease.clone()]);
+         let mut owners: Vec<crate::ownership::Owner> = vec![backing.clone()];
+@@ -143,12 +145,32 @@ impl Texture {
+             ycbcr: None,
+         }
+     }
++    pub(crate) fn rebind_placed(&self, lease: Arc<crate::heap::Lease>, backing_size: u64) -> Self {
++        Self {
++            raw: self.raw.clone(),
++            descriptor: self.descriptor.clone(),
++            device: self.device.clone(),
++            state: Arc::new(AtomicU64::new(2)),
++            lease: Some(lease),
++            // Preserve the descriptor-set index reservation held by the parked image. The old
++            // lease in this owner is already aliasable/released; the new lease guards this use.
++            ownership: self.ownership.clone(),
++            backing_size,
++            backing: self.backing.clone(),
++            ycbcr: self.ycbcr.clone(),
++        }
++    }
+     pub fn make_aliasable(&self) -> Result<(), String> {
+         if let Some(lease) = &self.lease {
+             lease.make_aliasable();
+         }
+         Ok(())
+     }
++    pub fn command_ownership(&self) -> Arc<crate::ownership::Ownership> {
++        let mut owners: Vec<crate::ownership::Owner> = vec![self.ownership.clone()];
++        if let Some(lease)=&self.lease { owners.push(lease.hold_for_gpu()); }
++        crate::ownership::Ownership::new(owners)
++    }
+     pub fn is_aliasable(&self) -> bool {
+         self.lease
+             .as_ref()
+diff --git a/bridge/dawn_metal_selectors_host.mm b/bridge/dawn_metal_selectors_host.mm
+index 927e9f6..f93bf65 100644
+--- a/bridge/dawn_metal_selectors_host.mm
++++ b/bridge/dawn_metal_selectors_host.mm
+@@ -292,7 +292,9 @@ void nmb_heap_release(NmbHeap *) {}
+ uint64_t nmb_heap_max_available_size(const NmbHeap *, uint64_t) { return 0; }
+ uint64_t nmb_heap_set_purgeable_state(const NmbHeap *, uint64_t) { return 0; }
+ NmbBuffer *nmb_heap_new_buffer(const NmbHeap *, uint64_t, uint64_t, uint64_t) { return nullptr; }
+-NmbTexture *nmb_heap_new_texture(const NmbHeap *, const struct NmbTextureDescriptor *, uint64_t) { return nullptr; }
++NmbTexture *nmb_heap_new_texture(const NmbHeap *, const struct NmbTextureDescriptor *, uint64_t, bool *) { return nullptr; }
++bool nmb_heap_cache_aliasable_texture(const NmbHeap *, const NmbTexture *, uint64_t *) { return false; }
++bool nmb_heap_alias_texture_stats(uint64_t out[3]) { if(out){out[0]=out[1]=out[2]=0;} return true; }
+ bool nmb_device_heap_texture_size_and_align(const NmbDevice *, const struct NmbTextureDescriptor *, uint64_t[2]) { return true; }
+ bool nmb_device_heap_buffer_size_and_align(const NmbDevice *, uint64_t, uint64_t, uint64_t[2]) { return true; }
+ NmbTexture *nmb_texture_new_on_surface(NmbDevice *, NmbBuffer *, const struct NmbTextureDescriptor *, uint64_t, uint64_t, uint32_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, NmbSurfaceSeedFn, const void *) { return nullptr; }
+@@ -303,8 +305,10 @@ void nmb_heap_release(NmbHeap *) {}
+ bool nmb_texture_hold(const NmbTexture *) { return true; }
+ void nmb_texture_unhold(const NmbTexture *) {}
+ uint64_t nmb_device_current_allocated_size(const NmbDevice *) { return 0; }
++uint64_t nmb_texture_native_image_id(const NmbTexture *) { return 0; }
+ bool nmb_texture_make_aliasable(const NmbTexture *) { return true; }
+ bool nmb_texture_is_aliasable(const NmbTexture *) { return true; }
++bool nmb_heap_texture_size_and_align(const NmbHeap *, const struct NmbTextureDescriptor *, uint64_t out[2]) { if(out){out[0]=0;out[1]=1;} return true; }
+ bool nmb_buffer_make_aliasable(const NmbBuffer *) { return true; }
+ bool nmb_buffer_is_aliasable(const NmbBuffer *) { return true; }
+ NmbTexture *nmb_texture_new_view_swizzle(NmbTexture *, uint64_t, uint64_t, const uint64_t[2], const uint64_t[2], uint64_t) { return nullptr; }
+diff --git a/bridge/m48_wave1_host.mm b/bridge/m48_wave1_host.mm
+index 227d249..8da53fc 100644
+--- a/bridge/m48_wave1_host.mm
++++ b/bridge/m48_wave1_host.mm
+@@ -276,7 +276,9 @@ void nmb_heap_release(NmbHeap *) {}
+ uint64_t nmb_heap_max_available_size(const NmbHeap *, uint64_t) { return 0; }
+ uint64_t nmb_heap_set_purgeable_state(const NmbHeap *, uint64_t) { return 0; }
+ NmbBuffer *nmb_heap_new_buffer(const NmbHeap *, uint64_t, uint64_t, uint64_t) { return nullptr; }
+-NmbTexture *nmb_heap_new_texture(const NmbHeap *, const struct NmbTextureDescriptor *, uint64_t) { return nullptr; }
++NmbTexture *nmb_heap_new_texture(const NmbHeap *, const struct NmbTextureDescriptor *, uint64_t, bool *) { return nullptr; }
++bool nmb_heap_cache_aliasable_texture(const NmbHeap *, const NmbTexture *, uint64_t *) { return false; }
++bool nmb_heap_alias_texture_stats(uint64_t out[3]) { if(out){out[0]=out[1]=out[2]=0;} return true; }
+ bool nmb_device_heap_texture_size_and_align(const NmbDevice *, const struct NmbTextureDescriptor *, uint64_t[2]) { return true; }
+ bool nmb_device_heap_buffer_size_and_align(const NmbDevice *, uint64_t, uint64_t, uint64_t[2]) { return true; }
+ NmbTexture *nmb_texture_new_on_surface(NmbDevice *, NmbBuffer *, const struct NmbTextureDescriptor *, uint64_t, uint64_t, uint32_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, NmbSurfaceSeedFn, const void *) { return nullptr; }
+@@ -287,8 +289,10 @@ void nmb_heap_release(NmbHeap *) {}
+ bool nmb_texture_hold(const NmbTexture *) { return true; }
+ void nmb_texture_unhold(const NmbTexture *) {}
+ uint64_t nmb_device_current_allocated_size(const NmbDevice *) { return 0; }
++uint64_t nmb_texture_native_image_id(const NmbTexture *) { return 0; }
+ bool nmb_texture_make_aliasable(const NmbTexture *) { return true; }
+ bool nmb_texture_is_aliasable(const NmbTexture *) { return true; }
++bool nmb_heap_texture_size_and_align(const NmbHeap *, const struct NmbTextureDescriptor *, uint64_t out[2]) { if(out){out[0]=0;out[1]=1;} return true; }
+ bool nmb_buffer_make_aliasable(const NmbBuffer *) { return true; }
+ bool nmb_buffer_is_aliasable(const NmbBuffer *) { return true; }
+ NmbTexture *nmb_texture_new_view_swizzle(NmbTexture *, uint64_t, uint64_t, const uint64_t[2], const uint64_t[2], uint64_t) { return nullptr; }
+diff --git a/bridge/surface_use_cmdbuf_host.mm b/bridge/surface_use_cmdbuf_host.mm
+index 9a6acaa..19394c8 100644
+--- a/bridge/surface_use_cmdbuf_host.mm
++++ b/bridge/surface_use_cmdbuf_host.mm
+@@ -261,7 +261,9 @@ void nmb_heap_release(NmbHeap *) {}
+ uint64_t nmb_heap_max_available_size(const NmbHeap *, uint64_t alignment) { return 0; }
+ uint64_t nmb_heap_set_purgeable_state(const NmbHeap *, uint64_t state) { return 0; }
+ NmbBuffer *nmb_heap_new_buffer(const NmbHeap *, uint64_t length, uint64_t options, uint64_t offset) { return nullptr; }
+-NmbTexture *nmb_heap_new_texture(const NmbHeap *, const struct NmbTextureDescriptor *, uint64_t offset) { return nullptr; }
++NmbTexture *nmb_heap_new_texture(const NmbHeap *, const struct NmbTextureDescriptor *, uint64_t offset, bool *) { return nullptr; }
++bool nmb_heap_cache_aliasable_texture(const NmbHeap *, const NmbTexture *, uint64_t *) { return false; }
++bool nmb_heap_alias_texture_stats(uint64_t out[3]) { if(out){out[0]=out[1]=out[2]=0;} return true; }
+ bool nmb_device_heap_texture_size_and_align(const NmbDevice *, const struct NmbTextureDescriptor *, uint64_t out[2]) { return true; }
+ bool nmb_device_heap_buffer_size_and_align(const NmbDevice *, uint64_t length, uint64_t options, uint64_t out[2]) { return true; }
+ NmbTexture *nmb_texture_new_on_surface(NmbDevice *, NmbBuffer *, const struct NmbTextureDescriptor *, uint64_t offset, uint64_t bytes_per_row, uint32_t pixel_format, uint64_t plane, uint64_t width, uint64_t height, uint64_t chroma_offset, uint64_t chroma_bytes_per_row, uint32_t ycbcr_matrix, NmbSurfaceSeedFn surface_seed, const void *surface_context) { return nullptr; }
+@@ -272,8 +274,10 @@ void nmb_heap_release(NmbHeap *) {}
+ bool nmb_texture_hold(const NmbTexture *) { return true; }
+ void nmb_texture_unhold(const NmbTexture *) {}
+ uint64_t nmb_device_current_allocated_size(const NmbDevice *) { return 0; }
++uint64_t nmb_texture_native_image_id(const NmbTexture *) { return 0; }
+ bool nmb_texture_make_aliasable(const NmbTexture *) { return true; }
+ bool nmb_texture_is_aliasable(const NmbTexture *) { return true; }
++bool nmb_heap_texture_size_and_align(const NmbHeap *, const struct NmbTextureDescriptor *, uint64_t out[2]) { if(out){out[0]=0;out[1]=1;} return true; }
+ bool nmb_buffer_make_aliasable(const NmbBuffer *) { return true; }
+ bool nmb_buffer_is_aliasable(const NmbBuffer *) { return true; }
+ NmbTexture *nmb_texture_new_view_swizzle(NmbTexture *, uint64_t format, uint64_t kind, const uint64_t levels[2], const uint64_t slices[2], uint64_t swizzle) { return nullptr; }

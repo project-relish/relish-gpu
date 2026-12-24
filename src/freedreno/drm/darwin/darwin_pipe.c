@@ -7,6 +7,8 @@
 #include <inttypes.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <pthread.h>
+#include <pthread/qos.h>
 
 #include "util/os_time.h"
 
@@ -88,9 +90,65 @@ darwin_pipe_destroy(struct fd_pipe *pipe)
    free(to_darwin_pipe(pipe));
 }
 
+/* 336: this process's submits, (time, kernel fence), the last 64: the fences are one sequence for every process (one
+ * ring), so the gap between two of ours is how many other processes submitted in between (darwin_fence_near) */
+static struct {
+   uint64_t ns;
+   uint32_t fence;
+} fence_ring[64];
+static unsigned fence_ring_n;
+
+uint64_t
+darwin_now_ns(void)
+{
+   return os_time_get_nano();
+}
+
+/* The fence of this process's last submit at or before t_ns (after 0), or of its first at or after t_ns (after 1);
+ * 0 if the ring has none */
+uint32_t
+darwin_fence_near(uint64_t t_ns, int after)
+{
+   uint64_t best_ns = after ? UINT64_MAX : 0;
+   uint32_t best = 0;
+   for (unsigned i = 0; i < 64; i++) {
+      uint64_t ns = fence_ring[i].ns;
+      if (!ns)
+         continue;
+      if (after ? (ns >= t_ns && ns < best_ns) : (ns <= t_ns && ns >= best_ns)) {
+         best_ns = ns;
+         best = fence_ring[i].fence;
+      }
+   }
+   return best;
+}
+
+/* Other processes' submits between this process's last submit at or before t0_ns and its first at or after t1_ns:
+ * the fences between them that are not this process's (*ours: this process's own in that span). UINT32_MAX: not known
+ * (the ring does not reach back that far). */
+uint32_t
+darwin_others_between(uint64_t t0_ns, uint64_t t1_ns, uint32_t *ours)
+{
+   uint32_t a = darwin_fence_near(t0_ns, 0), b = darwin_fence_near(t1_ns, 1);
+   *ours = 0;
+   if (!a || !b || (int32_t)(b - a) <= 0)
+      return UINT32_MAX;
+   uint32_t n = 0;
+   for (unsigned i = 0; i < 64; i++) {
+      uint32_t f = fence_ring[i].fence;
+      if (fence_ring[i].ns && (int32_t)(f - a) > 0 && (int32_t)(b - f) >= 0)
+         n++;
+   }
+   *ours = n;
+   return (b - a) - n;
+}
+
 static void
 note_fence(struct darwin_device *d, uint32_t fence)
 {
+   unsigned slot = fence_ring_n++ & 63;
+   fence_ring[slot].fence = fence;
+   fence_ring[slot].ns = os_time_get_nano();
    if (d->inflight_count == 8) {
       memmove(d->inflight, d->inflight + 1, 7 * sizeof(d->inflight[0]));
       d->inflight_count = 7;
@@ -136,6 +194,14 @@ flush_submit_list(struct list_head *submit_list)
    struct fd_pipe *pipe = fd_submit->base.pipe;
    struct fd_device *dev = pipe->dev;
    struct darwin_device *d = to_darwin_device(dev);
+
+   /* 348: on the submit queue's thread (darwin_device.c), at the user-interactive QoS as relish's completion thread:
+    * at the default it waited behind ordinary threads while the frame waited for its submit */
+   static __thread bool qos_set;
+   if (!qos_set) {
+      qos_set = true;
+      pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+   }
 
    unsigned nr_cmds = 0;
    foreach_submit (submit, submit_list)
@@ -188,6 +254,17 @@ flush_submit_list(struct list_head *submit_list)
    return ret;
 }
 
+/* 353: the device relish's replay pushes deferred submits on (darwin_flush_pending): this backend's one 3D pipe's */
+static struct fd_device *flush_dev;
+
+void
+darwin_flush_pending(void)
+{
+   struct fd_device *dev = flush_dev;
+   if (dev)
+      fd_submit_sp_flush_deferred(dev);
+}
+
 static struct fd_submit *
 darwin_submit_new(struct fd_pipe *pipe)
 {
@@ -223,5 +300,6 @@ darwin_pipe_new(struct fd_device *dev, enum fd_pipe_id id, uint32_t prio)
    p->gmem_base = d->info.gmem_base;
    INFO_MSG("darwin pipe: gpu %u, chip 0x%" PRIx64 ", gmem 0x%x", p->gpu_id, p->chip_id, p->gmem);
    fd_pipe_sp_ringpool_init(&p->base);   /* the slab fd_submit_sp's ringbuffers come from */
+   flush_dev = dev;
    return &p->base;
 }

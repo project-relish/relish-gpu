@@ -1,0 +1,16 @@
+--- a/src/freedreno/ir3/ir3_nir.c
++++ b/src/freedreno/ir3/ir3_nir.c
+@@ -1560,6 +1560,13 @@
+ 
+    progress |= OPT(s, ir3_nir_opt_subgroups, so);
+ 
++   /* relish-gpu: the variant passes above (atomics, subgroups) can bring compute system values back that
++    * ir3_nir_post_finalize already lowered, local_invocation_index among them, which ir3 has no instruction for
++    * ("Unhandled intrinsic type: load_local_invocation_index": iOS 27's backboardd kernels, 2026-12-13). Lower them
++    * again (lower_cs_local_index_to_id is set in ir3's options). */
++   if (mesa_shader_stage_is_compute(s->info.stage))
++      progress |= OPT(s, nir_lower_compute_system_values, NULL);
++
+    if (so->compiler->info->props.load_shader_consts_via_preamble)
+       progress |= OPT(s, ir3_nir_lower_driver_params_to_ubo, so);
+ 

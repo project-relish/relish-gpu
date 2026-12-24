@@ -1,0 +1,33 @@
+relish-gpu: the BO cache also ignores FD_BO_NOMAP when matching, and notes the flags of its last flags miss; no compiled shader changes.
+X-Relish-Cache-Id: same
+
+diff -ru a/src/freedreno/drm/freedreno_bo_cache.c b/src/freedreno/drm/freedreno_bo_cache.c
+--- a/src/freedreno/drm/freedreno_bo_cache.c	2026-12-21 00:04:05.291005319 +0000
++++ b/src/freedreno/drm/freedreno_bo_cache.c	2026-12-21 00:04:17.719005324 +0000
+@@ -237,15 +237,24 @@
+       /* relish-gpu: the hints (_FD_BO_HINTS: buffer or image) do not change what a BO can do, so a cached one of the
+        * other hint serves too: 123-596 misses per 10 s in backboardd were BOs of the right size and another hint, each
+        * a kernel BoAlloc (frametimes "missed flags", bocache336.txt) */
+-      if ((entry->alloc_flags & ~_FD_BO_HINTS) == (flags & ~_FD_BO_HINTS)) {
++      /* relish-gpu (0034): FD_BO_NOMAP too: it only stops freedreno mapping the BO (tiled images ask for it), and every
++       * darwin BO can be mapped, so the reused BO takes the asker's hints and NOMAP (337 still missed 167-913 a 10 s on
++       * these flags, pull337.txt) */
++      const uint32_t loose = _FD_BO_HINTS | FD_BO_NOMAP;
++      if ((entry->alloc_flags & ~loose) == (flags & ~loose)) {
++         entry->alloc_flags = (entry->alloc_flags & ~loose) | (flags & loose);
+          bo = entry;
+          bo_remove_from_bucket(bucket, bo);
+          break;
+       }
+    }
+ 
+-   if (!bo)
++   if (!bo) {
+       p_atomic_inc(&fd_bo_cache_stat[2]);
++      /* relish-gpu (0034): the flags of the bucket's first BO and the ones asked for, of the last such miss */
++      if (!list_is_empty(&bucket->list))
++         fd_bo_cache_stat[7] = ((uint64_t)first_bo(&bucket->list)->alloc_flags << 32) | flags;
++   }
+    return bo;
+ }
+ 
