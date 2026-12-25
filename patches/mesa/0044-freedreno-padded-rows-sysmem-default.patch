@@ -1,0 +1,17 @@
+relish-gpu: iOS's frame stays in sysmem: GMEM measured slower for it (0043); no compiled shader changes.
+X-Relish-Cache-Id: same
+
+diff -ru a/src/gallium/drivers/freedreno/freedreno_gmem.c b/src/gallium/drivers/freedreno/freedreno_gmem.c
+--- a/src/gallium/drivers/freedreno/freedreno_gmem.c	2026-12-24 11:54:23.669327174 -0500
++++ b/src/gallium/drivers/freedreno/freedreno_gmem.c	2026-12-24 11:54:23.700329128 -0500
+@@ -712,7 +712,9 @@
+    static int ab = -1;
+    if (ab < 0)
+       ab = access("/var/local/relish-nmb-gmem-ab", F_OK) == 0;
+-   return ab ? (unsigned)((os_time_get_nano() / 250000000) % 3) : 1;
++   /* 0044: 0. Measured in Control Center (12,100 passes, 2026-12-24): rule 1 took 30% more GPU time than 0, rule 2 56%
++    * more; the tile loads and stores cost more than the direct memory accesses they save */
++   return ab ? (unsigned)((os_time_get_nano() / 250000000) % 3) : 0;
+ }
+ 
+ void

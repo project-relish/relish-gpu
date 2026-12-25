@@ -840,7 +840,7 @@ textures (no-copy buffer over the surface, linear texture over the buffer): samp
   for nothing between them unless gallium's memory_barrier asks, and relish never asked: a kernel could sample a texture
   the one before was still writing. With UBWC that hung the GPU (366's hangs were this: `relish_chain.m` hung in 2 frames
   whenever the blur's steps read each other's output, never with `noubwc` or `notile`).
-- 368 (patch 0043, to test): iOS's frame could never use tile memory. Patch 0020 keeps a texture over a buffer in sysmem when
+- 368 (patch 0043, measured slower, off again in 369): iOS's frame could never use tile memory. Patch 0020 keeps a texture over a buffer in sysmem when
   it lacks the rows a tile resolve writes past its height, but it compared total sizes, so the padding at the end of each row
   counted as missing rows: the 828x1792 frame (3312 bytes of pixels in 3328-byte rows) was always in sysmem, 77-84% of
   backboardd's GPU time in the traces of 2026-12-19 (passes of 34-70 draws at 6-26 ms). 0043 looks at the height and at the
@@ -848,6 +848,12 @@ textures (no-copy buffer over the surface, linear texture over the buffer): samp
   `/var/local/relish-nmb-gmem-ab` (read when a process starts), goes through three rules every 250 ms (always sysmem, over 5
   draws, wherever freedreno would); with the GPU trace on, `python3 tools/gputrace-rules.py FILE` compares them.
   ProjectRelish's `scripts/ios/control-center.sh` records and compares in one go.
+  Result (Control Center, 12,100 passes of the frame, ProjectRelish research/control/1224-1149): against always sysmem,
+  "over 5 draws" took 30% more GPU time and "wherever freedreno would" 56% more: the frame's many short passes pay for tile
+  loads and stores (about 30% of a tiled pass) and gain little. The guess behind 368 was wrong.
+- 369 (patch 0044): the frame always goes to sysmem again, as up to 367; the test switch stays. In the same recording, with
+  that rule: 7.5 ms of GPU a frame (median), 12.6 (p90), 15.2 (p95) against the 11.1 ms of 90 Hz. Before the December GPU
+  work it was ~10 and 18.
 - `build-m5.sh`: `relish-mtltest` (system Metal: today's plugin) and `relish-mtlnative` (UniXNU's frontend linked to
   librelish_nmb.dylib, nothing installed changes), the same program (`tools/m5/relish_mtltest.m`): textured quad, blit,
   completed handler, a quad drawn into an IOSurface, 200 small command buffers. 2026-12-11: native PASS 6/6 (the
