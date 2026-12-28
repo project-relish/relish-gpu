@@ -1,0 +1,31 @@
+relish-gpu: the binning variant finds its position when another output comes first (triangles missing from every GMEM tile); no compiled shader changes.
+X-Relish-Cache-Id: same
+
+diff -ru a/src/freedreno/ir3/ir3_shader.h b/src/freedreno/ir3/ir3_shader.h
+--- a/src/freedreno/ir3/ir3_shader.h	2026-12-26 17:13:17.573157237 -0500
++++ b/src/freedreno/ir3/ir3_shader.h	2026-12-26 17:13:17.575488688 -0500
+@@ -1251,9 +1251,22 @@
+ static inline int
+ ir3_find_output(const struct ir3_shader_variant *so, gl_varying_slot slot)
+ {
+-   for (unsigned j = 0; j < so->outputs_count; j++)
+-      if (so->outputs[j].slot == slot)
++   /* relish-gpu (0045): an output with a register first. The binning variant drops the varyings but keeps their places
++    * in outputs[]: empty entries, slot 0 (which is VARYING_SLOT_POS) and no register. A vertex shader whose position
++    * is not its first output (the AIR frontend keeps Metal's order) then had "no position" in the binning pass: its
++    * triangles were in no GMEM tile (Geometry Dash black, Minecraft without most of its picture; right in sysmem,
++    * which autotune picks now and then: flicker). */
++   int unwritten = -1;
++   for (unsigned j = 0; j < so->outputs_count; j++) {
++      if (so->outputs[j].slot != slot)
++         continue;
++      if (so->outputs[j].regid != INVALID_REG)
+          return j;
++      if (unwritten < 0)
++         unwritten = j;
++   }
++   if (unwritten >= 0)
++      return unwritten;
+ 
+    /* it seems optional to have a OUT.BCOLOR[n] for each OUT.COLOR[n]
+     * in the vertex shader.. but the fragment shader doesn't know this

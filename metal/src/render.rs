@@ -127,11 +127,22 @@ pub struct M2vRenderJob {
     m2v: metal2vulkan::device::Device,
     d: M2vRenderPipelineDescriptor,
     front: Option<[u8; 32]>,
+    /// relish's gallium device, for the AIR frontend's build (rg_air_prepare reads only what never changes of it)
+    raw: usize,
 }
 
 impl M2vRenderJob {
     /// Into metal2vulkan's caches (memory and disk), where the pipeline's creation under the lock then finds it.
+    /// 384: the AIR frontend first; metal2vulkan only for a pipeline that one does not take.
     pub fn run(&self) {
+        if let Some(a) = OwnAsk::new(&self.d) {
+            if OWN_KEPT.lock().unwrap_or_else(|e| e.into_inner()).contains(&(self.raw, a.key)) {
+                return; // another pipeline has these shaders
+            }
+            if a.prepare(self.raw as *mut rg_device) {
+                return;
+            }
+        }
         let _ = crate::m2v_cache::render(&self.m2v, &self.d, &VariantKey::new(), self.front);
     }
 }
@@ -246,7 +257,7 @@ enum AirNativeState {
 }
 
 /// AIR draw's native layout: on with AIR draw unless /var/local/relish-nmb-air-plan exists (read once a process)
-fn air_native_enabled() -> bool {
+pub(crate) fn air_native_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| unsafe { rg_air_draw_on() } && !std::path::Path::new("/var/local/relish-nmb-air-plan").exists())
 }
@@ -263,7 +274,7 @@ fn bits(mut m: u32) -> impl Iterator<Item = u32> {
 }
 
 /// A Metal function's constant values as the AIR frontend takes them (index, bits), by index or by name.
-fn air_consts(fd: &FunctionDescriptor) -> Vec<rg_air_const> {
+pub(crate) fn air_consts(fd: &FunctionDescriptor) -> Vec<rg_air_const> {
     let info = fd.function.info();
     let bits = |b: &[u8]| {
         let mut w = [0u8; 8];
@@ -271,12 +282,21 @@ fn air_consts(fd: &FunctionDescriptor) -> Vec<rg_air_const> {
         w[..n].copy_from_slice(&b[..n]);
         u64::from_le_bytes(w)
     };
-    let mut consts: Vec<rg_air_const> =
-        fd.constants.by_index.iter().map(|(i, v)| rg_air_const { index: *i, supplied: 1, bits: bits(&v.bytes) }).collect();
+    let mut consts: Vec<rg_air_const> = Vec::new();
+    let add = |consts: &mut Vec<rg_air_const>, i: u32, b: &[u8]| {
+        consts.push(rg_air_const { index: i, supplied: 1, bits: bits(b) });
+        // 386: a vector's bytes 8 to 15 (RenderBox's uint4), in an entry of their own (RG_AIR_CONST_HI)
+        if b.len() > 8 {
+            consts.push(rg_air_const { index: i | 0x8000_0000, supplied: 1, bits: bits(&b[8..]) });
+        }
+    };
+    for (i, v) in &fd.constants.by_index {
+        add(&mut consts, *i, &v.bytes);
+    }
     for (name, v) in &fd.constants.by_name {
         if let Some(i) = info.constants.iter().find(|c| &c.name == name).and_then(|c| c.index) {
             if !consts.iter().any(|c| c.index == i) {
-                consts.push(rg_air_const { index: i, supplied: 1, bits: bits(&v.bytes) });
+                add(&mut consts, i, &v.bytes);
             }
         }
     }
@@ -361,13 +381,139 @@ fn spirv_cull_facts(w: &[u32]) -> (bool, bool, bool) {
     (kill, smask, writes)
 }
 
-struct RenderInner {
-    dev: Rc<DeviceInner>,
+/// What metal2vulkan makes of a pipeline: its compiled stages, layout and fixed-function state.
+struct M2vPart {
     pipeline: M2vRenderPipeline,
     vertex: StageCode,
     fragment: Option<StageCode>,
     push_size: u32,
     state: *mut rg_render_state,
+    cull: CullInfo,
+}
+
+/// 384: a pipeline made without metal2vulkan's compiler: what the AIR frontend's shaders read and write, with the vertex
+/// elements and the blend state worked out here from the Metal descriptor. metal2vulkan's part is made only if a draw
+/// needs it (an indirect draw, indices past their buffer).
+struct OwnState {
+    state: *mut rg_render_state,
+    velems: *mut rg_velems,
+    /// the vertex buffers fetched: (gallium binding, Metal buffer index)
+    buffers: Vec<(u32, u32)>,
+    /// color attachments a draw writes or reads (touches_color)
+    touches: u8,
+}
+
+/// The AIR frontend's build of a render pipeline in the native layout, as asked for (OwnAsk::new: None when the pipeline
+/// has something only metal2vulkan does yet).
+struct OwnAsk<'a> {
+    key: u64,
+    vbc: &'a [u8],
+    fbc: &'a [u8],
+    ve: CString,
+    fe: CString,
+    vc: Vec<rg_air_const>,
+    fc: Vec<rg_air_const>,
+    /// the vertex descriptor's attributes
+    locs: Vec<u32>,
+}
+
+/// 384: pipelines made since the process started: without metal2vulkan's compiler, with it, and of the first, those that
+/// needed it later after all
+pub(crate) static OWN_STATS: [std::sync::atomic::AtomicU32; 3] = [const { std::sync::atomic::AtomicU32::new(0) }; 3];
+
+/// 384: which (device, key) DeviceInner::own_shaders holds, to ask without the driver lock
+static OWN_KEPT: std::sync::Mutex<std::collections::BTreeSet<(usize, u64)>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Why a pipeline goes to metal2vulkan, once per reason and process.
+pub(crate) fn own_note(why: &str) {
+    static TOLD: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut t = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+    if t.len() < 400 && !t.iter().any(|w| w == why) {
+        t.push(why.to_string());
+        crate::nmb::note(&format!("pipeline through metal2vulkan: {why}"));
+    }
+}
+
+/// MTLVertexFormat read as floats without a conversion of integers (normalized, packed, half, float); None: a format
+/// not handled here
+fn vertex_format_float(f: mtl::VertexFormat) -> Option<bool> {
+    match f as u32 {
+        7..=12 | 19..=24 | 25..=31 | 40..=42 | 47 | 48 | 51..=53 => Some(true),
+        // unsigned integers read as integers; signed ones are left to metal2vulkan (it fetches them in the shader)
+        1..=3 | 13..=15 | 36..=39 | 45 | 49 => Some(false),
+        _ => None,
+    }
+}
+
+impl<'a> OwnAsk<'a> {
+    fn new(d: &'a M2vRenderPipelineDescriptor) -> Option<OwnAsk<'a>> {
+        // /var/local/relish-nmb-m2v-for: a process that stays with metal2vulkan (rg_air_draw_on)
+        if !air_native_enabled() {
+            return None;
+        }
+        let (StageSource::Function(vfd), Some(StageSource::Function(ffd))) = (&d.vertex, d.fragment.as_ref()) else {
+            own_note("no fragment function, or a stage that is not a function");
+            return None;
+        };
+        for f in [vfd, ffd] {
+            if f.linked != Default::default() || f.libraries != Default::default() {
+                own_note("linked functions or dynamic libraries");
+                return None;
+            }
+        }
+        // the attachment formats whose blending or masks metal2vulkan rewrites (rotated channels, extended range, YCbCr)
+        for c in d.color_attachments.iter().flatten() {
+            // 386: and one gallium has no format for (XR10, two-plane: backboardd makes 45 such pipelines): no texture of
+            // it can be made, so the pipeline never draws and is not worth metal2vulkan's compile
+            if unsafe { rg_format_bytes(c.pixel_format as u32) } == 0 {
+                continue;
+            }
+            if !matches!(c.pixel_format as u32, 1 | 10..=14 | 20 | 22..=25 | 30..=34 | 53..=55 | 60 | 62..=65 | 70..=74 | 80 | 81 | 90..=94 | 103..=105 | 110 | 112..=115 | 123..=125) {
+                own_note(&format!("a color attachment of format {}", c.pixel_format as u32));
+                return None;
+            }
+        }
+        let locs: Vec<u32> = d.vertex_descriptor.as_ref().map(|v| v.attributes.keys().copied().collect()).unwrap_or_default();
+        let (vinfo, finfo) = (vfd.function.info(), ffd.function.info());
+        let (vc, fc) = (air_consts(vfd), air_consts(ffd));
+        let key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            // 389: the bitcode itself, not the hash its library states for it (whatever made the library wrote that)
+            ("own2", vfd.function.air_bitcode().ok()?, vinfo.name, &vc, ffd.function.air_bitcode().ok()?, finfo.name, &fc, &locs).hash(&mut h);
+            h.finish()
+        };
+        Some(OwnAsk {
+            key,
+            vbc: vfd.function.air_bitcode().ok()?,
+            fbc: ffd.function.air_bitcode().ok()?,
+            ve: CString::new(vinfo.name).ok()?,
+            fe: CString::new(finfo.name).ok()?,
+            vc,
+            fc,
+            locs,
+        })
+    }
+
+    fn stages(&self) -> (rg_air_stage_in, rg_air_stage_in) {
+        (
+            rg_air_stage_in { bc: self.vbc.as_ptr(), size: self.vbc.len(), entry: self.ve.as_ptr(), consts: self.vc.as_ptr(), nconsts: self.vc.len() as u32 },
+            rg_air_stage_in { bc: self.fbc.as_ptr(), size: self.fbc.len(), entry: self.fe.as_ptr(), consts: self.fc.as_ptr(), nconsts: self.fc.len() as u32 },
+        )
+    }
+
+    /// Built or read from the cache on this thread; false: the AIR frontend refuses it.
+    fn prepare(&self, dev: *mut rg_device) -> bool {
+        let (v, f) = self.stages();
+        unsafe { rg_air_prepare(dev, self.key, &v, &f, self.locs.as_ptr(), self.locs.len() as u32 | RG_AIR_OWN_ATTRS) == 1 }
+    }
+}
+
+struct RenderInner {
+    dev: Rc<DeviceInner>,
+    m2v: std::cell::OnceCell<M2vPart>,
+    /// 384: the pipeline as made without metal2vulkan
+    own: Option<OwnState>,
     plans: RefCell<HashMap<BindShape, Rc<RenderPlan>>>,
     /// vertex element states by the bindings' strides (a per-bind stride makes one per stride set)
     velems: RefCell<HashMap<Vec<u32>, *mut rg_velems>>,
@@ -397,7 +543,15 @@ impl Drop for RenderInner {
         for (_, v) in self.velems.borrow_mut().drain() {
             unsafe { rg_velems_destroy(self.dev.raw, v) };
         }
-        unsafe { rg_render_state_destroy(self.dev.raw, self.state) }
+        if let Some(p) = self.m2v.get() {
+            unsafe { rg_render_state_destroy(self.dev.raw, p.state) }
+        }
+        if let Some(o) = &self.own {
+            unsafe {
+                rg_velems_destroy(self.dev.raw, o.velems);
+                rg_render_state_destroy(self.dev.raw, o.state);
+            }
+        }
     }
 }
 
@@ -423,12 +577,166 @@ impl Device {
             Some((a.format, a.offset, a.buffer_index, l.stride, l.step_function == 1))
         });
         let front = front_key(desc);
+        if let Some(p) = self.build_own(&d, attr0, front) {
+            OWN_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(p);
+        }
+        OWN_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.build_render(d, VariantKey::new(), attr0, front)
+    }
+
+    /// 384: a render pipeline from the AIR frontend's shaders and the Metal descriptor alone. None: something in it is
+    /// metal2vulkan's to do (own_note says what).
+    fn build_own(
+        &self,
+        d: &M2vRenderPipelineDescriptor,
+        attr0: Option<(u32, u32, u32, u32, bool)>,
+        front: Option<[u8; 32]>,
+    ) -> Option<RenderPipelineState> {
+        let ask = OwnAsk::new(d)?;
+        let dev = self.0.raw;
+        let kept = self.0.own_shaders.borrow().get(&ask.key).cloned();
+        let native = match kept {
+            Some(n) => n,
+            None => {
+                if !ask.prepare(dev) {
+                    return None;
+                }
+                let (v, f) = ask.stages();
+                let (mut vs, mut fs) = (std::ptr::null_mut(), std::ptr::null_mut());
+                let mut n = rg_air_native::default();
+                let r = unsafe {
+                    rg_air_render(dev, ask.key, &v, &f, std::ptr::null(), 0, ask.locs.as_ptr(), ask.locs.len() as u32 | RG_AIR_OWN_ATTRS, &mut vs, &mut fs, &mut n)
+                };
+                if r != 1 {
+                    own_note("shaders built but not taken");
+                    return None;
+                }
+                let native = Rc::new(AirNative { shaders: Rc::new(Shaders { dev, vs, fs }), n, dev });
+                self.0.own_shaders.borrow_mut().insert(ask.key, native.clone());
+                OWN_KEPT.lock().unwrap_or_else(|e| e.into_inner()).insert((dev as usize, ask.key));
+                native
+            }
+        };
+        let n = &native.n;
+        // vertex elements: the attributes the shader reads, by rising Metal index (rg_air_native.attrs)
+        let (mut attrs, mut binds): (Vec<rg_vertex_attr>, Vec<rg_vertex_binding>) = (Vec::new(), Vec::new());
+        let mut buffers: Vec<(u32, u32)> = Vec::new();
+        for (i, index) in bits(n.attrs).enumerate() {
+            let vd = d.vertex_descriptor.as_ref()?;
+            let a = vd.attributes.get(&index)?;
+            let l = vd.layouts.get(&a.buffer_index)?;
+            if vertex_format_float(a.format) != Some(n.attrs_float & (1 << index) != 0) {
+                own_note(&format!("vertex format {} read as {}", a.format as u32, if n.attrs_float & (1 << index) != 0 { "floats" } else { "integers" }));
+                return None;
+            }
+            let align = metal2vulkan::metal::vertex::vertex_alignment(a.format).ok()?.max(1);
+            let stride = l.stride.filter(|s| *s <= 2048 && s % align == 0);
+            let step = l.step_function as u32;
+            let (Some(stride), true, true) = (stride, a.offset % align == 0 && a.offset <= 2047, step == 1 || (step == 2 && l.step_rate > 0)) else {
+                own_note(&format!("vertex layout: stride {:?}, offset {}, step function {step} rate {}", l.stride, a.offset, l.step_rate));
+                return None;
+            };
+            let binding = match buffers.iter().find(|b| b.1 == a.buffer_index) {
+                Some(b) => b.0,
+                None => {
+                    let b = buffers.len() as u32;
+                    buffers.push((b, a.buffer_index));
+                    binds.push(rg_vertex_binding { binding: b, stride, per_instance: (step == 2) as u32, divisor: l.step_rate });
+                    b
+                }
+            };
+            let vk_format = metal2vulkan::metal::vertex::vk_vertex_format(a.format).ok()?.as_raw() as u32;
+            attrs.push(rg_vertex_attr { location: i as u32, binding, vk_format, offset: a.offset });
+        }
+        // the blend state, by metal2vulkan's tables (no shader of its is needed for them)
+        let mut rd = rg_render_desc::default();
+        let mut cull = CullInfo { attr0, single_sample: d.raster_sample_count <= 1, ..Default::default() };
+        let mut all_opaque = true;
+        for (i, c) in d.color_attachments.iter().enumerate().take(8) {
+            let Some(c) = c else { continue };
+            rd.ncolor = i as u32 + 1;
+            // an attachment the fragment function does not write keeps what it holds
+            let mask = if n.colors & (1 << i) != 0 { metal2vulkan::metal::state::color_write_mask(c.write_mask).ok()?.as_raw() } else { 0 };
+            rd.rt[i].write_mask = mask;
+            let blend = metal2vulkan::metal::state::blend_state(c, self.0.m2v.profile()).ok()?;
+            if let Some(b) = &blend {
+                rd.rt[i] = rg_blend_rt {
+                    enable: 1,
+                    src_color: b.src_color.as_raw(),
+                    dst_color: b.dst_color.as_raw(),
+                    color_op: b.color_op.as_raw(),
+                    src_alpha: b.src_alpha.as_raw(),
+                    dst_alpha: b.dst_alpha.as_raw(),
+                    alpha_op: b.alpha_op.as_raw(),
+                    write_mask: mask,
+                };
+            }
+            if mask != 0 {
+                cull.writes |= 1 << i;
+                cull.blends |= blend.is_some();
+                all_opaque &= blend.is_none() && mask & 0xf == 0xf;
+            }
+        }
+        // framebuffer fetch: which attachment is not known here, so all of them count as read
+        if n.fbfetch != 0 {
+            cull.reads = d.color_attachments.iter().enumerate().take(8).filter(|(_, c)| c.is_some()).fold(0, |m, (i, _)| m | 1 << i);
+        }
+        cull.side_effects = n.facts & (RG_AIR_FACT_FS_WRITES | RG_AIR_FACT_VS_WRITES) != 0;
+        if all_opaque && cull.writes != 0 && n.facts & (RG_AIR_FACT_DISCARD | RG_AIR_FACT_SAMPLE_MASK) == 0 && cull.reads == 0 && cull.single_sample {
+            cull.opaque = cull.writes;
+        }
+        let velems = if attrs.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            let v = unsafe { rg_velems_create(dev, attrs.as_ptr(), attrs.len() as u32, binds.as_ptr(), binds.len() as u32) };
+            if v.is_null() {
+                own_note("gallium could not make the vertex element state");
+                return None;
+            }
+            v
+        };
+        let own = OwnState { state: unsafe { rg_render_state_create(dev, &rd) }, velems, buffers, touches: cull.writes | cull.reads };
+        Some(self.render_state(d.clone(), VariantKey::new(), front, cull, None, Some((own, native))))
+    }
+
+    fn render_state(
+        &self,
+        d: M2vRenderPipelineDescriptor,
+        variant: VariantKey,
+        front: Option<[u8; 32]>,
+        cull: CullInfo,
+        part: Option<M2vPart>,
+        own: Option<(OwnState, Rc<AirNative>)>,
+    ) -> RenderPipelineState {
+        let m2v = std::cell::OnceCell::new();
+        if let Some(p) = part {
+            let _ = m2v.set(p);
+        }
+        let (own, native) = match own {
+            Some((o, n)) => (Some(o), AirNativeState::Ready(n)),
+            None => (None, AirNativeState::Unasked),
+        };
+        RenderPipelineState(Rc::new(RenderInner {
+            dev: self.0.clone(),
+            m2v,
+            own,
+            plans: RefCell::new(HashMap::new()),
+            velems: RefCell::new(HashMap::new()),
+            desc: d,
+            variant,
+            variants: RefCell::new(Vec::new()),
+            variant_of: RefCell::new(HashMap::new()),
+            front,
+            cull,
+            quad: std::cell::Cell::new(None),
+            air_native: RefCell::new(native),
+        }))
     }
 
     /// 333: what metal2vulkan needs to key and compile this pipeline, to run without the driver lock (M2vRenderJob)
     pub fn m2v_render_job(&self, library: &Library, desc: &RenderPipelineDescriptor) -> Result<M2vRenderJob> {
-        Ok(M2vRenderJob { m2v: self.0.m2v.clone(), d: self.m2v_desc(library, desc)?, front: front_key(desc) })
+        Ok(M2vRenderJob { m2v: self.0.m2v.clone(), d: self.m2v_desc(library, desc)?, front: front_key(desc), raw: self.0.raw as usize })
     }
 
     /// 358: the `reflection:` of the render pipeline `desc` describes (metal2vulkan, from the functions' AIR)
@@ -451,7 +759,7 @@ impl Device {
         }
         for (i, f) in desc.color_formats.iter().enumerate() {
             if let Some(f) = f {
-                let mut c = ColorAttachmentDescriptor::new(mtl::PixelFormat::try_from(*f)?);
+                let mut c = ColorAttachmentDescriptor::new(mtl::PixelFormat::try_from(crate::public_format(*f))?);
                 if let Some(b) = desc.blend[i] {
                     c.blending_enabled = true;
                     c.source_rgb_blend_factor = mtl::BlendFactor::try_from(b.source_rgb)?;
@@ -541,10 +849,22 @@ impl Device {
         attr0: Option<(u32, u32, u32, u32, bool)>,
         front: Option<[u8; 32]>,
     ) -> Result<RenderPipelineState> {
-        let pipeline = crate::m2v_cache::render(&self.0.m2v, &d, &variant, front)?;
+        let part = self.m2v_part(&d, &variant, attr0, front)?;
         if variant.is_empty() {
             self.air_shadow(&d);
         }
+        Ok(self.render_state(d, variant, front, part.cull, Some(part), None))
+    }
+
+    /// metal2vulkan's part of a pipeline: compiled, or from its caches.
+    fn m2v_part(
+        &self,
+        d: &M2vRenderPipelineDescriptor,
+        variant: &VariantKey,
+        attr0: Option<(u32, u32, u32, u32, bool)>,
+        front: Option<[u8; 32]>,
+    ) -> Result<M2vPart> {
+        let pipeline = crate::m2v_cache::render(&self.0.m2v, d, variant, front)?;
         let code = |stage: vk::ShaderStage| -> Result<Option<StageCode>> {
             match pipeline.stages.iter().find(|s| s.stage == stage) {
                 Some(s) => Ok(Some(StageCode { spirv: s.spirv.to_vec(), entry: CString::new(s.entry_point.to_string())? })),
@@ -626,28 +946,28 @@ impl Device {
             }
             c
         };
-        Ok(RenderPipelineState(Rc::new(RenderInner {
-            dev: self.0.clone(),
-            pipeline,
-            vertex,
-            fragment,
-            push_size,
-            state,
-            plans: RefCell::new(HashMap::new()),
-            velems: RefCell::new(HashMap::new()),
-            desc: d,
-            variant,
-            variants: RefCell::new(Vec::new()),
-            variant_of: RefCell::new(HashMap::new()),
-            front,
-            cull,
-            quad: std::cell::Cell::new(None),
-            air_native: RefCell::new(AirNativeState::Unasked),
-        })))
+        Ok(M2vPart { pipeline, vertex, fragment, push_size, state, cull })
     }
 }
 
 impl RenderPipelineState {
+    /// metal2vulkan's part of this pipeline: there from the start for one it made, made now for one relish made itself
+    /// (384) that a draw needs it for after all.
+    fn m2v(&self) -> Result<&M2vPart> {
+        if let Some(p) = self.0.m2v.get() {
+            return Ok(p);
+        }
+        let t = std::time::Instant::now();
+        let p = Device(self.0.dev.clone()).m2v_part(&self.0.desc, &self.0.variant, self.0.cull.attr0, self.0.front)?;
+        OWN_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::nmb::note(&format!(
+            "pipeline {}: metal2vulkan needed at a draw ({:.0} ms)",
+            crate::nmb::render_name(self.id()).unwrap_or_default(),
+            t.elapsed().as_secs_f64() * 1000.0
+        ));
+        Ok(self.0.m2v.get_or_init(|| p))
+    }
+
     /// What draw culling needs to know of this pipeline.
     pub(crate) fn cull_info(&self) -> CullInfo {
         self.0.cull
@@ -672,7 +992,11 @@ impl RenderPipelineState {
     /// Whether a draw through this pipeline writes color attachment `index` (a write mask) or reads it (framebuffer
     /// fetch, as an input or storage attachment): a `DontCare` load of an attachment no draw touches is left as it is.
     pub fn touches_color(&self, index: usize) -> bool {
-        let g = &self.0.pipeline.graphics;
+        if let Some(o) = &self.0.own {
+            return index < 8 && o.touches & (1 << index) != 0;
+        }
+        let Ok(p) = self.m2v() else { return true };
+        let g = &p.pipeline.graphics;
         g.color_attachments.get(index).and_then(|c| c.as_ref()).is_some_and(|c| c.write_mask.as_raw() != 0)
             || g.input_attachments.iter().any(|a| a.color_index as usize == index)
             || g.storage_attachments.iter().any(|a| a.color_index as usize == index)
@@ -682,7 +1006,7 @@ impl RenderPipelineState {
 impl RenderPipelineState {
     /// The vertex element state for these per-binding strides (binding order); null without vertex input.
     fn velems_for(&self, strides: &[u32]) -> Result<*mut rg_velems> {
-        let vi = &self.0.pipeline.vertex_input;
+        let vi = &self.m2v()?.pipeline.vertex_input;
         if vi.attributes.is_empty() {
             return Ok(std::ptr::null_mut());
         }
@@ -722,7 +1046,7 @@ impl RenderPipelineState {
         if let Some(v) = self.0.variant_of.borrow().get(shape) {
             return Ok(v.clone());
         }
-        let plan = self.0.pipeline.plan(&self.0.dev.m2v, shape)?;
+        let plan = self.m2v()?.pipeline.plan(&self.0.dev.m2v, shape)?;
         let out = if plan.variant.is_empty() || plan.variant == self.0.variant {
             None
         } else {
@@ -752,7 +1076,7 @@ impl RenderPipelineState {
             return Ok(p.clone());
         }
         let t = crate::nmb::slow_clock();
-        let plan = self.0.pipeline.plan(&self.0.dev.m2v, shape)?;
+        let plan = self.m2v()?.pipeline.plan(&self.0.dev.m2v, shape)?;
         crate::nmb::compile_note(3, t);
         let ms = crate::nmb::ms_since(t);
         if ms > 20.0 {
@@ -761,7 +1085,7 @@ impl RenderPipelineState {
         if !plan.variant.is_empty() && plan.variant != self.0.variant {
             return Err("this binding shape needs another render pipeline variant than the one it was given".into());
         }
-        let (dev, sets) = (&self.0.dev, &self.0.pipeline.layout.sets);
+        let (dev, sets) = (&self.0.dev, &self.m2v()?.pipeline.layout.sets);
         let (bindings, sources) = plan_bindings(
             &plan,
             &|set, binding| crate::layout_fixed_sampler(dev, sets, set, binding),
@@ -796,6 +1120,9 @@ impl RenderPipelineState {
         if !air_native_enabled() || !self.0.variant.is_empty() {
             return None;
         }
+        if self.0.own.is_none() && self.0.m2v.get().is_none() {
+            return None;
+        }
         let dev = self.0.dev.raw;
         let mut st = self.0.air_native.borrow_mut();
         let pending = match &*st {
@@ -811,7 +1138,7 @@ impl RenderPipelineState {
                 rg_air_render(dev, key, std::ptr::null(), std::ptr::null(), std::ptr::null(), 0, std::ptr::null(), 0, &mut vs, &mut fs, &mut out)
             },
             None => {
-                let vi = &self.0.pipeline.vertex_input;
+                let vi = &self.0.m2v.get()?.pipeline.vertex_input;
                 if !vi.pulled.is_empty() || vi.bindings.iter().any(|b| !matches!(b.stride, VertexStride::Static(_))) {
                     *st = AirNativeState::Off;
                     return None;
@@ -877,6 +1204,17 @@ impl RenderPipelineState {
                 *st = AirNativeState::Off;
                 None
             }
+        }
+    }
+
+    /// 401 (the glass log): which shaders this pipeline draws with now
+    pub(crate) fn path(&self) -> String {
+        let own = if self.0.own.is_some() { "own" } else { "m2v" };
+        match &*self.0.air_native.borrow() {
+            AirNativeState::Ready(n) => format!("{own} native vs {:x} fs {:x} cb {:x} smp {:x}", n.shaders.vs as usize, n.shaders.fs as usize, n.n.cb[1], n.n.smp[1]),
+            AirNativeState::Pending(_) => format!("{own} pending"),
+            AirNativeState::Unasked => format!("{own} unasked"),
+            AirNativeState::Off => format!("{own} off"),
         }
     }
 
@@ -1010,7 +1348,7 @@ impl RenderPipelineState {
                 // attributes by location): matched to the Metal vertex descriptor by buffer and offset, since
                 // metal2vulkan numbers its locations in the function's parameter order and not by attribute index
                 // (320: 319 ranked them by index, and Core Animation's colors read its positions)
-                let vi = &self.0.pipeline.vertex_input;
+                let vi = &self.0.m2v.get()?.pipeline.vertex_input;
                 let mut by_loc: Vec<_> = vi.attributes.iter().collect();
                 by_loc.sort_by_key(|a| a.location);
                 let mut locs: Vec<u32> = Vec::new();
@@ -1072,6 +1410,7 @@ impl RenderPipelineState {
     }
 
     fn shaders_for(&self, plan: &RenderPlan) -> Result<Rc<Shaders>> {
+        let part = self.m2v()?;
         let spec = &plan.plan.specialization;
         if let Some(s) = plan.shaders.borrow().get(spec) {
             return Ok(s.clone());
@@ -1084,7 +1423,7 @@ impl RenderPipelineState {
             values.push(rg_spec { id: e.constant_id, size: e.size, value: u64::from_le_bytes(v) });
         }
         let dev = &self.0.dev;
-        let key = shaders_key(&self.0.vertex, self.0.fragment.as_ref(), &values, &plan.bindings);
+        let key = shaders_key(&part.vertex, part.fragment.as_ref(), &values, &plan.bindings);
         if let Some(s) = dev.shaders.borrow().get(&key) {
             plan.shaders.borrow_mut().insert(spec.clone(), s.clone());
             return Ok(s.clone());
@@ -1104,7 +1443,7 @@ impl RenderPipelineState {
         };
         // a shader this large is worth looking at (debug): its SPIR-V to /tmp/relish-spirv-WORDS-{vs,fs}.spv once
         if crate::nmb::debug_clock().is_some() {
-            if let Some(f) = self.0.fragment.as_ref().filter(|f| f.spirv.len() > 100_000) {
+            if let Some(f) = part.fragment.as_ref().filter(|f| f.spirv.len() > 100_000) {
                 let base = format!("/tmp/relish-spirv-{}", f.spirv.len());
                 if !std::path::Path::new(&format!("{base}-fs.spv")).exists() {
                     let list: Vec<String> = plan
@@ -1115,7 +1454,7 @@ impl RenderPipelineState {
                     crate::nmb::slow_note(&format!("big shader {} words: bindings {}", f.spirv.len(), list.join(" ")));
                     let bytes = |w: &[u32]| w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
                     let _ = std::fs::write(format!("{base}-fs.spv"), bytes(&f.spirv));
-                    let _ = std::fs::write(format!("{base}-vs.spv"), bytes(&self.0.vertex.spirv));
+                    let _ = std::fs::write(format!("{base}-vs.spv"), bytes(&part.vertex.spirv));
                 }
             }
         }
@@ -1127,10 +1466,10 @@ impl RenderPipelineState {
         let t = crate::nmb::slow_clock();
         // with a fragment shader the two are compiled together and linked (rg_shaders_create_linked): compiled alone,
         // a fragment input the vertex shader leaves undefined read stale varying slots, a different picture each draw
-        let (vs, fs) = match &self.0.fragment {
+        let (vs, fs) = match &part.fragment {
             Some(f) => {
                 let (mut vs, mut fs) = (std::ptr::null_mut(), std::ptr::null_mut());
-                let v = &self.0.vertex;
+                let v = &part.vertex;
                 unsafe {
                     rg_shaders_create_linked(
                         dev.raw,
@@ -1150,7 +1489,7 @@ impl RenderPipelineState {
                 };
                 (vs, fs)
             }
-            None => (make(0, &self.0.vertex), std::ptr::null_mut()),
+            None => (make(0, &part.vertex), std::ptr::null_mut()),
         };
         crate::nmb::compile_note(0, t);
         if label.is_some() {
@@ -1160,14 +1499,14 @@ impl RenderPipelineState {
         if ms > 20.0 {
             crate::nmb::slow_note(&format!(
                 "shader compile (spirv_to_nir + ir3) {ms:.0} ms: {} + {} words of SPIR-V ({} / {})",
-                self.0.vertex.spirv.len(),
-                self.0.fragment.as_ref().map_or(0, |f| f.spirv.len()),
-                self.0.vertex.entry.to_string_lossy(),
-                self.0.fragment.as_ref().map_or("-".into(), |f| f.entry.to_string_lossy())
+                part.vertex.spirv.len(),
+                part.fragment.as_ref().map_or(0, |f| f.spirv.len()),
+                part.vertex.entry.to_string_lossy(),
+                part.fragment.as_ref().map_or("-".into(), |f| f.entry.to_string_lossy())
             ));
         }
         let shaders = Rc::new(Shaders { dev: dev.raw, vs, fs });
-        if vs.is_null() || (self.0.fragment.is_some() && fs.is_null()) {
+        if vs.is_null() || (part.fragment.is_some() && fs.is_null()) {
             return Err("gallium could not compile the render pipeline's shaders (spirv_to_nir / ir3)".into());
         }
         plan.shaders.borrow_mut().insert(spec.clone(), shaders.clone());
@@ -1268,11 +1607,13 @@ pub struct ColorAttachment {
     pub clear_color: [f64; 4],
     /// resolveTexture / resolveLevel / resolveSlice (store action MultisampleResolve)
     pub resolve: Option<(Texture, u32, u32)>,
+    /// the resolve is upside down (OpenGL's yInvert)
+    pub resolve_flip: bool,
 }
 
 impl ColorAttachment {
     pub fn new(texture: &Texture, load_action: LoadAction, clear_color: [f64; 4]) -> ColorAttachment {
-        ColorAttachment { texture: texture.clone(), level: 0, slice: 0, load_action, clear_color, resolve: None }
+        ColorAttachment { texture: texture.clone(), level: 0, slice: 0, load_action, clear_color, resolve: None, resolve_flip: false }
     }
 }
 
@@ -1286,6 +1627,8 @@ pub struct DepthAttachment {
     pub clear_depth: f64,
     pub stencil_load_action: LoadAction,
     pub clear_stencil: u32,
+    /// the stencil attachment when it is a texture of its own (OpenGL ES: Depth32Float and Stencil8 side by side)
+    pub stencil: Option<Texture>,
 }
 
 /// MTLRenderPassDescriptor (one color attachment so far)
@@ -1326,6 +1669,9 @@ pub enum PrimitiveType {
     LineStrip = 2,
     Triangle = 3,
     TriangleStrip = 4,
+    /// private: OpenGL's (AppleMetalGLRenderer)
+    LineLoop = 5,
+    TriangleFan = 6,
 }
 
 enum RBound {
@@ -1346,6 +1692,8 @@ pub struct RenderCommandEncoder<'a> {
     raster: [u32; 4],
     /// setDepthBias:slopeScale:clamp:
     depth_bias: [f32; 3],
+    /// rg_gl.invert as set (set_gl)
+    gl_invert: u32,
     dss: Option<DepthStencilState>,
     /// the argument buffer of the indirect draw being recorded
     pending_indirect: Option<Buffer>,
@@ -1506,6 +1854,7 @@ impl CommandBuffer {
             resolve: std::ptr::null_mut(),
             resolve_level: 0,
             resolve_slice: 0,
+            resolve_flip: 0,
         };
         let mut p = rg_pass_desc {
             ncolor: pass.colors.len() as u32,
@@ -1517,6 +1866,7 @@ impl CommandBuffer {
             stencil_clear: 0,
             clear_depth: 1.0,
             clear_stencil: 0,
+            stencil: std::ptr::null_mut(),
         };
         for (i, c) in pass.colors.iter().enumerate() {
             if let Some(c) = c {
@@ -1530,6 +1880,7 @@ impl CommandBuffer {
                     pc.resolve = t.0.raw;
                     pc.resolve_level = *level;
                     pc.resolve_slice = *slice;
+                    pc.resolve_flip = c.resolve_flip as u32;
                 }
             }
         }
@@ -1541,6 +1892,7 @@ impl CommandBuffer {
             p.stencil_clear = (d.stencil_load_action == LoadAction::Clear) as u32;
             p.clear_depth = d.clear_depth;
             p.clear_stencil = d.clear_stencil;
+            p.stencil = d.stencil.as_ref().map_or(std::ptr::null_mut(), |s| s.0.raw);
         }
         let raw = self.dev.0.raw;
         // a test (crate::nmb::sysmem_where): this pass in sysmem or GMEM by what it is; the pass is flushed on its own at
@@ -1587,6 +1939,7 @@ impl CommandBuffer {
             shape: None,
             raster: [0; 4],
             depth_bias: [0.0; 3],
+            gl_invert: 0,
             dss: None,
             pending_indirect: None,
             applied: RefCell::new(SlotMap::default()),
@@ -1709,6 +2062,24 @@ impl RenderCommandEncoder<'_> {
                 rg_set_depth_bias(self.cb.dev.0.raw, bias, slope, clamp);
                 rg_set_raster(self.cb.dev.0.raw, r[0], r[1], r[2], r[3]);
             }
+        }
+    }
+    /// Metal's private OpenGL state (iOS's OpenGL ES on Metal). The whole-target viewport and scissor a pass starts with are set
+    /// again: they are inverted with the target; the caller sets its own after this.
+    pub fn set_gl(&mut self, gl: &rg_gl, size: [u32; 2]) {
+        let dev = self.cb.dev.0.raw;
+        let r = self.raster;
+        unsafe {
+            rg_set_gl(dev, gl);
+            if gl.invert != self.gl_invert {
+                self.gl_invert = gl.invert;
+                for i in 0..16 {
+                    rg_set_viewport_index(dev, i, 0.0, 0.0, size[0] as f64, size[1] as f64, 0.0, 1.0);
+                    rg_set_scissor_index(dev, i, 0, 0, size[0], size[1]);
+                }
+            }
+            rg_set_raster(dev, r[0], r[1], r[2], r[3]);
+            rg_bind_dsa(dev, self.dss.as_ref().map(|d| d.0.raw).unwrap_or(std::ptr::null_mut()));
         }
     }
     /// `setDepthStencilState:` (None: depth and stencil off)
@@ -1890,7 +2261,8 @@ impl RenderCommandEncoder<'_> {
             return Err("the draw needs device addresses, root tables or argument tables (not handled yet)".into());
         }
         // fixed-function vertex fetch: the bindings' strides (static, or this draw's per-bind ones), the buffers
-        let vi = &pso.0.pipeline.vertex_input;
+        let part = pso.m2v()?;
+        let vi = &part.pipeline.vertex_input;
         let strides: Vec<u32> = vi
             .bindings
             .iter()
@@ -1990,8 +2362,8 @@ impl RenderCommandEncoder<'_> {
             self.bind_stage.set(RG_STAGE_VS | RG_STAGE_FS);
         }
         draw_phase(on, 4, &mut t);
-        if pso.0.push_size > 0 {
-            let mut push = vec![0u8; pso.0.push_size as usize];
+        if part.push_size > 0 {
+            let mut push = vec![0u8; part.push_size as usize];
             for p in &cmds.push_constants {
                 let end = (p.offset as usize + p.bytes.len()).min(push.len());
                 push[p.offset as usize..end].copy_from_slice(&p.bytes[..end - p.offset as usize]);
@@ -2013,9 +2385,9 @@ impl RenderCommandEncoder<'_> {
             }
         }
         draw_phase(on, 5, &mut t);
-        let render = (shaders.vs as usize, shaders.fs as usize, pso.0.state as usize, velems as usize);
+        let render = (shaders.vs as usize, shaders.fs as usize, part.state as usize, velems as usize);
         if self.last_render != Some(render) {
-            unsafe { rg_bind_render(dev, shaders.vs, shaders.fs, pso.0.state, velems) };
+            unsafe { rg_bind_render(dev, shaders.vs, shaders.fs, part.state, velems) };
             self.last_render = Some(render);
         }
         draw_phase(on, 6, &mut t);
@@ -2066,22 +2438,31 @@ impl RenderCommandEncoder<'_> {
         let on = draw_timing();
         let mut t = on.then(std::time::Instant::now);
         draw_phase(on, 0, &mut t);
-        let vi = &pso.0.pipeline.vertex_input;
-        let mut strides = std::mem::take(&mut self.scratch_strides);
-        strides.clear();
-        strides.extend(vi.bindings.iter().map(|b| if let VertexStride::Static(s) = b.stride { s } else { 0 }));
-        let velems = pso.velems_for(&strides);
-        self.scratch_strides = strides;
-        let velems = velems?;
+        // the vertex elements, the buffers they read and the blend state: relish's own (384) or metal2vulkan's
+        let theirs: Vec<(u32, u32)>;
+        let (velems, state, vertex_buffers): (_, _, &[(u32, u32)]) = match &pso.0.own {
+            Some(o) => (o.velems, o.state, &o.buffers),
+            None => {
+                let part = pso.m2v()?;
+                let vi = &part.pipeline.vertex_input;
+                let mut strides = std::mem::take(&mut self.scratch_strides);
+                strides.clear();
+                strides.extend(vi.bindings.iter().map(|b| if let VertexStride::Static(s) = b.stride { s } else { 0 }));
+                let velems = pso.velems_for(&strides);
+                self.scratch_strides = strides;
+                theirs = vi.bindings.iter().map(|b| (b.binding, b.buffer_index)).collect();
+                (velems?, part.state, &theirs)
+            }
+        };
         draw_phase(on, 1, &mut t);
-        if !vi.bindings.is_empty() {
-            let count = vi.bindings.iter().map(|b| b.binding + 1).max().unwrap_or(0) as usize;
+        if !vertex_buffers.is_empty() {
+            let count = vertex_buffers.iter().map(|b| b.0 + 1).max().unwrap_or(0) as usize;
             let mut vbs = std::mem::take(&mut self.scratch_vbs);
             vbs.clear();
             vbs.resize(count, rg_vb { buffer: std::ptr::null_mut(), offset: 0, bytes: std::ptr::null(), size: 0 });
-            for b in &vi.bindings {
-                let vb = &mut vbs[b.binding as usize];
-                match self.buffers.get(&(Stage::Vertex, b.buffer_index)) {
+            for &(binding, buffer_index) in vertex_buffers {
+                let vb = &mut vbs[binding as usize];
+                match self.buffers.get(&(Stage::Vertex, buffer_index)) {
                     Some(RBound::Buffer(buf, offset)) => {
                         vb.buffer = buf.0.raw;
                         vb.offset = *offset;
@@ -2090,7 +2471,7 @@ impl RenderCommandEncoder<'_> {
                         vb.bytes = bytes.as_ptr().cast();
                         vb.size = bytes.len() as u32;
                     }
-                    None => return Err(format!("the vertex descriptor reads buffer {}, which is unbound", b.buffer_index).into()),
+                    None => return Err(format!("the vertex descriptor reads buffer {}, which is unbound", buffer_index).into()),
                 }
             }
             let same = match &self.last_vbs {
@@ -2116,8 +2497,8 @@ impl RenderCommandEncoder<'_> {
                 unsafe { rg_set_vertex_buffers(dev, count as u32, vbs.as_ptr()) };
                 self.last_vbs = Some(key);
                 let mut held = self.held.borrow_mut();
-                for b in &vi.bindings {
-                    if let Some(RBound::Buffer(buf, _)) = self.buffers.get(&(Stage::Vertex, b.buffer_index)) {
+                for &(_, buffer_index) in vertex_buffers {
+                    if let Some(RBound::Buffer(buf, _)) = self.buffers.get(&(Stage::Vertex, buffer_index)) {
                         held.0.push(buf.clone());
                     }
                 }
@@ -2171,7 +2552,7 @@ impl RenderCommandEncoder<'_> {
                                 let mut padded = bytes.clone();
                                 padded.resize(len, 0);
                                 unsafe { rg_set_cbuf_bytes(dev, gi, padded.as_ptr().cast(), padded.len() as u32) };
-                                self.applied.borrow_mut().insert(key, Applied::CbufBytes(bytes.clone(), len));
+                                Self::note_applied(&mut self.applied.borrow_mut(), key.0, key.1, Applied::CbufBytes(bytes.clone(), len));
                             }
                         }
                         Some(RBound::Bytes(bytes)) => {
@@ -2179,7 +2560,7 @@ impl RenderCommandEncoder<'_> {
                             let same = matches!(self.applied.borrow().get(&key), Some(Applied::SsboBytes(v)) if v[..] == bytes[..]);
                             if !same {
                                 unsafe { rg_set_ssbo_bytes(dev, gi, bytes.as_ptr().cast(), bytes.len() as u32) };
-                                self.applied.borrow_mut().insert(key, Applied::SsboBytes(bytes.clone()));
+                                Self::note_applied(&mut self.applied.borrow_mut(), key.0, key.1, Applied::SsboBytes(bytes.clone()));
                             }
                         }
                         // nothing bound at a slot the shader reads: zeros, as metal2vulkan's plan gives it (a slot left
@@ -2202,7 +2583,8 @@ impl RenderCommandEncoder<'_> {
             }
             draw_phase(on, 4, &mut t);
             for ti in bits(nn.tex[si]) {
-                if let Some(tx) = self.textures.get(&(stage, ti)) {
+                let from = nn.tex_from[si][ti as usize & 31] as u32;
+                if let Some(tx) = self.textures.get(&(stage, from)) {
                     let raw = tx.0.raw;
                     if self.once(RG_BIND_TEXTURE, ti, Applied::Texture(raw as usize, -1), || unsafe { rg_set_texture(dev, ti, raw, -1) }) {
                         self.held.borrow_mut().1.push(tx.clone());
@@ -2210,7 +2592,7 @@ impl RenderCommandEncoder<'_> {
                 } else {
                     // nothing bound: no view, which samples zero (322 left the slot alone, and the poster's texture 11
                     // sampled whatever an earlier draw had there: a grainy wallpaper)
-                    air_unbound_note(si, "texture", ti);
+                    air_unbound_note(si, "texture", from);
                     self.once(RG_BIND_TEXTURE, ti, Applied::Texture(0, -1), || unsafe { rg_set_texture(dev, ti, std::ptr::null_mut(), -1) });
                 }
             }
@@ -2258,9 +2640,9 @@ impl RenderCommandEncoder<'_> {
             }
         }
         draw_phase(on, 5, &mut t);
-        let render = (shaders.vs as usize, shaders.fs as usize, pso.0.state as usize, velems as usize);
+        let render = (shaders.vs as usize, shaders.fs as usize, state as usize, velems as usize);
         if self.last_render != Some(render) {
-            unsafe { rg_bind_render(dev, shaders.vs, shaders.fs, pso.0.state, velems) };
+            unsafe { rg_bind_render(dev, shaders.vs, shaders.fs, state, velems) };
             self.last_render = Some(render);
         }
         draw_phase(on, 6, &mut t);
@@ -2294,8 +2676,22 @@ impl RenderCommandEncoder<'_> {
             return false;
         }
         send();
-        applied.insert((kind, index), what);
+        Self::note_applied(&mut applied, kind, index, what);
         true
+    }
+
+    /// 389: what a slot holds now, for the stages in the key's high byte; what was noted for it under another set of those
+    /// stages no longer holds. metal2vulkan's neutral textures go to both stages: a draw of its with an unbound slot left
+    /// the native path (one stage a call) believing its texture was still there, and the next draws read nothing. Both
+    /// kinds of pipeline in one pass are rare in the interface and common in games (since 384).
+    fn note_applied(applied: &mut SlotMap<Applied>, kind: u32, index: u32, what: Applied) {
+        let (slot, mask) = (index & 0x00ff_ffff, index >> 24);
+        for other in [RG_STAGE_VS, RG_STAGE_FS, RG_STAGE_VS | RG_STAGE_FS] {
+            if other != mask && other & mask != 0 {
+                applied.remove(&(kind, slot | other << 24));
+            }
+        }
+        applied.insert((kind, index), what);
     }
 
     fn apply(&self, dev: *mut rg_device, stage: Stage, b: &rg_binding, source: &Source, (offset, range): (u64, u64)) -> Result<()> {
@@ -2325,7 +2721,7 @@ impl RenderCommandEncoder<'_> {
                     let same = matches!(self.applied.borrow().get(&key), Some(Applied::SsboBytes(v)) if v[..] == bytes[..]);
                     if !same {
                         unsafe { rg_set_ssbo_bytes(dev, b.index, bytes.as_ptr().cast(), bytes.len() as u32) };
-                        self.applied.borrow_mut().insert(key, Applied::SsboBytes(bytes.clone()));
+                        Self::note_applied(&mut self.applied.borrow_mut(), key.0, key.1, Applied::SsboBytes(bytes.clone()));
                     }
                 }
                 (Some(RBound::Bytes(bytes)), true) => {
@@ -2336,7 +2732,7 @@ impl RenderCommandEncoder<'_> {
                         let mut padded = bytes.clone();
                         padded.resize(len, 0);
                         unsafe { rg_set_cbuf_bytes(dev, b.index, padded.as_ptr().cast(), padded.len() as u32) };
-                        self.applied.borrow_mut().insert(key, Applied::CbufBytes(bytes.clone(), len));
+                        Self::note_applied(&mut self.applied.borrow_mut(), key.0, key.1, Applied::CbufBytes(bytes.clone(), len));
                     }
                 }
                 (Some(RBound::Buffer(buf, _)), false) => {

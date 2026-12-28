@@ -19,6 +19,10 @@ build-m2.sh copies this folder to `$TREE/src/compiler/air`; patches/mesa/0030 ad
 
 ## relish additions
 
+- 376 (air_to_nir.c): a position, point size or depth output is a 32-bit float whatever AIR's type (OpenGL ES's mediump gl_PointSize
+  is a half; the rasterizer read it as a float and drew no points).
+- 375 (air_intrinsics.c): `air.mod` is GLSL's `mod` (only OpenGL ES's shaders have it; it was taken for Metal's `fmod`, which differs
+  for operands of unlike sign), `air.projective_coordinates` divides by the last component.
 - 327 (air_intrinsics.c, air_private.h): `air.get_read_sampler` returns a marker sampler (`AIR_READ_SAMPLER`), and a
   texture read whose third operand is a sampler takes the iOS 27 shape (texture, read sampler, coordinate[, layer],
   offset, level or sample, access); a non-zero offset is added to the fetch. Another sampler in that place is refused.

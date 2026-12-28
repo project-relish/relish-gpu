@@ -225,6 +225,9 @@ darwin_device_new(void)
     * deferring them to the commit instead (patch 0037, 345-347) left the GPU idle until the commit: GPU time per
     * command buffer 2.7-6 ms from 0.5-2.4. Waits on a fence (fd_pipe_flush, fd_fence_flush) wait for the queue to
     * catch up, so ordering is as before. /var/local/relish-nmb-sync-submit: on the flushing thread, as before. */
+   /* 396: buffers from system memory (darwin_bo.c um_bo_new). /var/local/relish-nmb-pool-first: from the kernel's GPU pool
+    * as before, system memory only when that is full (processes that may not read there do not see the switch) */
+   d->um = access("/var/local/relish-nmb-pool-first", F_OK) != 0;
    if (access("/var/local/relish-nmb-sync-submit", F_OK) != 0)
       util_queue_init(&dev->submit_queue, "relish-sq", 8, 1, 0, NULL);
    return dev;
@@ -270,6 +273,46 @@ caller_frames(char *out, size_t size)
    }
 }
 
+/* 380: after a wait as long as the kernel's GPU reset for an unmapped address takes (500 ms), where this process's BOs are and which
+ * it freed last, once a process: the kernel's line ("smmu CB1 ... FAR") names the address. Completion thread only (it holds
+ * no lock of freedreno's while it waits). */
+static struct {
+   uint64_t iova;
+   uint32_t size;
+} freed_ring[48];
+static unsigned freed_ring_n;
+
+static void
+note_bo_map(struct fd_device *dev)
+{
+   static unsigned told;
+   if (p_atomic_inc_return(&told) > 1)
+      return;
+   char line[640];
+   int at = snprintf(line, sizeof(line), "GPU stall: buffers");
+   simple_mtx_lock(&table_lock);
+   hash_table_foreach (dev->handle_table, e) {
+      struct fd_bo *bo = e->data;
+      at += snprintf(line + at, sizeof(line) - at, " %llx+%x", (unsigned long long)bo->iova, bo->size);
+      if (at > 590) {
+         relish_note_c(line);
+         at = snprintf(line, sizeof(line), "GPU stall: buffers");
+      }
+   }
+   simple_mtx_unlock(&table_lock);
+   relish_note_c(line);
+   at = snprintf(line, sizeof(line), "GPU stall: freed");
+   for (unsigned i = 0; i < ARRAY_SIZE(freed_ring); i++) {
+      if (freed_ring[i].size)
+         at += snprintf(line + at, sizeof(line) - at, " %llx+%x", (unsigned long long)freed_ring[i].iova, freed_ring[i].size);
+      if (at > 590) {
+         relish_note_c(line);
+         at = snprintf(line, sizeof(line), "GPU stall: freed");
+      }
+   }
+   relish_note_c(line);
+}
+
 /* A wait over 100 ms (334: over 20 ms, the first 60 a process, with the thread and its callers) goes to relish-metal's
  * log: fence, why, how long, and how far the GPU had got. */
 static void
@@ -288,15 +331,18 @@ note_slow_wait(struct fd_device *dev, uint32_t fence, uint64_t start, int result
       return;
    caller_frames(frames, sizeof(frames));
    struct darwin_device *d = to_darwin_device(dev);
-   simple_mtx_lock(&d->submit_lock);
-   uint32_t oldest = d->inflight_count ? d->inflight[0] : 0, newest = d->inflight_count ? d->inflight[d->inflight_count - 1] : 0;
-   unsigned n = d->inflight_count;
-   simple_mtx_unlock(&d->submit_lock);
+   /* 395: without submit_lock. submit_chunk waits here for a free kernel job slot with it held, so taking it stopped the
+    * submit thread for good, and with it every thread that finished GPU work (SpringBoard frozen at 1125x2436 and
+    * 1179x2556, 2026-12-27: more GPU work, so all 8 slots were taken for over 20 ms). For the log only: may be a submit old. */
+   unsigned n = MIN2(p_atomic_read(&d->inflight_count), 8);
+   uint32_t oldest = n ? d->inflight[0] : 0, newest = n ? d->inflight[n - 1] : 0;
    char line[640];
    snprintf(line, sizeof(line), "slow: darwin fence %u wait %llu ms (%s; %s; %u in flight %u..%u) thread %s, callers%s", fence,
             (unsigned long long)ms, darwin_why ? darwin_why : "?", result == 0 ? "done" : result == -ETIME ? "timed out" : "failed",
             n, oldest, newest, thread[0] ? thread : "?", frames);
    relish_note_c(line);
+   if (ms >= 450 && !strcmp(thread, "relish-nmb-completion"))
+      note_bo_map(dev);
 }
 
 /* A kernel call over 100 ms goes to relish-metal's log. */
@@ -397,8 +443,12 @@ bo_free_now(struct fd_device *dev, uint64_t handle, uint64_t iova, uint32_t size
    kern_return_t kr = darwin_call(dev, NativeAdrenoMethodBoFree, &req, sizeof(req), NULL, 0);
    if (kr != KERN_SUCCESS)
       ERROR_MSG("BoFree(%llu) failed: 0x%x", (unsigned long long)handle, kr);
-   if (iova)
+   if (iova) {
+      unsigned slot = (p_atomic_inc_return(&freed_ring_n) - 1) % ARRAY_SIZE(freed_ring);
+      freed_ring[slot].iova = iova;
+      freed_ring[slot].size = size;
       darwin_free_iova(dev, iova, size);
+   }
 }
 
 /* true: the kernel fence has passed (one ring: fences pass in order) */

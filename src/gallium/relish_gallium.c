@@ -11,6 +11,7 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <dirent.h>
+#include <inttypes.h>
 #include <sys/mman.h>
 #ifdef __APPLE__
 #include <TargetConditionals.h>
@@ -29,6 +30,7 @@ extern kern_return_t mach_vm_region(vm_map_read_t target_task, mach_vm_address_t
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_builtin_builder.h"
+#include "compiler/nir/nir_format_convert.h"
 #include "compiler/spirv/nir_spirv.h"
 #include "compiler/spirv/spirv_info.h"
 #include "compiler/air/nir_air.h"
@@ -67,6 +69,7 @@ extern void relish_note_c(const char *line) __attribute__((weak));
 #define rg_note_c relish_note_c
 #include "freedreno/freedreno_screen.h"
 #include "freedreno/freedreno_context.h"
+#include "freedreno/freedreno_resource.h"
 #include "ir3/ir3_nir.h"
 #include "ir3/ir3_shader.h"
 /* from gallium freedreno's ir3/ir3_descriptor.h (same reason as below); AIR shadow mode */
@@ -102,8 +105,7 @@ struct rg_device {
    /* render state made once: no vertex elements (vertices are fetched by the shaders), depth/stencil off, the
     * rasterizer states by their Metal settings (rg_set_raster) */
    void *velems;
-   void *dsa_off;
-   void *rast[64];
+   void *rast[512];
    /* relish 364: setDepthBias:slopeScale:clamp: (0 0 0: none); rasterizer states with a bias, made as asked, the
     * last 32 kept (rg_set_raster) */
    float bias[3];
@@ -113,7 +115,7 @@ struct rg_device {
    uint32_t pass_samples;
    struct {
       struct pipe_resource *src, *dst;
-      uint32_t src_level, src_slice, dst_level, dst_slice;
+      uint32_t src_level, src_slice, dst_level, dst_slice, flip;
    } resolve[8];
    uint32_t nresolve;
    /* the viewports and scissors last given to gallium (2026-12-19): an unchanged one is not set again (each set made
@@ -121,6 +123,9 @@ struct rg_device {
    struct pipe_viewport_state last_vp[PIPE_MAX_VIEWPORTS];
    struct pipe_scissor_state last_sc[PIPE_MAX_VIEWPORTS];
    uint32_t vp_known, sc_known;
+   /* the pass's OpenGL state (rg_set_gl) and the depth/stencil state bound under it (its alpha test: rg_bind_dsa) */
+   rg_gl gl;
+   rg_dsa *dsa_none;
 };
 
 /* RG_DEBUG, read once (several of its prints sit on per-draw paths) */
@@ -171,6 +176,10 @@ struct rg_texture {
    unsigned char swizzle[4];
    /* made over a buffer's BO (rg_texture_over_buffer): see rg_buffer.aliased */
    bool over_buffer;
+   /* a Stencil8 texture drawn to without a depth attachment: the depth plane freedreno needs beside it (begin_stencil_only) */
+   struct pipe_resource *depth_plane;
+   /* a depth texture pair_stencil gave a stencil plane */
+   bool paired;
    /* sampled views, made on first use: [0] every level, [1 + i] level i alone */
    struct pipe_sampler_view *views[1 + RG_MAX_VIEW_LEVELS];
 };
@@ -341,8 +350,7 @@ rg_device_destroy(rg_device *dev)
       return;
    if (dev->velems)
       dev->ctx->delete_vertex_elements_state(dev->ctx, dev->velems);
-   if (dev->dsa_off)
-      dev->ctx->delete_depth_stencil_alpha_state(dev->ctx, dev->dsa_off);
+   rg_dsa_destroy(dev, dev->dsa_none);
    for (unsigned i = 0; i < ARRAY_SIZE(dev->rast); i++)
       if (dev->rast[i])
          dev->ctx->delete_rasterizer_state(dev->ctx, dev->rast[i]);
@@ -501,6 +509,18 @@ void *
 rg_buffer_contents(rg_buffer *buf)
 {
    return buf->map;
+}
+
+static void rg_alias_flush(rg_device *dev, const char *why);
+
+void
+rg_buffer_cpu_sync(rg_device *dev, rg_buffer *buf, bool write)
+{
+   if (buf->aliased)
+      rg_alias_flush(dev, "CPU access"); /* a texture over it: its writes are not tracked on the buffer */
+   struct pipe_transfer *t = NULL;
+   if (pipe_buffer_map_range(dev->ctx, buf->res, 0, buf->size, write ? PIPE_MAP_READ_WRITE : PIPE_MAP_READ, &t))
+      pipe_buffer_unmap(dev->ctx, t);
 }
 
 uint64_t
@@ -1094,6 +1114,7 @@ compile_nir(rg_device *dev, mesa_shader_stage stage, const uint32_t *words, uint
    return nir;
 }
 
+static rg_compute *rg_compute_from_nir(rg_device *dev, nir_shader *nir, const char *entry);
 rg_compute *
 rg_compute_create(rg_device *dev, const uint32_t *words, uint32_t nwords, const char *entry, const rg_spec *spec,
                   uint32_t nspec, const rg_binding *bindings, uint32_t nbindings)
@@ -1102,10 +1123,6 @@ rg_compute_create(rg_device *dev, const uint32_t *words, uint32_t nwords, const 
    nir_shader *nir = compile_nir(dev, MESA_SHADER_COMPUTE, words, nwords, entry, spec, nspec, bindings, nbindings);
    if (!nir)
       return NULL;
-   rg_compute *cs = calloc(1, sizeof(*cs));
-   cs->block[0] = nir->info.workgroup_size[0];
-   cs->block[1] = nir->info.workgroup_size[1];
-   cs->block[2] = nir->info.workgroup_size[2];
    screen->finalize_nir(screen, nir, true);
    /* ir3 finalization can introduce load_local_invocation_index while lowering subgroup
     * intrinsics. Lower it again after finalization; the earlier pass in compile_nir cannot
@@ -1114,6 +1131,17 @@ rg_compute_create(rg_device *dev, const uint32_t *words, uint32_t nwords, const 
       const nir_lower_compute_system_values_options csv = {.lower_local_invocation_index = true};
       NIR_PASS(_, nir, nir_lower_compute_system_values, &csv);
    }
+   return rg_compute_from_nir(dev, nir, entry);
+}
+
+/* a finalized kernel's compute state, its variant compiled */
+static rg_compute *
+rg_compute_from_nir(rg_device *dev, nir_shader *nir, const char *entry)
+{
+   rg_compute *cs = calloc(1, sizeof(*cs));
+   cs->block[0] = nir->info.workgroup_size[0];
+   cs->block[1] = nir->info.workgroup_size[1];
+   cs->block[2] = nir->info.workgroup_size[2];
    struct pipe_compute_state state = {.ir_type = PIPE_SHADER_IR_NIR, .prog = nir, .static_shared_mem = nir->info.shared_size};
    cs->cso = dev->ctx->create_compute_state(dev->ctx, &state);
    if (!cs->cso) {
@@ -1166,8 +1194,10 @@ rg_bind_compute(rg_device *dev, rg_compute *cs)
 void
 rg_set_ssbo(rg_device *dev, uint32_t index, rg_buffer *buf, uint64_t offset, uint64_t size, bool writable)
 {
+   /* 391: the descriptor counts words, rounded down: a buffer of 1000 shorts at an odd word lost its last one. Whole words: the
+    * bytes after the end are the allocation's own padding (a page's rest, at the least 4 bytes' alignment) */
    struct pipe_shader_buffer sb = {.buffer = buf ? buf->res : NULL, .buffer_offset = (unsigned)offset,
-                                   .buffer_size = (unsigned)size};
+                                   .buffer_size = align((unsigned)size, 4)};
    FOREACH_STAGE (dev, st, si)
       dev->ctx->set_shader_buffers(dev->ctx, st, index, 1, &sb, writable ? 1 : 0);
 }
@@ -1335,7 +1365,10 @@ mtl_format(uint32_t f)
    case 33: return PIPE_FORMAT_R8G8_UINT;           /* RG8Uint */
    case 34: return PIPE_FORMAT_R8G8_SINT;           /* RG8Sint */
    case 40: return PIPE_FORMAT_B5G6R5_UNORM;        /* B5G6R5Unorm */
+   case 41: return PIPE_FORMAT_A1B5G5R5_UNORM;      /* A1BGR5Unorm */
+   case 42: return PIPE_FORMAT_A4B4G4R4_UNORM;      /* ABGR4Unorm */
    case 43: return PIPE_FORMAT_B5G5R5A1_UNORM;      /* BGR5A1Unorm */
+   case 44: return PIPE_FORMAT_B4G4R4A4_UNORM;      /* BGRA4 (private: OpenGL ES's GL_BGRA 4_4_4_4_REV) */
    case 53: return PIPE_FORMAT_R32_UINT;            /* R32Uint */
    case 54: return PIPE_FORMAT_R32_SINT;            /* R32Sint */
    case 55: return PIPE_FORMAT_R32_FLOAT;           /* R32Float */
@@ -1372,6 +1405,14 @@ mtl_format(uint32_t f)
    case 253: return PIPE_FORMAT_S8_UINT;             /* Stencil8 */
    case 255: return PIPE_FORMAT_Z24_UNORM_S8_UINT;   /* Depth24Unorm_Stencil8 */
    case 260: return PIPE_FORMAT_Z32_FLOAT_S8X24_UINT; /* Depth32Float_Stencil8 */
+   /* Metal's private formats without alpha, which OpenGL ES makes its GL_RGB textures of (AppleMetalGLRenderer's
+    * _glrTextureFormats); the integer ones have no X format here, and OpenGL reads their alpha as one by swizzle */
+   case 300: return PIPE_FORMAT_R8G8B8X8_UNORM;      /* RGBX8Unorm */
+   case 301: return PIPE_FORMAT_R8G8B8X8_SRGB;       /* RGBX8Unorm_sRGB */
+   case 302: return PIPE_FORMAT_R8G8B8X8_SNORM;      /* RGBX8Snorm */
+   case 303: return PIPE_FORMAT_R8G8B8A8_UINT;       /* RGBX8Uint */
+   case 304: return PIPE_FORMAT_R8G8B8A8_SINT;       /* RGBX8Sint */
+   case 315: return PIPE_FORMAT_R16G16B16X16_FLOAT;  /* RGBX16Float */
    /* 358: the stencil-only view formats (newTextureViewWithPixelFormat: of a depth/stencil texture; Cut the Rope,
     * 2026-12-20: "a view as format 261 of a texture of format 260"): the same texel size, sampled as the stencil */
    case 261: return PIPE_FORMAT_X32_S8X24_UINT;      /* X32_Stencil8 */
@@ -1478,8 +1519,9 @@ rg_texture_create(rg_device *dev, uint32_t mtl_pixel_format, uint32_t type, uint
       templ.bind |= PIPE_BIND_SHADER_IMAGE;
    if (usage & RG_USAGE_RENDER_TARGET)
       templ.bind |= util_format_is_depth_or_stencil(pf) ? PIPE_BIND_DEPTH_STENCIL : PIPE_BIND_RENDER_TARGET;
+   /* stencil on its own is no depth/stencil surface to freedreno; as the second plane of one it is (pair_stencil) */
    if (!dev->screen->is_format_supported(dev->screen, pf, templ.target, templ.nr_samples, templ.nr_storage_samples,
-                                         templ.bind))
+                                         pf == PIPE_FORMAT_S8_UINT ? templ.bind & ~PIPE_BIND_DEPTH_STENCIL : templ.bind))
       return NULL;
    /* a mipmapped colour texture can be the blitter's target (generateMipmapsForTexture: rg_generate_mipmaps) */
    if (templ.last_level && !util_format_is_depth_or_stencil(pf) &&
@@ -1582,7 +1624,11 @@ rg_texture_view(rg_device *dev, rg_texture *src, uint32_t mtl_pixel_format, uint
                 uint32_t levels, uint32_t first_slice, uint32_t slices, const uint32_t swizzle[4])
 {
    enum pipe_format pf = mtl_format(mtl_pixel_format);
-   if (!src || pf == PIPE_FORMAT_NONE || util_format_get_blocksize(pf) != util_format_get_blocksize(src->res->format) ||
+   if (!src)
+      return NULL;
+   /* a Depth32Float with a stencil plane behind it (pair_stencil) is still 4 bytes of depth to Metal */
+   const enum pipe_format sf = pf == PIPE_FORMAT_Z32_FLOAT && src->res->format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT ? pf : src->res->format;
+   if (pf == PIPE_FORMAT_NONE || util_format_get_blocksize(pf) != util_format_get_blocksize(sf) ||
        !levels || !slices)
       return NULL;
    const unsigned base_level = src->is_view ? src->first_level : 0;
@@ -1641,6 +1687,7 @@ rg_texture_destroy(rg_device *dev, rg_texture *tex)
       return;
    for (unsigned i = 0; i < ARRAY_SIZE(tex->views); i++)
       pipe_sampler_view_release_ptr(&tex->views[i]);
+   pipe_resource_reference(&tex->depth_plane, NULL);
    pipe_resource_reference(&tex->res, NULL);
    free(tex);
 }
@@ -2207,6 +2254,39 @@ rg_linked_recipe_store(const uint32_t *vs_words, uint32_t vs_nwords, const char 
    blob_finish(&b);
 }
 
+/* The vertex inputs back in the vertex elements' order (381). Element i feeds input i (fd6 VFD_DEST_CNTL), the elements are
+ * metal2vulkan's fixed-function attributes by location (rg_velems_create), and a vertex shader's inputs were numbered so by
+ * compile_nir. nir_opt_varyings drops the inputs whose outputs the fragment shader does not read and numbers the rest from
+ * 0 again: with one missing before it, an input read its neighbour's attribute (Balatro on iOS's OpenGL, 2026-12-26: the
+ * position from the color, so every corner in one place and a black screen). locs: the locations before linking. */
+static bool
+rg_input_base(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   (void)b;
+   if (intr->intrinsic != nir_intrinsic_load_input)
+      return false;
+   const uint32_t *locs = data; /* one bit a generic location */
+   nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+   if (sem.location < VERT_ATTRIB_GENERIC0 || sem.location >= VERT_ATTRIB_GENERIC0 + 16)
+      return false;
+   uint32_t base = util_bitcount(*locs & BITFIELD_MASK(sem.location - VERT_ATTRIB_GENERIC0));
+   if (nir_intrinsic_base(intr) == base)
+      return false;
+   nir_intrinsic_set_base(intr, base);
+   return true;
+}
+
+static uint32_t
+rg_input_locations(nir_shader *v)
+{
+   uint32_t locs = 0;
+   nir_foreach_shader_in_variable (var, v) {
+      if (var->data.location >= VERT_ATTRIB_GENERIC0 && var->data.location < VERT_ATTRIB_GENERIC0 + 16)
+         locs |= BITFIELD_RANGE(var->data.location - VERT_ATTRIB_GENERIC0, glsl_count_attribute_slots(var->type, true));
+   }
+   return locs;
+}
+
 /* A render pipeline's vertex and fragment shaders compiled together and linked the way Turnip links them
  * (nir_opt_varyings_bulk after finalize). Compiled one at a time, a fragment shader that reads an output the vertex
  * shader leaves undefined for its specialization (Core Animation's fixed_vert_lph_gen with fc_vertex_layout 0 stores
@@ -2280,11 +2360,14 @@ rg_shaders_create_linked(rg_device *dev, const uint32_t *vs_words, uint32_t vs_n
       ralloc_free(f);
       return false;
    }
+   uint32_t vin = rg_input_locations(v);
    dev->screen->finalize_nir(dev->screen, v, true);
    dev->screen->finalize_nir(dev->screen, f, true);
    uint64_t before = v->info.outputs_written;
    nir_shader *pair[2] = {v, f};
    nir_opt_varyings_bulk(pair, 2, true, UINT32_MAX, UINT32_MAX, rg_link_optimize, fd_screen(dev->screen)->compiler);
+   NIR_PASS(_, v, nir_shader_intrinsics_pass, rg_input_base, nir_metadata_control_flow | nir_metadata_live_defs, &vin);
+   v->num_inputs = util_bitcount(vin);
    static int told;
    if (v->info.outputs_written != before && told++ < 16 && relish_note_c) {
       char line[200];
@@ -2310,7 +2393,7 @@ rg_shaders_create_linked(rg_device *dev, const uint32_t *vs_words, uint32_t vs_n
     * and for anything else the fragment shader read the varying linked to r63 (nothing), a different value every draw
     * (Core Animation's fixed_frag_lph_cpf reads it on triangles). ir3 takes no PNTC vertex output, so the fragment
     * shader reads it from TEX7 instead, which the vertex shader writes as (0, 0) and the rasterizer's sprite
-    * replacement (sprite_coord_enable bit 7, lower-left mode: the same flipped T gallium gives PNTC) turns into the
+    * replacement (sprite_coord_enable bit 7: rg_set_raster) turns into the
     * sprite coordinate for point draws. Triangles read a defined zero. */
    if (!nopntc && (f->info.inputs_read & BITFIELD64_BIT(VARYING_SLOT_PNTC)) &&
        !(f->info.inputs_read & BITFIELD64_BIT(VARYING_SLOT_TEX7)) &&
@@ -2468,6 +2551,10 @@ pipe_stencil_op(uint32_t op)
 
 struct rg_dsa {
    void *cso;
+   /* OpenGL's alpha test is part of this state in gallium: the last few (function, reference) asked with it */
+   struct pipe_depth_stencil_alpha_state st;
+   struct { void *cso; uint32_t func; float ref; } alpha[4];
+   unsigned alpha_next;
 };
 
 rg_dsa *
@@ -2493,6 +2580,7 @@ rg_dsa_create(rg_device *dev, const rg_dsa_desc *d)
    }
    rg_dsa *dsa = calloc(1, sizeof(*dsa));
    dsa->cso = dev->ctx->create_depth_stencil_alpha_state(dev->ctx, &st);
+   dsa->st = st;
    return dsa;
 }
 
@@ -2502,6 +2590,9 @@ rg_dsa_destroy(rg_device *dev, rg_dsa *dsa)
    if (!dsa)
       return;
    dev->ctx->delete_depth_stencil_alpha_state(dev->ctx, dsa->cso);
+   for (unsigned i = 0; i < ARRAY_SIZE(dsa->alpha); i++)
+      if (dsa->alpha[i].cso)
+         dev->ctx->delete_depth_stencil_alpha_state(dev->ctx, dsa->alpha[i].cso);
    free(dsa);
 }
 
@@ -2509,14 +2600,41 @@ void
 rg_bind_dsa(rg_device *dev, rg_dsa *dsa)
 {
    if (!dsa) {
-      if (!dev->dsa_off) {
-         struct pipe_depth_stencil_alpha_state off = {0};
-         dev->dsa_off = dev->ctx->create_depth_stencil_alpha_state(dev->ctx, &off);
+      if (!dev->dsa_none) {
+         dev->dsa_none = calloc(1, sizeof(*dev->dsa_none));
+         dev->dsa_none->cso = dev->ctx->create_depth_stencil_alpha_state(dev->ctx, &dev->dsa_none->st);
       }
-      dev->ctx->bind_depth_stencil_alpha_state(dev->ctx, dev->dsa_off);
-   } else {
-      dev->ctx->bind_depth_stencil_alpha_state(dev->ctx, dsa->cso);
+      dsa = dev->dsa_none;
    }
+   void *cso = dsa->cso;
+   if (dev->gl.alpha_func && dev->gl.alpha_func != 8 /* always */) {
+      unsigned i = 0;
+      while (i < ARRAY_SIZE(dsa->alpha) && !(dsa->alpha[i].cso && dsa->alpha[i].func == dev->gl.alpha_func && dsa->alpha[i].ref == dev->gl.alpha_ref))
+         i++;
+      if (i == ARRAY_SIZE(dsa->alpha)) {
+         i = dsa->alpha_next++ % ARRAY_SIZE(dsa->alpha);
+         struct pipe_depth_stencil_alpha_state st = dsa->st;
+         st.alpha_enabled = 1;
+         st.alpha_func = (dev->gl.alpha_func - 1) & 7; /* PIPE_FUNC_x is MTLCompareFunction's order */
+         st.alpha_ref_value = dev->gl.alpha_ref;
+         void *made = dev->ctx->create_depth_stencil_alpha_state(dev->ctx, &st), *old = dsa->alpha[i].cso;
+         dsa->alpha[i].cso = made;
+         dsa->alpha[i].func = dev->gl.alpha_func;
+         dsa->alpha[i].ref = dev->gl.alpha_ref;
+         dev->ctx->bind_depth_stencil_alpha_state(dev->ctx, made);
+         if (old)
+            dev->ctx->delete_depth_stencil_alpha_state(dev->ctx, old);
+         return;
+      }
+      cso = dsa->alpha[i].cso;
+   }
+   dev->ctx->bind_depth_stencil_alpha_state(dev->ctx, cso);
+}
+
+void
+rg_set_gl(rg_device *dev, const rg_gl *gl)
+{
+   dev->gl = *gl;
 }
 
 void
@@ -2545,7 +2663,12 @@ void
 rg_set_raster(rg_device *dev, uint32_t cull, uint32_t winding, uint32_t fill, uint32_t depth_clamp)
 {
    unsigned ms = dev->pass_samples > 1;
-   unsigned key = (cull & 3) | (winding & 1) << 2 | (fill & 1) << 3 | (depth_clamp & 1) << 4 | ms << 5;
+   /* OpenGL: a target stored bottom up is drawn upside down, which turns every triangle around and the point coordinate over */
+   const bool inverted = dev->gl.invert != 0;
+   const bool point_flip = ((dev->gl.flags & RG_GL_POINT_FLIP) != 0) != inverted, last = (dev->gl.flags & RG_GL_PROVOKING_LAST) != 0;
+   winding = (winding & 1) ^ inverted;
+   unsigned key = (cull & 3) | (winding & 1) << 2 | (fill & 1) << 3 | (depth_clamp & 1) << 4 | ms << 5 | point_flip << 6 | last << 7 |
+                  (dev->gl.flags & RG_GL_CLIP_Z ? 1u << 8 : 0);
    const bool biased = dev->bias[0] != 0.0f || dev->bias[1] != 0.0f;
    int slot = -1;
    if (biased) {
@@ -2560,10 +2683,10 @@ rg_set_raster(rg_device *dev, uint32_t cull, uint32_t winding, uint32_t fill, ui
       struct pipe_rasterizer_state rs = {0};
       /* Vulkan's conventions, which metal2vulkan's shaders follow: depth 0..1, upper-left origin, pixel centers at
        * .5, the first vertex provoking */
-      rs.clip_halfz = 1;
+      rs.clip_halfz = !(dev->gl.flags & RG_GL_CLIP_Z);
       rs.half_pixel_center = 1;
       rs.bottom_edge_rule = 0;
-      rs.flatshade_first = 1;
+      rs.flatshade_first = !last;
       rs.depth_clip_near = !(depth_clamp & 1);
       rs.depth_clip_far = !(depth_clamp & 1);
       rs.depth_clamp = depth_clamp & 1;
@@ -2576,14 +2699,15 @@ rg_set_raster(rg_device *dev, uint32_t cull, uint32_t winding, uint32_t fill, ui
       rs.line_width = 1.0f;
       rs.point_quad_rasterization = 1;
       /* PNTC (a fragment shader's [[point_coord]]) is the sprite coordinate, origin top left as in Metal */
-      /* bit 7: TEX7, where a linked fragment shader reads the point coordinate (rg_shaders_create_linked); lower-left
-       * mode gives TEX7 the same flipped T that gallium always gives PNTC */
+      /* bit 7: TEX7, where a linked fragment shader reads the point coordinate (rg_shaders_create_linked). Upper-left is the
+       * hardware's own T, 0 at the target's first row, as Metal's is; the lower-left mode here until 378 had every point
+       * upside down (seen beside an Apple GPU's: gl-test.sh points, 2026-12-26) */
       if (rg_link_switch("no-pntc-tex7")) {
          rs.sprite_coord_enable = 1u << 8;
-         rs.sprite_coord_mode = PIPE_SPRITE_COORD_UPPER_LEFT;
+         rs.sprite_coord_mode = point_flip ? PIPE_SPRITE_COORD_LOWER_LEFT : PIPE_SPRITE_COORD_UPPER_LEFT;
       } else {
          rs.sprite_coord_enable = (1u << 8) | (1u << 7);
-         rs.sprite_coord_mode = PIPE_SPRITE_COORD_LOWER_LEFT;
+         rs.sprite_coord_mode = point_flip ? PIPE_SPRITE_COORD_LOWER_LEFT : PIPE_SPRITE_COORD_UPPER_LEFT;
       }
       rs.scissor = 1; /* Metal always scissors (to the whole pass by default) */
       rs.multisample = ms;
@@ -2632,6 +2756,10 @@ rg_set_viewport_index(rg_device *dev, uint32_t index, double x, double y, double
       return;
    /* metal2vulkan's shaders are Vulkan's: y down in clip space; Metal's clip space is y up, so the viewport is
     * flipped, as a Vulkan consumer does with a negative height (y + h, -h) */
+   if (dev->gl.invert) {
+      y = dev->gl.invert - y;
+      h = -h;
+   }
    struct pipe_viewport_state vp = {0};
    vp.scale[0] = w / 2;
    vp.translate[0] = x + w / 2;
@@ -2662,6 +2790,11 @@ rg_set_scissor_index(rg_device *dev, uint32_t index, uint32_t x, uint32_t y, uin
 {
    if (index >= PIPE_MAX_VIEWPORTS)
       return;
+   if (dev->gl.invert) {
+      uint32_t end = MIN2(y + h, dev->gl.invert);
+      h = end > y ? end - y : 0;
+      y = dev->gl.invert - end;
+   }
    struct pipe_scissor_state sc = {.minx = x, .miny = y, .maxx = x + w, .maxy = y + h};
    if ((dev->sc_known & (1u << index)) && !memcmp(&dev->last_sc[index], &sc, sizeof(sc)))
       return;
@@ -2680,9 +2813,68 @@ fill_surface(struct pipe_surface *s, rg_texture *t, uint32_t level, uint32_t sli
    s->last_layer = slice;
 }
 
+/* A pass whose stencil attachment is a texture of its own: OpenGL ES's depth-stencil formats are Depth32Float and Stencil8 side by
+ * side on Metal. gallium has one depth/stencil surface, and freedreno's Z32_FLOAT_S8X24 is just those two planes: a depth resource
+ * with a stencil resource behind it. So the depth texture becomes that, with this stencil texture as its second plane. */
+static void
+pair_stencil(rg_device *dev, struct pipe_resource *depth, struct pipe_resource *stencil)
+{
+   struct fd_resource *d = fd_resource(depth);
+   if (stencil->format != PIPE_FORMAT_S8_UINT || (depth->format != PIPE_FORMAT_Z32_FLOAT && depth->format != PIPE_FORMAT_Z32_FLOAT_S8X24_UINT) ||
+       (d->stencil && &d->stencil->b.b == stencil))
+      return;
+   struct pipe_resource *old = d->stencil ? &d->stencil->b.b : NULL, *now = NULL;
+   if (old)
+      dev->ctx->flush(dev->ctx, NULL, 0); /* passes recorded with the other plane */
+   pipe_resource_reference(&now, stencil); /* dropped with the depth resource (u_transfer_helper_resource_destroy) */
+   d->stencil = fd_resource(now);
+   depth->format = PIPE_FORMAT_Z32_FLOAT_S8X24_UINT;
+   pipe_resource_reference(&old, NULL);
+}
+
+/* A depth texture that had a stencil plane, in a pass without one: plain depth again. */
+static void
+unpair_stencil(rg_device *dev, rg_texture *t)
+{
+   struct fd_resource *d = fd_resource(t->res);
+   struct pipe_resource *old = d->stencil ? &d->stencil->b.b : NULL;
+   dev->ctx->flush(dev->ctx, NULL, 0);
+   d->stencil = NULL;
+   t->res->format = PIPE_FORMAT_Z32_FLOAT;
+   t->paired = false;
+   pipe_resource_reference(&old, NULL);
+}
+
+/* A pass with a Stencil8 attachment and no depth: a depth plane of its size, kept with the texture, takes the stencil as its second
+ * plane. Nothing reads that depth. NULL: no memory for it. */
+static struct pipe_resource *
+begin_stencil_only(rg_device *dev, rg_texture *s)
+{
+   if (!s->depth_plane) {
+      struct pipe_resource t = {0};
+      t.target = s->res->target;
+      t.format = PIPE_FORMAT_Z32_FLOAT;
+      t.width0 = s->res->width0;
+      t.height0 = s->res->height0;
+      t.depth0 = s->res->depth0;
+      t.array_size = s->res->array_size;
+      t.last_level = s->res->last_level;
+      t.nr_samples = s->res->nr_samples;
+      t.nr_storage_samples = s->res->nr_storage_samples;
+      t.usage = PIPE_USAGE_DEFAULT;
+      t.bind = PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_SAMPLER_VIEW;
+      s->depth_plane = dev->screen->resource_create(dev->screen, &t);
+      if (!s->depth_plane)
+         return NULL;
+   }
+   pair_stencil(dev, s->depth_plane, s->res);
+   return s->depth_plane;
+}
+
 void
 rg_begin_render(rg_device *dev, const rg_pass_desc *p)
 {
+   memset(&dev->gl, 0, sizeof(dev->gl));
    struct pipe_framebuffer_state fb = {0};
    rg_texture *any = p->depth;
    uint32_t level = p->depth_level;
@@ -2709,6 +2901,7 @@ rg_begin_render(rg_device *dev, const rg_pass_desc *p)
       fill_surface(&fb.cbufs[i], c->texture, c->level, c->slice);
       if (c->resolve) {
          unsigned n = dev->nresolve++;
+         dev->resolve[n].flip = c->resolve_flip;
          dev->resolve[n].src = c->texture->res;
          dev->resolve[n].dst = c->resolve->res;
          dev->resolve[n].src_level = c->level;
@@ -2717,8 +2910,19 @@ rg_begin_render(rg_device *dev, const rg_pass_desc *p)
          dev->resolve[n].dst_slice = c->resolve_slice;
       }
    }
+   if (p->depth && p->stencil) {
+      pair_stencil(dev, p->depth->res, p->stencil->res);
+      p->depth->paired = fd_resource(p->depth->res)->stencil != NULL;
+   } else if (p->depth && p->depth->paired) {
+      unpair_stencil(dev, p->depth);
+   }
    if (p->depth)
       fill_surface(&fb.zsbuf, p->depth, p->depth_level, p->depth_slice);
+   const bool stencil_only = p->depth && p->depth->res->format == PIPE_FORMAT_S8_UINT;
+   if (stencil_only) {
+      fb.zsbuf.texture = begin_stencil_only(dev, p->depth);
+      fb.zsbuf.format = PIPE_FORMAT_Z32_FLOAT_S8X24_UINT;
+   }
    if (rg_debug()) {
       fprintf(stderr, "relish_gallium: pass %ux%u, %u samples, %u color:", fb.width, fb.height, fb.samples, fb.nr_cbufs);
       for (unsigned i = 0; i < fb.nr_cbufs; i++)
@@ -2755,9 +2959,20 @@ rg_begin_render(rg_device *dev, const rg_pass_desc *p)
       buffers |= PIPE_CLEAR_DEPTH;
    if (p->depth && p->stencil_clear && util_format_has_stencil(util_format_description(p->depth->res->format)))
       buffers |= PIPE_CLEAR_STENCIL;
-   if (buffers) {
+   if (buffers && fb.zsbuf.texture) {
       union pipe_color_union none = {0};
+      /* 380: a stencil without depth: freedreno, clearing one of the two planes, loads the other into every tile. The depth
+       * plane here is ours, never written and never read: cleared with the stencil, and not stored. */
+      if (stencil_only)
+         buffers |= PIPE_CLEAR_DEPTH;
       dev->ctx->clear(dev->ctx, buffers, 0, 0xff, NULL, &none, p->clear_depth, p->clear_stencil & 0xff);
+      if (stencil_only) {
+         struct fd_context *fctx = fd_context(dev->ctx);
+         fd_context_access_begin(fctx);
+         if (fctx->batch)
+            fctx->batch->resolve &= ~FD_BUFFER_DEPTH;
+         fd_context_access_end(fctx);
+      }
    }
 }
 
@@ -2788,6 +3003,10 @@ rg_end_render(rg_device *dev)
       b.dst.format = dst->format;
       u_box_3d(0, 0, dev->resolve[i].dst_slice, u_minify(dst->width0, b.dst.level), u_minify(dst->height0, b.dst.level),
                1, &b.dst.box);
+      if (dev->resolve[i].flip) {
+         b.dst.box.y = b.dst.box.height;
+         b.dst.box.height = -b.dst.box.height;
+      }
       b.mask = PIPE_MASK_RGBA;
       b.filter = PIPE_TEX_FILTER_NEAREST;
       dev->ctx->blit(dev->ctx, &b);
@@ -2934,16 +3153,20 @@ rg_bind_render(rg_device *dev, rg_shader *vs, rg_shader *fs, rg_render_state *rs
 }
 
 static const enum mesa_prim rg_prims[] = {MESA_PRIM_POINTS, MESA_PRIM_LINES, MESA_PRIM_LINE_STRIP,
-                                          MESA_PRIM_TRIANGLES, MESA_PRIM_TRIANGLE_STRIP, MESA_PRIM_TRIANGLE_FAN};
+                                          MESA_PRIM_TRIANGLES, MESA_PRIM_TRIANGLE_STRIP,
+                                          /* private, OpenGL's (AppleMetalGLRenderer's sPrimType) */
+                                          MESA_PRIM_LINE_LOOP, MESA_PRIM_TRIANGLE_FAN};
 
 /* Metal restarts every indexed strip at the all-ones index (0xffff / 0xffffffff), always; Vulkan's translation enables
  * primitiveRestart for strips. Without it freedreno draws 0xffff as a vertex and joins each strip to the next: long
  * slivers across RenderBox's path_exterior strips (its signed coverage spikes: the streaked app icons, 2026-12-13). */
 static void
-rg_index_restart(struct pipe_draw_info *info, uint32_t mode, uint32_t index_size)
+rg_index_restart(rg_device *dev, struct pipe_draw_info *info, uint32_t mode, uint32_t index_size)
 {
+   if (dev->gl.flags & RG_GL_NO_RESTART)
+      return;
    if (rg_prims[mode] == MESA_PRIM_LINE_STRIP || rg_prims[mode] == MESA_PRIM_TRIANGLE_STRIP ||
-       rg_prims[mode] == MESA_PRIM_TRIANGLE_FAN) {
+       rg_prims[mode] == MESA_PRIM_TRIANGLE_FAN || rg_prims[mode] == MESA_PRIM_LINE_LOOP) {
       info->primitive_restart = true;
       info->restart_index = index_size == 2 ? 0xffffu : 0xffffffffu;
    }
@@ -2978,7 +3201,7 @@ rg_draw_indirect(rg_device *dev, uint32_t mode, rg_buffer *args, uint64_t offset
       info.index_size = index_size;
       info.index.resource = indices->res;
       info.max_index = ~0u;
-      rg_index_restart(&info, mode, index_size);
+      rg_index_restart(dev, &info, mode, index_size);
    }
    struct pipe_draw_indirect_info ind = {0};
    ind.buffer = args->res;
@@ -3003,7 +3226,7 @@ rg_draw_indexed(rg_device *dev, uint32_t mode, rg_buffer *indices, uint32_t inde
    info.start_instance = base_instance;
    info.index_bounds_valid = false;
    info.max_index = ~0u;
-   rg_index_restart(&info, mode, index_size);
+   rg_index_restart(dev, &info, mode, index_size);
    struct pipe_draw_start_count_bias draw = {.start = first_index, .count = index_count, .index_bias = base_vertex};
    dev->ctx->draw_vbo(dev->ctx, &info, 0, NULL, &draw, 1);
 }
@@ -3274,6 +3497,24 @@ rg_air_store_outputs(nir_shader *nir)
    return n;
 }
 
+/* relish 386: function constant fc's value from what render.rs gives (air_consts): a vector longer than 8 bytes has a second
+ * entry, its index with RG_AIR_CONST_HI, so that the entries, and the recipes that hold them, stay as they were */
+#define RG_AIR_CONST_HI 0x80000000u
+static bool
+rg_air_const_take(struct air_constant_value *fc, const rg_air_const *c)
+{
+   if (c->index == fc->index) {
+      fc->bits = c->bits;
+      fc->supplied = true;
+      return true;
+   }
+   if (c->index == (fc->index | RG_AIR_CONST_HI)) {
+      fc->bits_hi = c->bits;
+      fc->has_hi = true;
+   }
+   return false;
+}
+
 static void
 rg_air_run(struct rg_air_job *j)
 {
@@ -3305,11 +3546,7 @@ rg_air_run(struct rg_air_job *j)
    unsigned supplied = 0;
    for (unsigned i = 0; i < nfc; i++) {
       for (uint32_t k = 0; k < j->nconsts; k++) {
-         if (j->consts[k].index == fc[i].index) {
-            fc[i].bits = j->consts[k].bits;
-            fc[i].supplied = true;
-            supplied++;
-         }
+         supplied += rg_air_const_take(&fc[i], &j->consts[k]);
       }
    }
    const struct air_to_nir_options options = {.constants = fc, .num_constants = nfc};
@@ -3513,7 +3750,9 @@ rg_air_shadow(rg_device *dev, uint32_t stage, const uint8_t *bc, size_t size, co
 }
 
 /* ---- AIR draw (315): render pipelines drawn with the AIR frontend's shaders instead of metal2vulkan's ----------------
- * /var/local/relish-nmb-air-draw names the processes (one a line, "*" for all). metal2vulkan still plans every draw's
+ * Every process since 384 (before, those /var/local/relish-nmb-air-draw named). /var/local/relish-nmb-m2v-for names the
+ * processes (one a line, "*" for all) that stay with metal2vulkan for everything, as a comparison. In the plan-based form
+ * (what the native layout does not take) metal2vulkan still plans every draw's
  * bindings (BindingPlan: which Metal buffer, texture and sampler goes to which gallium slot); the AIR shaders are
  * translated per plan, their Metal [[buffer(n)]] / [[texture(n)]] / [[sampler(n)]] indices rewritten to the plan's
  * gallium slots (rg_air_slot, built by render.rs from the plan's bindings and sources), vertex attributes ranked as
@@ -3528,16 +3767,16 @@ rg_air_draw_on(void)
    static int on = -1;
    if (on >= 0)
       return on;
-   on = 0;
-   FILE *f = fopen("/var/local/relish-nmb-air-draw", "r");
+   on = 1;
+   FILE *f = fopen("/var/local/relish-nmb-m2v-for", "r");
    if (!f)
-      return false;
+      return true;
    const char *me = getprogname();
    char line[96];
    while (fgets(line, sizeof(line), f)) {
       line[strcspn(line, " \t\r\n")] = 0;
       if (line[0] && (!strcmp(line, "*") || (me && !strcmp(line, me))))
-         on = 1;
+         on = 0;
    }
    fclose(f);
    return on;
@@ -3574,8 +3813,15 @@ struct rg_air_meta {
    uint32_t magic; /* RG_AIR_META_MAGIC */
    uint32_t cb[2], sb[2], tex[2], smp[2], img[2], inl[2], fbfetch;
    struct air_sampler_state inl_state[2][16];
+   /* 384, for a pipeline made without metal2vulkan (render.rs OwnState): the Metal vertex attributes read (the vertex
+    * elements, in this order), those read as floats, the color attachments written, RG_AIR_FACT_* */
+   uint32_t attrs, attrs_float, colors, facts;
+   uint8_t tex_from[2][32]; /* 393: the Metal texture in each slot */
 };
-#define RG_AIR_META_MAGIC 0x41495231u
+#define RG_AIR_META_MAGIC 0x41495234u
+/* set in nlocs: locs are the attributes the vertex descriptor has, and the shader's own live ones become the vertex
+ * elements, by rising index (rg_air_meta.attrs); else locs are the elements, which the shader must read exactly */
+#define RG_AIR_OWN_ATTRS 0x80000000u
 
 struct rg_air_build {
    struct rg_air_build *next_entry; /* the table (rg_air_entries) */
@@ -3598,6 +3844,8 @@ struct rg_air_build {
    unsigned prune_rounds[2], nir_translated[2], nir_pruned[2];
 };
 static struct rg_air_build *rg_air_entries;
+/* 384: a build finished (rg_air_prepare waits for another thread's of the same pipeline) */
+static pthread_cond_t rg_air_done = PTHREAD_COND_INITIALIZER;
 
 static int
 rg_air_find(const rg_air_slot *s, uint32_t n, uint32_t stage, uint32_t kind, int uniform, int a, int b)
@@ -3645,6 +3893,76 @@ rg_air_maplog(char *log, size_t loglen, const char *item)
       snprintf(log + l, loglen - l, "%s%s", l ? " " : "", item);
 }
 
+/* 387: RenderBox's uber_fragment declares 16 samplers of its own beside the pipeline's: the frontend numbers them after those,
+ * past the 16 slots there are, though a specialized shader uses a few. The live ones past the end get free slots (one for
+ * equal states). to[i]: the slot of the shader's sampler i; false when there are not enough. */
+static bool
+rg_air_inline_slots(nir_function_impl *impl, const struct air_shader_info *info, uint8_t to[128])
+{
+   const struct air_resource *own[128] = {NULL};
+   uint32_t used = 0;
+   for (unsigned i = 0; i < 128; i++)
+      to[i] = i;
+   for (unsigned i = 0; i < info->num_resources; i++)
+      if (info->resources[i].kind == AIR_RESOURCE_SAMPLER && info->resources[i].inline_sampler && info->resources[i].index < 128)
+         own[info->resources[i].index] = &info->resources[i];
+   for (int past = 0; past < 2; past++) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_tex || !nir_tex_instr_need_sampler(nir_instr_as_tex(instr)))
+               continue;
+            const unsigned sm = nir_instr_as_tex(instr)->sampler_index;
+            if (!past) {
+               used |= sm < 16 ? 1u << sm : 0;
+               continue;
+            }
+            if (sm < 16 || sm >= 128 || !own[sm] || to[sm] < 16)
+               continue;
+            int slot = -1;
+            for (unsigned k = 0; k < 128 && slot < 0; k++)
+               if (own[k] && to[k] < 16 && (used & (1u << to[k])) && !memcmp(&own[k]->sampler, &own[sm]->sampler, sizeof(own[k]->sampler)))
+                  slot = to[k];
+            for (int k = 15; k >= 0 && slot < 0; k--)
+               if (!(used & (1u << k)))
+                  slot = k;
+            if (slot < 0)
+               return false;
+            used |= 1u << slot;
+            to[sm] = slot;
+         }
+      }
+   }
+   return true;
+}
+
+/* 393: the camera's photo fusion numbers its textures up to 35. Those past the 32 slots (patches/mesa/0047) go to free
+ * ones. from[i]: the Metal texture in slot i; the number of live textures when that is more than 32. */
+static unsigned
+rg_air_texture_slots(nir_function_impl *impl, const struct air_shader_info *info, uint8_t from[32])
+{
+   BITSET_DECLARE(live, 128) = {0};
+   nir_foreach_block (block, impl)
+      nir_foreach_instr (instr, block)
+         if (instr->type == nir_instr_type_tex && nir_instr_as_tex(instr)->texture_index < 128)
+            BITSET_SET(live, nir_instr_as_tex(instr)->texture_index);
+   for (unsigned i = 0; i < info->num_resources; i++)
+      if (info->resources[i].kind == AIR_RESOURCE_TEXTURE && info->resources[i].null_texture && info->resources[i].index < 128)
+         BITSET_CLEAR(live, info->resources[i].index);
+   for (unsigned i = 0; i < 32; i++)
+      from[i] = i;
+   unsigned slot = 0;
+   for (unsigned i = 32; i < 128; i++) {
+      if (!BITSET_TEST(live, i))
+         continue;
+      while (slot < 32 && BITSET_TEST(live, slot))
+         slot++;
+      if (slot == 32)
+         return BITSET_COUNT(live);
+      from[slot++] = i;
+   }
+   return 0;
+}
+
 static bool
 rg_air_remap(nir_shader *nir, uint32_t stage, const struct air_shader_info *info, const rg_air_slot *s, uint32_t n,
              char *why, size_t whylen, char *log, size_t loglen, struct rg_air_meta *meta)
@@ -3654,6 +3972,16 @@ rg_air_remap(nir_shader *nir, uint32_t stage, const struct air_shader_info *info
    int max_cb = 0, max_sb = -1, max_img = -1;
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    nir_builder b = nir_builder_create(impl);
+   uint8_t sampler_to[128];
+   if (meta && !rg_air_inline_slots(impl, info, sampler_to)) {
+      snprintf(why, whylen, "more than 16 samplers, its own included");
+      return false;
+   }
+   const unsigned too_many = meta ? rg_air_texture_slots(impl, info, meta->tex_from[stage]) : 0;
+   if (too_many) {
+      snprintf(why, whylen, "%u textures read (32 is the most)", too_many);
+      return false;
+   }
    nir_foreach_block (block, impl) {
       nir_foreach_instr_safe (instr, block) {
          if (instr->type == nir_instr_type_tex) {
@@ -3681,8 +4009,12 @@ rg_air_remap(nir_shader *nir, uint32_t stage, const struct air_shader_info *info
                nir_def_replace(&t->def, nir_imm_zero(&b, t->def.num_components, t->def.bit_size));
                continue;
             }
-            if (meta && (tx >= 16 || sm >= 16)) {
-               snprintf(why, whylen, "texture %d / sampler %d past the native layout's 16", tx, sm);
+            for (int i = 0; meta && tx >= 32 && i < 32; i++)
+               if (meta->tex_from[stage][i] == tx)
+                  t->texture_index = tx = i;
+            const int slot = meta && sm >= 0 && sm < 128 && nir_tex_instr_need_sampler(t) ? sampler_to[sm] : sm;
+            if (meta && (tx >= 32 || slot >= 16)) {
+               snprintf(why, whylen, "texture %d / sampler %d past the native layout's 32 / 16", tx, sm);
                return false;
             }
             if (nir_tex_instr_need_sampler(t)) {
@@ -3692,8 +4024,9 @@ rg_air_remap(nir_shader *nir, uint32_t stage, const struct air_shader_info *info
                   for (unsigned i = 0; i < info->num_resources; i++)
                      if (info->resources[i].kind == AIR_RESOURCE_SAMPLER && (int)info->resources[i].index == sm &&
                          info->resources[i].inline_sampler)
-                        meta->inl_state[stage][sm] = info->resources[i].sampler;
-                  meta->inl[stage] |= 1u << sm;
+                        meta->inl_state[stage][slot] = info->resources[i].sampler;
+                  meta->inl[stage] |= 1u << slot;
+                  t->sampler_index = slot;
                   meta->tex[stage] |= 1u << tx;
                   snprintf(item, sizeof(item), "%s:t%d+s%di", sn, tx, sm);
                   rg_air_maplog(log, loglen, item);
@@ -4006,15 +4339,18 @@ rg_air_build_stage(struct rg_air_build *bd, unsigned si, void *mem, struct air_s
       bc += off;
       size = len;
    }
-   struct air_constant_value *fc = NULL;
-   unsigned nfc = air_module_function_constants(mem, bc, size, &fc);
-   for (unsigned i = 0; i < nfc; i++)
-      for (uint32_t k = 0; k < sc->nconsts; k++)
-         if (sc->consts[k].index == fc[i].index) {
-            fc[i].bits = sc->consts[k].bits;
-            fc[i].supplied = true;
-         }
-   const struct air_to_nir_options options = {.constants = fc, .num_constants = nfc};
+   /* 388: the supplied constants are the list (constants_as_supplied) */
+   struct air_constant_value *fc = rzalloc_array(mem, struct air_constant_value, MAX2(sc->nconsts, 1));
+   unsigned nfc = 0;
+   for (uint32_t k = 0; k < sc->nconsts; k++) {
+      if (sc->consts[k].index & RG_AIR_CONST_HI)
+         continue;
+      fc[nfc].index = sc->consts[k].index;
+      for (uint32_t h = 0; h < sc->nconsts; h++)
+         rg_air_const_take(&fc[nfc], &sc->consts[h]);
+      nfc++;
+   }
+   const struct air_to_nir_options options = {.constants = fc, .num_constants = nfc, .constants_as_supplied = true};
    const char *err = NULL;
    uint64_t tt0 = os_time_get_nano();
    nir_shader *nir = air_to_nir(mem, bc, size, sc->entry, &options, screen->nir_options[st], info, &err);
@@ -4054,6 +4390,15 @@ rg_air_build_stage(struct rg_air_build *bd, unsigned si, void *mem, struct air_s
       if (!progress)
          break;
    }
+   /* 387: a call of a function the pipeline does not link, not folded away (air_to_nir.c's mark for one) */
+   nir_foreach_function_impl (impl, nir)
+      nir_foreach_block (block, impl)
+         nir_foreach_instr (instr, block)
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_printf_buffer_size) {
+               snprintf(why, whylen, "%s: calls a visible function that is not linked", sc->entry);
+               return NULL;
+            }
    uint64_t tt2 = os_time_get_nano();
    bd->ms_prune[si] = (tt2 - tt1) / 1e6;
    bd->nir_pruned[si] = rg_air_nir_instrs(nir);
@@ -4110,16 +4455,43 @@ rg_air_build_stage(struct rg_air_build *bd, unsigned si, void *mem, struct air_s
          }
          in[count++] = var;
       }
-      if (many || count != bd->nlocs) {
+      const bool own = bd->nlocs & RG_AIR_OWN_ATTRS;
+      const uint32_t nlocs = bd->nlocs & ~RG_AIR_OWN_ATTRS;
+      if (own && !many) {
+         uint32_t live = 0, as_float = 0;
+         for (unsigned i = 0; i < count; i++) {
+            uint32_t l = in[i]->data.location - VERT_ATTRIB_GENERIC0;
+            bool has = false;
+            for (uint32_t k = 0; k < nlocs; k++)
+               has |= bd->locs[k] == l;
+            if (l > 31 || !has) {
+               snprintf(why, whylen, "%s: reads attribute %u, which the vertex descriptor does not have", sc->entry, l);
+               return NULL;
+            }
+            live |= 1u << l;
+            if (glsl_type_is_float_16_32_64(glsl_without_array(in[i]->type)))
+               as_float |= 1u << l;
+         }
+         if (util_bitcount(live) != count) {
+            snprintf(why, whylen, "%s: a vertex attribute in more than one input", sc->entry);
+            return NULL;
+         }
+         for (unsigned i = 0; i < count; i++)
+            in[i]->data.driver_location =
+               util_bitcount(live & ((1u << (in[i]->data.location - VERT_ATTRIB_GENERIC0)) - 1));
+         bd->meta.attrs = live;
+         bd->meta.attrs_float = as_float;
+      }
+      if (many || (!own && count != nlocs)) {
          snprintf(why, whylen, "%s: reads %u vertex attributes, metal2vulkan's plan fetches %u", sc->entry, count,
-                  bd->nlocs);
+                  nlocs);
          return NULL;
       }
       /* bd->locs: the Metal attribute index of each vertex element, in element order (render.rs) */
-      for (unsigned i = 0; i < count; i++) {
+      for (unsigned i = 0; i < count && !own; i++) {
          uint32_t l = in[i]->data.location - VERT_ATTRIB_GENERIC0;
          int rank = -1;
-         for (uint32_t k = 0; k < bd->nlocs; k++)
+         for (uint32_t k = 0; k < nlocs; k++)
             if (bd->locs[k] == l)
                rank = (int)k;
          if (rank < 0) {
@@ -4207,6 +4579,16 @@ rg_air_build_stage(struct rg_air_build *bd, unsigned si, void *mem, struct air_s
                BITSET_SET(nir->info.samplers_used, t->sampler_index);
          }
       }
+   }
+   if (nir->info.writes_memory)
+      bd->meta.facts |= si == 0 ? RG_AIR_FACT_VS_WRITES : RG_AIR_FACT_FS_WRITES;
+   if (st == MESA_SHADER_FRAGMENT) {
+      const uint64_t written = nir->info.outputs_written;
+      if (nir->info.fs.uses_discard)
+         bd->meta.facts |= RG_AIR_FACT_DISCARD;
+      if (written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK))
+         bd->meta.facts |= RG_AIR_FACT_SAMPLE_MASK;
+      bd->meta.colors = written & BITFIELD64_BIT(FRAG_RESULT_COLOR) ? 0xff : (written >> FRAG_RESULT_DATA0) & 0xff;
    }
    screen->finalize_nir(screen, nir, true);
    /* After finalize, as the linked path does it. What the shader leaves undefined (an uninitialised local after scratch became SSA, the frontend's undef for a
@@ -4301,6 +4683,7 @@ rg_air_native_fill(rg_device *dev, const struct rg_air_meta *m, rg_air_native *o
       out->cb[st] = m->cb[st];
       out->sb[st] = m->sb[st];
       out->tex[st] = m->tex[st];
+      memcpy(out->tex_from[st], m->tex_from[st], sizeof(out->tex_from[st]));
       out->smp[st] = m->smp[st];
       out->img[st] = m->img[st];
       u_foreach_bit (sidx, m->inl[st])
@@ -4308,6 +4691,10 @@ rg_air_native_fill(rg_device *dev, const struct rg_air_meta *m, rg_air_native *o
             out->fixed[st][sidx] = rg_air_make_sampler(dev, &m->inl_state[st][sidx]);
    }
    out->fbfetch = m->fbfetch;
+   out->attrs = m->attrs;
+   out->attrs_float = m->attrs_float;
+   out->colors = m->colors;
+   out->facts = m->facts;
 }
 
 static void
@@ -4352,7 +4739,8 @@ rg_air_build_run(struct rg_air_build *bd)
       snprintf(line, sizeof(line), "air draw %s / %s: built in %.0f ms (NIR %u + %u, %u attributes; vs translate %.0f, "
                "prune %.0f in %u rounds %u -> %u, rest %.0f; fs translate %.0f, prune %.0f in %u rounds %u -> %u, rest "
                "%.0f); drawn with it from now on; slots %s", bd->st[0].entry, bd->st[1].entry, (t1 - t0) / 1e6,
-               rg_air_nir_instrs(v), rg_air_nir_instrs(f), bd->nlocs, bd->ms_translate[0], bd->ms_prune[0],
+               rg_air_nir_instrs(v), rg_air_nir_instrs(f),
+               bd->nlocs & RG_AIR_OWN_ATTRS ? (unsigned)util_bitcount(bd->meta.attrs) : bd->nlocs, bd->ms_translate[0], bd->ms_prune[0],
                bd->prune_rounds[0], bd->nir_translated[0], bd->nir_pruned[0], bd->ms_rest[0], bd->ms_translate[1],
                bd->ms_prune[1], bd->prune_rounds[1], bd->nir_translated[1], bd->nir_pruned[1], bd->ms_rest[1], maps);
    } else {
@@ -4378,6 +4766,7 @@ rg_air_build_run(struct rg_air_build *bd)
    free(bd->locs);
    bd->slots = NULL;
    bd->locs = NULL;
+   pthread_cond_broadcast(&rg_air_done);
    pthread_mutex_unlock(&rg_air_lock);
 }
 
@@ -4413,17 +4802,31 @@ rg_air_wrap_pair(rg_device *dev, nir_shader *v, nir_shader *f, rg_shader **vs_ou
 
 /* a pipeline's AIR cache name: this build's linked-NIR id, render.rs's key, both stages' bitcode, the f32 test */
 static void
-rg_air_hex(uint64_t key, const rg_air_stage_in *vs, const rg_air_stage_in *fs, bool native, char hex[BLAKE3_HEX_LEN])
+rg_air_hex(uint64_t key, const rg_air_stage_in *vs, const rg_air_stage_in *fs, bool native, bool own,
+           char hex[BLAKE3_HEX_LEN])
 {
+   /* 384: with its own attributes a build depends on the functions and their constants alone, so not on the caller's key:
+    * relish-air-warm makes these from every recipe the phone has, older ones too */
+   if (own)
+      key = 0;
    blake3_hasher h;
    _mesa_blake3_init(&h);
-   _mesa_blake3_update(&h, native ? "air8n" : "air8p", 5);
+   _mesa_blake3_update(&h, own ? "air9o" : native ? "air8n" : "air8p", 5);
    _mesa_blake3_update(&h, RELISH_NIR_CACHE_ID, strlen(RELISH_NIR_CACHE_ID));
    _mesa_blake3_update(&h, &key, sizeof(key));
    for (int i = 0; i < 2; i++) {
       const rg_air_stage_in *in = i ? fs : vs;
       _mesa_blake3_update(&h, &in->size, sizeof(in->size));
       _mesa_blake3_update(&h, in->bc, in->size);
+      if (own) {
+         const char *en = in->entry ? in->entry : "";
+         _mesa_blake3_update(&h, en, strlen(en) + 1);
+         _mesa_blake3_update(&h, &in->nconsts, sizeof(in->nconsts));
+         for (uint32_t c = 0; c < in->nconsts; c++) {
+            _mesa_blake3_update(&h, &in->consts[c].index, sizeof(in->consts[c].index));
+            _mesa_blake3_update(&h, &in->consts[c].bits, sizeof(in->consts[c].bits));
+         }
+      }
       uint8_t wide = rg_air_f32_wanted(in->entry);
       _mesa_blake3_update(&h, &wide, 1);
    }
@@ -4442,6 +4845,7 @@ rg_air_hex(uint64_t key, const rg_air_stage_in *vs, const rg_air_stage_in *fs, b
  * /var/local/relish-nmb-air-no-recipes: none written. */
 #define RG_AIR_RECIPES "/var/local/relish-shader-cache/air-recipes"
 #define RG_AIR_RECIPE_MAGIC 0x31524752u /* "RGR1" */
+#define RG_AIR_KRECIPE_MAGIC 0x31524352u /* "RCR1", a kernel's (.crcp) */
 
 /* recipes are written unless /var/local/relish-nmb-air-no-recipes exists (read once per process); a process that
  * may not write the folder (a sandboxed one) writes none */
@@ -4489,13 +4893,14 @@ rg_air_recipe_store(uint64_t key, const rg_air_stage_in *vs, const rg_air_stage_
    struct blob b;
    blob_init(&b);
    uint32_t magic = RG_AIR_RECIPE_MAGIC, nat = native;
+   const uint32_t listed = nlocs & ~RG_AIR_OWN_ATTRS;
    blob_write_uint32(&b, magic);
    blob_write_uint64(&b, key);
    blob_write_uint32(&b, nat);
    blob_write_uint32(&b, nslots);
    blob_write_bytes(&b, slots, nslots * sizeof(*slots));
    blob_write_uint32(&b, nlocs);
-   blob_write_bytes(&b, locs, nlocs * sizeof(*locs));
+   blob_write_bytes(&b, locs, listed * sizeof(*locs));
    for (int i = 0; i < 2; i++) {
       const rg_air_stage_in *in = i ? fs : vs;
       unsigned char bk[BLAKE3_KEY_LEN];
@@ -4614,6 +5019,42 @@ rg_warm_linked(rg_device *dev, const char *path)
    return ok;
 }
 
+/* 391: a kernel's recipe (rg_air_kernel_recipe): its NIR, and its code when that does not wait for a threadgroup size */
+static void
+rg_warm_kernel(rg_device *dev, const char *path)
+{
+   size_t rsize = 0, got = 0;
+   uint8_t *r = rg_air_read_all(path, &rsize), *bc = NULL;
+   if (!r)
+      return;
+   struct blob_reader br;
+   blob_reader_init(&br, r, rsize);
+   bool ok = blob_read_uint32(&br) == RG_AIR_KRECIPE_MAGIC;
+   rg_air_stage_in in = {.entry = blob_read_string(&br), .nconsts = blob_read_uint32(&br)};
+   in.consts = in.nconsts < 4096 ? blob_read_bytes(&br, in.nconsts * sizeof(rg_air_const)) : NULL;
+   const uint8_t *bk = blob_read_bytes(&br, BLAKE3_KEY_LEN);
+   const uint64_t size = blob_read_uint64(&br);
+   ok = ok && !br.overrun && in.entry && bk && (in.consts || !in.nconsts);
+   if (ok) {
+      char bhex[BLAKE3_HEX_LEN], bpath[700], why[300] = "";
+      _mesa_blake3_format(bhex, bk);
+      snprintf(bpath, sizeof(bpath), RG_AIR_RECIPES "/bc/%s.bc", bhex);
+      bc = rg_air_read_all(bpath, &got);
+      if (bc && got == size) {
+         in.bc = bc;
+         in.size = got;
+         rg_air_kernel *k = rg_air_kernel_create(dev, &in, why, sizeof(why));
+         if (k && !rg_air_kernel_is_sized(k)) {
+            const uint32_t one[3] = {1, 1, 1};
+            rg_compute_destroy(dev, rg_air_kernel_state(dev, k, one, 0, 0, NULL));
+         }
+         rg_air_kernel_destroy(k);
+      }
+   }
+   free(bc);
+   free(r);
+}
+
 static void *
 rg_warm_thread(void *arg)
 {
@@ -4637,6 +5078,8 @@ rg_warm_thread(void *arg)
             p->air_ir3++;
             pthread_mutex_unlock(&p->lock);
          }
+      } else if (t[0] == 'k') {
+         rg_warm_kernel(p->dev, t + 2);
       } else {
          bool ok = rg_warm_linked(p->dev, t + 2);
          pthread_mutex_lock(&p->lock);
@@ -4692,7 +5135,8 @@ nmb_air_warm(int threads)
       size_t nl = strlen(de->d_name);
       bool is_linked = nl > 5 && !strcmp(de->d_name + nl - 5, ".lrcp");
       bool is_air = nl > 4 && !strcmp(de->d_name + nl - 4, ".rcp");
-      if (!is_linked && !is_air)
+      bool is_kernel = nl > 5 && !strcmp(de->d_name + nl - 5, ".crcp");
+      if (!is_linked && !is_air && !is_kernel)
          continue;
       if (pool.n == cap) {
          cap *= 2;
@@ -4702,6 +5146,10 @@ nmb_air_warm(int threads)
          return 2;
       char path[700];
       snprintf(path, sizeof(path), RG_AIR_RECIPES "/%s", de->d_name);
+      if (is_kernel) {
+         snprintf(pool.names[pool.n++], sizeof(pool.names[0]), "k:%s", path);
+         continue;
+      }
       if (is_linked) {
          snprintf(pool.names[pool.n++], sizeof(pool.names[0]), "l:%s", path);
          linked++;
@@ -4722,8 +5170,9 @@ nmb_air_warm(int threads)
       uint32_t nslots = blob_read_uint32(&br);
       const rg_air_slot *slots = nslots < 4096 ? blob_read_bytes(&br, nslots * sizeof(rg_air_slot)) : NULL;
       uint32_t nlocs = blob_read_uint32(&br);
-      const uint32_t *locs = nlocs < 64 ? blob_read_bytes(&br, nlocs * sizeof(uint32_t)) : NULL;
-      ok = ok && (slots || !nslots) && (locs || !nlocs);
+      const uint32_t listed = nlocs & ~RG_AIR_OWN_ATTRS;
+      const uint32_t *locs = listed < 64 ? blob_read_bytes(&br, listed * sizeof(uint32_t)) : NULL;
+      ok = ok && (slots || !nslots) && (locs || !listed);
       rg_air_stage_in in[2];
       memset(in, 0, sizeof(in));
       uint8_t *bcs[2] = {NULL, NULL};
@@ -4747,7 +5196,17 @@ nmb_air_warm(int threads)
       }
       if (ok && !br.overrun) {
          char hex[BLAKE3_HEX_LEN], np[700], ap[700];
-         rg_air_hex(key, &in[0], &in[1], native, hex);
+         /* every native recipe as pipelines are made since 384 (rg_air_prepare), those from before too */
+         uint32_t any[31];
+         if (native) {
+            for (uint32_t i = 0; i < ARRAY_SIZE(any); i++)
+               any[i] = i;
+            locs = any;
+            nlocs = ARRAY_SIZE(any) | RG_AIR_OWN_ATTRS;
+         }
+         rg_air_hex(key, &in[0], &in[1], native, native, hex);
+         if (native)
+            sscanf(hex, "%16" SCNx64, &key); /* two recipes of the same functions are one build */
          snprintf(np, sizeof(np), "%s/%s.nir", cdir, hex);
          snprintf(ap, sizeof(ap), "%s/%s.air", cdir, hex);
          if (access(np, F_OK) == 0 && (!native || access(ap, F_OK) == 0)) {
@@ -4824,18 +5283,13 @@ nmb_air_warm(int threads)
    return 0;
 }
 
-int
-rg_air_render(rg_device *dev, uint64_t key, const rg_air_stage_in *vs, const rg_air_stage_in *fs,
-              const rg_air_slot *slots, uint32_t nslots, const uint32_t *locs, uint32_t nlocs, rg_shader **vs_out,
-              rg_shader **fs_out, rg_air_native *native)
+#define RG_AIR_NATIVE_SLOTS (2 * (15 + 16 + 16 + 16 + 8))
+/* the native layout's slots: every Metal index at its fixed gallium slot (rg_air_native) */
+static uint32_t
+rg_air_native_slots(rg_air_slot universal[RG_AIR_NATIVE_SLOTS])
 {
-   *vs_out = *fs_out = NULL;
-   if (!relish_note_c)
-      return -1;
-   /* the native layout's slots: every Metal index at its fixed gallium slot (rg_air_native) */
-   rg_air_slot universal[2 * (15 + 16 + 16 + 16 + 8)];
-   if (native) {
-      uint32_t k = 0;
+   uint32_t k = 0;
+   {
       for (uint32_t st = 0; st < 2; st++) {
          for (int nn = 0; nn < 15; nn++)
             universal[k++] = (rg_air_slot){st, RG_BIND_BUFFER, 1, 1 + nn, nn, -1, (int32_t)(st * 128 + 4 * nn)};
@@ -4848,8 +5302,112 @@ rg_air_render(rg_device *dev, uint64_t key, const rg_air_stage_in *vs, const rg_
          for (int nn = 0; nn < 8; nn++)
             universal[k++] = (rg_air_slot){st, RG_BIND_IMAGE, 0, nn, nn, -1, -1};
       }
+   }
+   return k;
+}
+
+/* 384: a render pipeline's shaders in the native layout made ready on the calling thread, without the driver lock: built,
+ * or read from the linked-NIR cache, so the pipeline's creation under the lock only wraps them (rg_air_render with the
+ * same key answers 1). 1: ready; -1: the AIR frontend refuses it (the reason is in the log once, as for every build).
+ * Several threads may call it, also for one pipeline: the second waits for the first. */
+int
+rg_air_prepare(rg_device *dev, uint64_t key, const rg_air_stage_in *vs, const rg_air_stage_in *fs, const uint32_t *locs,
+               uint32_t nlocs)
+{
+   if (!relish_note_c || !vs || !fs)
+      return -1;
+   const char *dir = rg_nir_cache_dir();
+   pthread_mutex_lock(&rg_air_lock);
+   struct rg_air_build *e = rg_air_entries;
+   while (e && e->key != key)
+      e = e->next_entry;
+   if (e) {
+      while (e->state == RG_AIR_PENDING)
+         pthread_cond_wait(&rg_air_done, &rg_air_lock);
+      const int state = e->state;
+      const bool again = state == RG_AIR_TAKEN && dir && e->cache;
+      pthread_mutex_unlock(&rg_air_lock);
+      if (again) {
+         /* wrapped before for another pipeline object of the same functions: read again here, not under the driver lock */
+         nir_shader *cv = NULL, *cf = NULL;
+         if (rg_nir_cache_load(dev, dir, e->hex, &cv, &cf)) {
+            pthread_mutex_lock(&rg_air_lock);
+            const bool put = e->state == RG_AIR_TAKEN;
+            if (put) {
+               e->out[0] = cv;
+               e->out[1] = cf;
+               e->state = RG_AIR_BUILT;
+            }
+            pthread_mutex_unlock(&rg_air_lock);
+            if (!put) {
+               ralloc_free(cv);
+               ralloc_free(cf);
+            }
+         }
+      }
+      /* (render.rs keeps every pipeline's shaders by this key, so a second one seldom comes here) */
+      return state == RG_AIR_FAILED ? -1 : 1;
+   }
+   e = calloc(1, sizeof(*e));
+   if (!e) {
+      pthread_mutex_unlock(&rg_air_lock);
+      return -1;
+   }
+   e->key = key;
+   e->dev = dev;
+   e->native = true;
+   e->cache = dir != NULL;
+   e->state = RG_AIR_PENDING;
+   e->next_entry = rg_air_entries;
+   rg_air_entries = e;
+   pthread_mutex_unlock(&rg_air_lock);
+
+   rg_air_hex(key, vs, fs, true, true, e->hex);
+   rg_air_recipe_store(key, vs, fs, NULL, 0, locs, nlocs, true);
+   nir_shader *cv = NULL, *cf = NULL;
+   if (dir && rg_air_meta_load(dir, e->hex, &e->meta) && rg_nir_cache_load(dev, dir, e->hex, &cv, &cf)) {
+      pthread_mutex_lock(&rg_air_lock);
+      e->out[0] = cv;
+      e->out[1] = cf;
+      e->state = RG_AIR_BUILT;
+      pthread_cond_broadcast(&rg_air_done);
+      pthread_mutex_unlock(&rg_air_lock);
+      return 1;
+   }
+   memset(&e->meta, 0, sizeof(e->meta));
+   const uint32_t listed = nlocs & ~RG_AIR_OWN_ATTRS;
+   e->slots = malloc(RG_AIR_NATIVE_SLOTS * sizeof(*e->slots));
+   e->locs = malloc((listed ? listed : 1) * sizeof(*locs));
+   if (!e->slots || !e->locs || !rg_air_copy_stage(&e->st[0], vs) || !rg_air_copy_stage(&e->st[1], fs)) {
+      pthread_mutex_lock(&rg_air_lock);
+      e->state = RG_AIR_FAILED;
+      pthread_cond_broadcast(&rg_air_done);
+      pthread_mutex_unlock(&rg_air_lock);
+      return -1;
+   }
+   e->nslots = rg_air_native_slots(e->slots);
+   if (listed)
+      memcpy(e->locs, locs, listed * sizeof(*locs));
+   e->nlocs = nlocs;
+   rg_air_build_run(e);
+   pthread_mutex_lock(&rg_air_lock);
+   const int state = e->state;
+   pthread_mutex_unlock(&rg_air_lock);
+   return state == RG_AIR_FAILED ? -1 : 1;
+}
+
+int
+rg_air_render(rg_device *dev, uint64_t key, const rg_air_stage_in *vs, const rg_air_stage_in *fs,
+              const rg_air_slot *slots, uint32_t nslots, const uint32_t *locs, uint32_t nlocs, rg_shader **vs_out,
+              rg_shader **fs_out, rg_air_native *native)
+{
+   *vs_out = *fs_out = NULL;
+   if (!relish_note_c)
+      return -1;
+   rg_air_slot universal[RG_AIR_NATIVE_SLOTS];
+   if (native) {
+      nslots = rg_air_native_slots(universal);
       slots = universal;
-      nslots = k;
    }
    pthread_mutex_lock(&rg_air_lock);
    struct rg_air_build *e = rg_air_entries;
@@ -4900,7 +5458,7 @@ rg_air_render(rg_device *dev, uint64_t key, const rg_air_stage_in *vs, const rg_
    e->key = key;
    e->dev = dev;
    e->native = native != NULL;
-   rg_air_hex(key, vs, fs, native != NULL, e->hex);
+   rg_air_hex(key, vs, fs, native != NULL, native && (nlocs & RG_AIR_OWN_ATTRS), e->hex);
    rg_air_recipe_store(key, vs, fs, slots, nslots, locs, nlocs, native != NULL);
    const char *dir = rg_nir_cache_dir();
    e->cache = dir != NULL;
@@ -4920,7 +5478,8 @@ rg_air_render(rg_device *dev, uint64_t key, const rg_air_stage_in *vs, const rg_
    } else {
       e->state = RG_AIR_PENDING;
       e->slots = malloc((nslots ? nslots : 1) * sizeof(*slots));
-      e->locs = malloc((nlocs ? nlocs : 1) * sizeof(*locs));
+      const uint32_t listed = nlocs & ~RG_AIR_OWN_ATTRS;
+      e->locs = malloc((listed ? listed : 1) * sizeof(*locs));
       struct rg_air_job *j = calloc(1, sizeof(*j));
       if (!e->slots || !e->locs || !j || !rg_air_copy_stage(&e->st[0], vs) || !rg_air_copy_stage(&e->st[1], fs)) {
          free(j);
@@ -4928,7 +5487,8 @@ rg_air_render(rg_device *dev, uint64_t key, const rg_air_stage_in *vs, const rg_
          ret = -1;
       } else {
          memcpy(e->slots, slots, nslots * sizeof(*slots));
-         memcpy(e->locs, locs, nlocs * sizeof(*locs));
+         if (listed)
+            memcpy(e->locs, locs, listed * sizeof(*locs));
          e->nslots = nslots;
          e->nlocs = nlocs;
          j->build = e;
@@ -4949,4 +5509,586 @@ rg_air_render(rg_device *dev, uint64_t key, const rg_air_stage_in *vs, const rg_
    rg_air_entries = e;
    pthread_mutex_unlock(&rg_air_lock);
    return ret;
+}
+
+/* ---- compute from AIR (391) ---- */
+
+struct rg_air_kernel {
+   nir_shader *nir;
+   rg_air_cs_info info;
+   struct air_sampler_state inl[RG_AIR_CS_SMP];
+   uint32_t tg_base; /* where the threadgroup argument starts in threadgroup memory */
+   char *entry;
+};
+#define RG_AIR_KERNEL_MAGIC 0x33434152u /* "RAC3" */
+
+static int
+rg_cs_slot(uint8_t *list, uint32_t *n, uint32_t max, unsigned metal)
+{
+   for (uint32_t i = 0; i < *n; i++)
+      if (list[i] == metal)
+         return (int)i;
+   if (*n >= max || metal > 0xfe)
+      return -1;
+   list[*n] = (uint8_t)metal;
+   return (int)(*n)++;
+}
+
+static nir_def *
+rg_cs_push(nir_builder *b, unsigned comps, unsigned offset)
+{
+   return nir_load_ubo(b, comps, 32, nir_imm_int(b, 0), nir_imm_int(b, offset), .align_mul = 16,
+                       .align_offset = offset % 16, .range_base = 0, .range = sizeof(rg_air_cs_push));
+}
+
+/* the grid as Metal has it, from the push block: the hardware counts each part of a dispatch from 0 */
+static bool
+rg_cs_sysvals(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   b->cursor = nir_before_instr(&in->instr);
+   nir_def *d;
+   switch (in->intrinsic) {
+   case nir_intrinsic_load_global_invocation_id: {
+      nir_def *group = nir_iadd(b, nir_load_workgroup_id(b), rg_cs_push(b, 3, offsetof(rg_air_cs_push, base)));
+      d = nir_iadd(b, nir_imul(b, group, rg_cs_push(b, 3, offsetof(rg_air_cs_push, size))), nir_load_local_invocation_id(b));
+      break;
+   }
+   case nir_intrinsic_load_workgroup_id:
+      d = nir_iadd(b, nir_load_workgroup_id(b), rg_cs_push(b, 3, offsetof(rg_air_cs_push, base)));
+      break;
+   case nir_intrinsic_load_num_workgroups:
+      d = rg_cs_push(b, 3, offsetof(rg_air_cs_push, groups));
+      break;
+   case nir_intrinsic_load_global_size:
+      d = rg_cs_push(b, 3, offsetof(rg_air_cs_push, threads));
+      break;
+   case nir_intrinsic_load_base_workgroup_id: /* (the frontend's [[dispatch_threads_per_threadgroup]]) */
+      d = rg_cs_push(b, 3, offsetof(rg_air_cs_push, size));
+      break;
+   default:
+      return false;
+   }
+   if (d->bit_size != in->def.bit_size)
+      d = nir_u2uN(b, d, in->def.bit_size);
+   nir_def_replace(&in->def, d);
+   return true;
+}
+
+/* the kernel's Metal resources to gallium slots, handed out as they are met; false: *why */
+static bool
+rg_cs_remap(nir_shader *nir, const struct air_shader_info *info, rg_air_kernel *k, char *why, size_t whylen)
+{
+   rg_air_cs_info *ci = &k->info;
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_create(impl);
+   /* the kernel's own samplers: numbered after the pipeline's, one slot for equal ones */
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr_safe (instr, block) {
+         if (instr->type == nir_instr_type_tex) {
+            nir_tex_instr *t = nir_instr_as_tex(instr);
+            for (unsigned i = 0; i < t->num_srcs; i++) {
+               nir_tex_src_type ty = t->src[i].src_type;
+               if (ty == nir_tex_src_texture_offset || ty == nir_tex_src_sampler_offset || ty == nir_tex_src_texture_handle ||
+                   ty == nir_tex_src_sampler_handle || ty == nir_tex_src_texture_deref || ty == nir_tex_src_sampler_deref) {
+                  snprintf(why, whylen, "a texture or sampler indexed dynamically");
+                  return false;
+               }
+            }
+            const struct air_resource *own = NULL;
+            bool nulltex = false;
+            for (unsigned i = 0; i < info->num_resources; i++) {
+               const struct air_resource *r = &info->resources[i];
+               if (r->kind == AIR_RESOURCE_TEXTURE && r->index == t->texture_index)
+                  nulltex |= r->null_texture;
+               if (r->kind == AIR_RESOURCE_SAMPLER && r->index == t->sampler_index && r->inline_sampler)
+                  own = r;
+            }
+            if (nulltex) {
+               b.cursor = nir_before_instr(instr);
+               nir_def_replace(&t->def, nir_imm_zero(&b, t->def.num_components, t->def.bit_size));
+               continue;
+            }
+            const bool samples = nir_tex_instr_need_sampler(t);
+            int tx = rg_cs_slot(ci->tex, &ci->ntex, RG_AIR_CS_TEX, t->texture_index), sm = 0;
+            if (samples && own) {
+               sm = -1;
+               for (uint32_t i = 0; i < ci->nsmp && sm < 0; i++)
+                  if (ci->smp[i] == 0xff && !memcmp(&k->inl[i], &own->sampler, sizeof(own->sampler)))
+                     sm = (int)i;
+               if (sm < 0 && ci->nsmp < RG_AIR_CS_SMP) {
+                  sm = (int)ci->nsmp++;
+                  ci->smp[sm] = 0xff;
+                  k->inl[sm] = own->sampler;
+               }
+            } else if (samples) {
+               sm = rg_cs_slot(ci->smp, &ci->nsmp, RG_AIR_CS_SMP, t->sampler_index);
+            }
+            if (tx < 0 || sm < 0) {
+               snprintf(why, whylen, "more than %u textures or %u samplers", RG_AIR_CS_TEX, RG_AIR_CS_SMP);
+               return false;
+            }
+            t->texture_index = tx;
+            t->sampler_index = sm;
+            continue;
+         }
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+         int src = 0, osrc = -1;
+         enum { CB, SB, IMG } kind;
+         switch (in->intrinsic) {
+         case nir_intrinsic_load_ubo:
+            osrc = 1;
+            FALLTHROUGH;
+         case nir_intrinsic_get_ubo_size:
+            kind = CB;
+            break;
+         case nir_intrinsic_load_ssbo:
+         case nir_intrinsic_ssbo_atomic:
+         case nir_intrinsic_ssbo_atomic_swap:
+            osrc = 1;
+            FALLTHROUGH;
+         case nir_intrinsic_get_ssbo_size:
+            kind = SB;
+            break;
+         case nir_intrinsic_store_ssbo:
+            src = 1, osrc = 2, kind = SB;
+            break;
+         case nir_intrinsic_image_load:
+         case nir_intrinsic_image_store:
+         case nir_intrinsic_image_atomic:
+         case nir_intrinsic_image_atomic_swap:
+         case nir_intrinsic_image_size:
+         case nir_intrinsic_image_samples:
+            kind = IMG;
+            break;
+         default: {
+            const char *n = nir_intrinsic_infos[in->intrinsic].name;
+            if (strstr(n, "global") && (strstr(n, "load_global") || strstr(n, "store_global") || strstr(n, "atomic")) &&
+                !strstr(n, "invocation") && !strstr(n, "size")) {
+               snprintf(why, whylen, "a device address (%s)", n);
+               return false;
+            }
+            if (strstr(n, "image_deref") || strstr(n, "bindless") || strstr(n, "image_levels")) {
+               snprintf(why, whylen, "%s", n);
+               return false;
+            }
+            continue;
+         }
+         }
+         if (!nir_src_is_const(in->src[src])) {
+            snprintf(why, whylen, "%s with a dynamic index", nir_intrinsic_infos[in->intrinsic].name);
+            return false;
+         }
+         const unsigned metal = nir_src_as_uint(in->src[src]);
+         const int slot = kind == CB   ? rg_cs_slot(ci->cb, &ci->ncb, RG_AIR_CS_CB, metal)
+                          : kind == SB ? rg_cs_slot(ci->sb, &ci->nsb, RG_AIR_CS_SB, metal)
+                                       : rg_cs_slot(ci->img, &ci->nimg, RG_AIR_CS_IMG, metal);
+         if (slot < 0) {
+            snprintf(why, whylen, "too many %s", kind == CB ? "constant buffers" : kind == SB ? "device buffers" : "images");
+            return false;
+         }
+         b.cursor = nir_before_instr(instr);
+         nir_src_rewrite(&in->src[src], nir_imm_int(&b, kind == CB ? slot + 1 : slot));
+         if (osrc < 0)
+            continue;
+         nir_def *res = rg_cs_push(&b, 1, kind == CB ? offsetof(rg_air_cs_push, cb_offset) + 4 * slot
+                                                     : offsetof(rg_air_cs_push, sb_offset) + 4 * slot);
+         nir_src_rewrite(&in->src[osrc], nir_iadd(&b, in->src[osrc].ssa, res));
+         if (nir_intrinsic_has_align_mul(in)) {
+            uint32_t al = MIN2(nir_combined_align(nir_intrinsic_align_mul(in), nir_intrinsic_align_offset(in)), 4);
+            nir_intrinsic_set_align(in, al, 0);
+         }
+         if (nir_intrinsic_has_range_base(in)) {
+            nir_intrinsic_set_range_base(in, 0);
+            nir_intrinsic_set_range(in, ~0u);
+         }
+      }
+   }
+   nir->info.num_ubos = ci->ncb + 1;
+   nir->info.num_ssbos = ci->nsb;
+   nir->info.num_images = ci->nimg;
+   nir->info.num_textures = ci->ntex;
+   (void)nir_progress(true, impl, nir_metadata_control_flow);
+   return true;
+}
+
+static void
+rg_cs_gather(nir_shader *nir, bool *barrier, bool *simd)
+{
+   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+   BITSET_ZERO(nir->info.textures_used);
+   BITSET_ZERO(nir->info.textures_used_by_txf);
+   BITSET_ZERO(nir->info.samplers_used);
+   nir_foreach_function_impl (impl, nir)
+      nir_foreach_block (block, impl)
+         nir_foreach_instr (instr, block) {
+            if (instr->type == nir_instr_type_tex) {
+               nir_tex_instr *t = nir_instr_as_tex(instr);
+               BITSET_SET(nir->info.textures_used, t->texture_index);
+               if (t->op == nir_texop_txf || t->op == nir_texop_txf_ms)
+                  BITSET_SET(nir->info.textures_used_by_txf, t->texture_index);
+               if (nir_tex_instr_need_sampler(t))
+                  BITSET_SET(nir->info.samplers_used, t->sampler_index);
+            } else if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+               const char *n = nir_intrinsic_infos[in->intrinsic].name;
+               if (in->intrinsic == nir_intrinsic_barrier && nir_intrinsic_execution_scope(in) == SCOPE_WORKGROUP)
+                  *barrier = true;
+               *simd |= strstr(n, "subgroup") || strstr(n, "shuffle") || strstr(n, "ballot") || strstr(n, "vote") ||
+                        !strcmp(n, "read_invocation") || !strcmp(n, "reduce") || strstr(n, "_scan") ||
+                        !strcmp(n, "elect") || !strcmp(n, "read_first_invocation") ||
+                        (in->intrinsic == nir_intrinsic_barrier && nir_intrinsic_execution_scope(in) == SCOPE_SUBGROUP);
+            }
+         }
+}
+
+static void
+rg_air_kernel_hex(const rg_air_stage_in *in, char hex[BLAKE3_HEX_LEN])
+{
+   blake3_hasher h;
+   _mesa_blake3_init(&h);
+   _mesa_blake3_update(&h, "airc3", 5);
+   _mesa_blake3_update(&h, RELISH_NIR_CACHE_ID, strlen(RELISH_NIR_CACHE_ID));
+   _mesa_blake3_update(&h, &in->size, sizeof(in->size));
+   _mesa_blake3_update(&h, in->bc, in->size);
+   _mesa_blake3_update(&h, in->entry, strlen(in->entry) + 1);
+   for (uint32_t c = 0; c < in->nconsts; c++) {
+      _mesa_blake3_update(&h, &in->consts[c].index, sizeof(in->consts[c].index));
+      _mesa_blake3_update(&h, &in->consts[c].bits, sizeof(in->consts[c].bits));
+   }
+   unsigned char k[BLAKE3_KEY_LEN];
+   _mesa_blake3_final(&h, k);
+   _mesa_blake3_format(hex, k);
+}
+
+static bool
+rg_air_kernel_load(rg_device *dev, const char *path, rg_air_kernel *k)
+{
+   size_t size = 0;
+   uint8_t *d = rg_air_read_all(path, &size);
+   const size_t head = 8 + sizeof(k->info) + sizeof(k->inl) + 4;
+   uint32_t m[2] = {0, 0};
+   bool ok = false;
+   if (d && size > head) {
+      memcpy(m, d, 8);
+      if (m[0] == RG_AIR_KERNEL_MAGIC && m[1] == size) {
+         memcpy(&k->info, d + 8, sizeof(k->info));
+         memcpy(k->inl, d + 8 + sizeof(k->info), sizeof(k->inl));
+         memcpy(&k->tg_base, d + head - 4, 4);
+         struct blob_reader r;
+         blob_reader_init(&r, d + head, size - head);
+         k->nir = nir_deserialize(NULL, dev->screen->nir_options[MESA_SHADER_COMPUTE], &r);
+         ok = k->nir && !r.overrun;
+         if (!ok) {
+            ralloc_free(k->nir);
+            k->nir = NULL;
+            memset(&k->info, 0, sizeof(k->info));
+            memset(k->inl, 0, sizeof(k->inl));
+         }
+      }
+   }
+   free(d);
+   return ok;
+}
+
+static void
+rg_air_kernel_save(const char *path, const rg_air_kernel *k)
+{
+   struct blob b;
+   blob_init(&b);
+   blob_write_bytes(&b, &(uint32_t[2]){RG_AIR_KERNEL_MAGIC, 0}, 8);
+   blob_write_bytes(&b, &k->info, sizeof(k->info));
+   blob_write_bytes(&b, k->inl, sizeof(k->inl));
+   blob_write_bytes(&b, &k->tg_base, 4);
+   nir_serialize(&b, k->nir, false);
+   if (!b.out_of_memory) {
+      const uint32_t size = (uint32_t)b.size;
+      memcpy(b.data + 4, &size, 4);
+      rg_air_write_file(path, b.data, b.size, NULL, 0);
+   }
+   blob_finish(&b);
+}
+
+static bool
+rg_air_kernel_build(rg_device *dev, const rg_air_stage_in *in, rg_air_kernel *k, void *mem, char *why, size_t whylen)
+{
+   struct pipe_screen *screen = dev->screen;
+   const uint8_t *bc = in->bc;
+   size_t size = in->size;
+   if (size >= 20 && bc[0] == 0xde && bc[1] == 0xc0 && bc[2] == 0x17 && bc[3] == 0x0b) {
+      uint32_t off, len;
+      memcpy(&off, bc + 8, 4);
+      memcpy(&len, bc + 12, 4);
+      if ((uint64_t)off + len > size) {
+         snprintf(why, whylen, "bitcode wrapper points past the module");
+         return false;
+      }
+      bc += off;
+      size = len;
+   }
+   struct air_constant_value *fc = rzalloc_array(mem, struct air_constant_value, MAX2(in->nconsts, 1));
+   unsigned nfc = 0;
+   for (uint32_t i = 0; i < in->nconsts; i++) {
+      if (in->consts[i].index & RG_AIR_CONST_HI)
+         continue;
+      fc[nfc].index = in->consts[i].index;
+      for (uint32_t h = 0; h < in->nconsts; h++)
+         rg_air_const_take(&fc[nfc], &in->consts[h]);
+      nfc++;
+   }
+   const struct air_to_nir_options options = {.constants = fc, .num_constants = nfc, .constants_as_supplied = true};
+   struct air_shader_info info;
+   const char *err = NULL;
+   nir_shader *nir = air_to_nir(mem, bc, size, in->entry, &options, screen->nir_options[MESA_SHADER_COMPUTE], &info, &err);
+   if (!nir || nir->info.stage != MESA_SHADER_COMPUTE) {
+      snprintf(why, whylen, "%s", !nir ? (err ? err : "refused") : "not a kernel");
+      return false;
+   }
+   nir->info.name = ralloc_asprintf(nir, "air:%s", in->entry);
+   for (int late = 0; late < 2; late++) {
+      bool scratch = false;
+      NIR_PASS(scratch, nir, nir_lower_scratch_to_var);
+      if (scratch) {
+         NIR_PASS(_, nir, nir_split_var_copies);
+         NIR_PASS(_, nir, nir_lower_var_copies);
+      }
+      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+      for (int pass = 0; pass < 12; pass++) {
+         bool progress = false;
+         NIR_PASS(progress, nir, nir_opt_copy_prop);
+         NIR_PASS(progress, nir, nir_opt_constant_folding);
+         NIR_PASS(progress, nir, nir_opt_dead_cf);
+         NIR_PASS(progress, nir, nir_opt_dce);
+         if (!progress)
+            break;
+      }
+      if (late)
+         break;
+      nir_foreach_function_impl (impl, nir)
+         nir_foreach_block (block, impl)
+            nir_foreach_instr (instr, block)
+               if (instr->type == nir_instr_type_intrinsic &&
+                   nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_printf_buffer_size) {
+                  snprintf(why, whylen, "calls a visible function that is not linked");
+                  return false;
+               }
+      unsigned pixel = 0;
+      NIR_PASS(_, nir, rg_air_pixel_coords, &info, &pixel);
+      if (!rg_cs_remap(nir, &info, k, why, whylen))
+         return false;
+      NIR_PASS(_, nir, nir_lower_system_values);
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, rg_cs_sysvals, nir_metadata_control_flow, NULL);
+   }
+   {
+      const nir_lower_mem_access_bit_sizes_options narrow = {.callback = air_loads_32,
+                                                             .modes = nir_var_mem_ssbo | nir_var_mem_ubo};
+      NIR_PASS(_, nir, nir_lower_mem_access_bit_sizes, &narrow);
+   }
+   const unsigned ubos = nir->info.num_ubos, ssbos = nir->info.num_ssbos, imgs = nir->info.num_images;
+   bool barrier = false, simd = false;
+   rg_cs_gather(nir, &barrier, &simd);
+   nir->info.num_ubos = ubos;
+   nir->info.num_ssbos = ssbos;
+   nir->info.num_images = imgs;
+   k->tg_base = info.has_threadgroup_arg ? info.threadgroup_arg_base : 0;
+   if (info.has_threadgroup_arg)
+      for (unsigned i = 0; i < info.num_resources; i++)
+         if (info.resources[i].kind == AIR_RESOURCE_THREADGROUP_BUFFER)
+            k->info.tg_arg = info.resources[i].index + 1;
+   k->info.ib_stride = info.imageblock_stride;
+   k->info.sized = barrier || info.imageblock_stride != 0 || nir->info.shared_size != 0 || k->info.tg_arg != 0;
+   k->info.simd = simd;
+   ralloc_steal(NULL, nir);
+   k->nir = nir;
+   return true;
+}
+
+/* a kernel's recipe for relish-air-warm, beside the render pipelines' (.crcp) */
+static void
+rg_air_kernel_recipe(const rg_air_stage_in *in)
+{
+   if (rg_warming || !rg_recipes_on())
+      return;
+   char path[700], bhex[BLAKE3_HEX_LEN];
+   unsigned char bk[BLAKE3_KEY_LEN];
+   _mesa_blake3_compute(in->bc, in->size, bk);
+   _mesa_blake3_format(bhex, bk);
+   snprintf(path, sizeof(path), RG_AIR_RECIPES "/bc/%s.bc", bhex);
+   if (access(path, F_OK) != 0)
+      rg_air_write_file(path, in->bc, in->size, NULL, 0);
+   struct blob b;
+   blob_init(&b);
+   blob_write_uint32(&b, RG_AIR_KRECIPE_MAGIC);
+   blob_write_string(&b, in->entry);
+   blob_write_uint32(&b, in->nconsts);
+   blob_write_bytes(&b, in->consts, in->nconsts * sizeof(*in->consts));
+   blob_write_bytes(&b, bk, sizeof(bk));
+   blob_write_uint64(&b, in->size);
+   if (!b.out_of_memory) {
+      unsigned char rk[BLAKE3_KEY_LEN];
+      char rhex[BLAKE3_HEX_LEN];
+      _mesa_blake3_compute(b.data, b.size, rk);
+      _mesa_blake3_format(rhex, rk);
+      snprintf(path, sizeof(path), RG_AIR_RECIPES "/%s.crcp", rhex);
+      if (access(path, F_OK) != 0)
+         rg_air_write_file(path, b.data, b.size, NULL, 0);
+   }
+   blob_finish(&b);
+}
+
+rg_air_kernel *
+rg_air_kernel_create(rg_device *dev, const rg_air_stage_in *in, char *why, size_t whylen)
+{
+   if (rg_air_skipped(in->entry)) {
+      snprintf(why, whylen, "in /var/local/relish-nmb-air-skip");
+      return NULL;
+   }
+   rg_air_kernel *k = calloc(1, sizeof(*k));
+   if (!k)
+      return NULL;
+   k->entry = strdup(in->entry);
+   char hex[BLAKE3_HEX_LEN], path[640];
+   rg_air_kernel_hex(in, hex);
+   const char *dir = rg_nir_cache_dir();
+   if (dir)
+      snprintf(path, sizeof(path), "%s/%s.cs", dir, hex);
+   rg_air_kernel_recipe(in);
+   if (dir && rg_air_kernel_load(dev, path, k))
+      return k;
+   void *mem = ralloc_context(NULL);
+   const bool ok = rg_air_kernel_build(dev, in, k, mem, why, whylen);
+   ralloc_free(mem);
+   if (!ok) {
+      rg_air_kernel_destroy(k);
+      return NULL;
+   }
+   if (dir)
+      rg_air_kernel_save(path, k);
+   return k;
+}
+
+void
+rg_air_kernel_destroy(rg_air_kernel *k)
+{
+   if (!k)
+      return;
+   ralloc_free(k->nir);
+   free(k->entry);
+   free(k);
+}
+
+bool
+rg_air_kernel_is_sized(const rg_air_kernel *k)
+{
+   return k->info.sized != 0;
+}
+
+void
+rg_air_kernel_info(rg_device *dev, const rg_air_kernel *k, rg_air_cs_info *out)
+{
+   *out = k->info;
+   for (uint32_t i = 0; i < k->info.nsmp; i++)
+      out->fixed[i] = k->info.smp[i] == 0xff ? rg_air_make_sampler(dev, &k->inl[i]) : NULL;
+}
+
+/* Metal encodes what a kernel writes to an sRGB texture, and decodes what it reads; the hardware's image access does not */
+static bool
+rg_cs_srgb(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   const uint32_t mask = *(const uint32_t *)data;
+   if (in->intrinsic != nir_intrinsic_image_store && in->intrinsic != nir_intrinsic_image_load)
+      return false;
+   if (!nir_src_is_const(in->src[0]) || !(mask & (1u << nir_src_as_uint(in->src[0]))))
+      return false;
+   const bool store = in->intrinsic == nir_intrinsic_image_store;
+   b->cursor = store ? nir_before_instr(&in->instr) : nir_after_instr(&in->instr);
+   nir_def *v = store ? in->src[3].ssa : &in->def;
+   const unsigned bits = v->bit_size;
+   nir_def *f = nir_f2f32(b, v);
+   nir_def *rgb = store ? nir_format_linear_to_srgb(b, nir_trim_vector(b, f, 3)) : nir_format_srgb_to_linear(b, nir_trim_vector(b, f, 3));
+   nir_def *o = nir_f2fN(b, nir_vec4(b, nir_channel(b, rgb, 0), nir_channel(b, rgb, 1), nir_channel(b, rgb, 2), nir_channel(b, f, 3)), bits);
+   if (store)
+      nir_src_rewrite(&in->src[3], o);
+   else
+      nir_def_rewrite_uses_after(v, o);
+   return true;
+}
+
+/* 392: an imageblock's size, place in threadgroup memory and covered part (nir_air.h: imageblock_stride) */
+static bool
+rg_cs_imageblock(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   const uint32_t *v = data;
+   if (in->intrinsic == nir_intrinsic_load_ray_launch_id)
+      v += 3;
+   else if (in->intrinsic != nir_intrinsic_load_ray_launch_size)
+      return false;
+   b->cursor = nir_before_instr(&in->instr);
+   nir_def_replace(&in->def, nir_imm_ivec3(b, v[0], v[1], v[2]));
+   return true;
+}
+
+rg_compute *
+rg_air_kernel_state(rg_device *dev, const rg_air_kernel *k, const uint32_t size[3], uint32_t tg_len, uint32_t srgb,
+                    const uint32_t ib[4])
+{
+   nir_shader *nir = nir_shader_clone(NULL, k->nir);
+   if (k->info.sized) {
+      nir->info.workgroup_size_variable = false;
+      for (int i = 0; i < 3; i++)
+         nir->info.workgroup_size[i] = MAX2(size[i], 1);
+   }
+   if (k->info.tg_arg)
+      nir->info.shared_size = k->tg_base + tg_len;
+   if (k->info.ib_stride) {
+      uint32_t v[6] = {ib[0], ib[1], ALIGN_POT(nir->info.shared_size, 16), ib[2], ib[3], 0};
+      const uint64_t end = v[2] + (uint64_t)ib[0] * ib[1] * k->info.ib_stride;
+      if (end > 32768) { /* all the threadgroup memory there is */
+         ralloc_free(nir);
+         return NULL;
+      }
+      nir->info.shared_size = (uint32_t)end;
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, rg_cs_imageblock, nir_metadata_control_flow, v);
+      /* (a block as large as the group: one round of the copying loops) */
+      nir->info.workgroup_size_variable = false;
+   }
+   if (k->info.simd)
+      nir->info.max_subgroup_size = 64; /* patches/mesa/0046 */
+   if (srgb)
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, rg_cs_srgb, nir_metadata_control_flow, &srgb);
+   const nir_lower_compute_system_values_options csv = {.lower_local_invocation_index = true};
+   NIR_PASS(_, nir, nir_lower_compute_system_values, &csv);
+   dev->screen->finalize_nir(dev->screen, nir, true);
+   NIR_PASS(_, nir, nir_lower_compute_system_values, &csv);
+   NIR_PASS(_, nir, nir_lower_undef_to_zero, NULL);
+   rg_compute *cs = rg_compute_from_nir(dev, nir, k->entry);
+   if (cs && !k->info.sized)
+      memset(cs->block, 0, sizeof(cs->block));
+   return cs;
+}
+
+bool
+rg_texture_is_srgb(rg_texture *tex)
+{
+   return tex && util_format_is_srgb(tex->is_view ? tex->view_format : tex->res->format);
+}
+
+void
+rg_set_image_view(rg_device *dev, uint32_t index, rg_texture *tex)
+{
+   struct pipe_image_view iv = {0};
+   if (tex) {
+      iv.resource = tex->res;
+      iv.format = util_format_linear(tex->is_view ? tex->view_format : tex->res->format);
+      iv.access = iv.shader_access = PIPE_IMAGE_ACCESS_READ_WRITE;
+      iv.u.tex.level = tex->is_view ? tex->first_level : 0;
+      const bool slices = tex->is_view && tex->res->target != PIPE_TEXTURE_3D;
+      iv.u.tex.first_layer = slices ? tex->first_layer : 0;
+      iv.u.tex.last_layer = tex->res->target == PIPE_TEXTURE_3D ? u_minify(tex->res->depth0, iv.u.tex.level) - 1
+                            : slices                            ? tex->last_layer
+                                                                : tex->res->array_size - 1;
+   }
+   FOREACH_STAGE (dev, st, si)
+      dev->ctx->set_shader_images(dev->ctx, st, index, 1, 0, &iv);
 }

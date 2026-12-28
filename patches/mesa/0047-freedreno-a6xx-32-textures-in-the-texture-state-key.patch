@@ -1,0 +1,58 @@
+relish-gpu: a stage has room for PIPE_MAX_SAMPLERS (32) textures (fd_texture_stateobj, the hardware's TSIZE), but the key that
+finds an existing texture state had 16 places: the 17th texture was written over the first sampler's place and then lost
+under it, so a draw that differed in its 17th or 18th texture alone took the earlier draw's state, with the old texture.
+Gallium's cap (16) keeps OpenGL below that; relish-metal is not bound by it. The camera's photo fusion reads up to 18.
+The walks over all states when a view or a buffer goes away stop at the textures in use.
+X-Relish-Cache-Id: same
+
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_texture.h
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_texture.h
+@@ -90,8 +90,8 @@
+  */
+ 
+ struct fd6_texture_key {
+-   uint16_t view_seqno[16];
+-   uint16_t samp_seqno[16];
++   uint16_t view_seqno[PIPE_MAX_SAMPLERS];
++   uint16_t samp_seqno[PIPE_MAX_SAMPLERS];
+    uint8_t type;
+ };
+ 
+@@ -103,7 +103,8 @@
+     * we know what to invalidate when a rsc is rebound when the
+     * underlying bo changes.  (For example, demotion from UBWC.)
+     */
+-   uint16_t view_rsc_seqno[16];
++   uint16_t view_rsc_seqno[PIPE_MAX_SAMPLERS];
++   uint8_t num_views; /* relish-gpu (0047): how many of them (and of the key's views) are in use */
+    bool invalidate;
+ };
+ 
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_texture.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_texture.cc
+@@ -448,7 +448,7 @@
+    hash_table_foreach (fd6_ctx->tex_cache, entry) {
+       struct fd6_texture_state *state = (struct fd6_texture_state *)entry->data;
+ 
+-      for (unsigned i = 0; i < ARRAY_SIZE(state->key.view_seqno); i++) {
++      for (unsigned i = 0; i < state->num_views; i++) {
+          if (view->seqno == state->key.view_seqno[i]) {
+             remove_tex_entry(fd6_ctx, entry);
+             break;
+@@ -880,6 +880,7 @@
+    }
+ 
+    state->key = key;
++   state->num_views = tex->num_textures;
+    state->stateobj = build_texture_state(ctx, type, tex);
+ 
+    /* NOTE: uses copy of key in state obj, because pointer passed by caller
+@@ -916,7 +917,7 @@
+ 
+       STATIC_ASSERT(ARRAY_SIZE(state->view_rsc_seqno) == ARRAY_SIZE(state->key.view_seqno));
+ 
+-      for (unsigned i = 0; i < ARRAY_SIZE(state->view_rsc_seqno); i++) {
++      for (unsigned i = 0; i < state->num_views; i++) {
+          if (rsc->seqno == state->view_rsc_seqno[i]) {
+             struct fd6_texture_state *tex =
+                   (struct fd6_texture_state *)entry->data;

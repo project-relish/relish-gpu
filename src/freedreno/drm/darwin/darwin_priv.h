@@ -36,6 +36,7 @@ struct darwin_device {
    simple_mtx_t zombie_lock;
    struct darwin_zombie *zombies;
    unsigned nr_zombies, max_zombies;
+   int um;                     /* 396: buffers from system memory: 1 first (the kernel's GPU pool when that fails), 0 when the pool is full */
    uint64_t zombie_count, zombie_bytes;   /* stats: frees deferred */
 };
 
@@ -60,6 +61,8 @@ struct darwin_bo {
    struct fd_bo base;
    uint64_t kernel_handle;
    uint32_t map_token;       /* clientMemoryForType token while CPU-mapped, else 0 */
+   uint32_t um_bytes;        /* 396: pages this backend took from the system for it (um_bo_new), mapped at um_address; 0: none */
+   uintptr_t um_address;
    bool user_memory;         /* the caller's own pages (BoImport): bo->map is their address, never unmapped here */
 };
 FD_DEFINE_CAST(fd_bo, darwin_bo);

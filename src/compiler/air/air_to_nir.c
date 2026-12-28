@@ -326,6 +326,9 @@ slot_cell(struct air_ctx *c, unsigned s, uint64_t off, const struct air_type *wa
    for (unsigned depth = 0; depth < 32; depth++) {
       if (t && t == want && off == 0)
          return cell;
+      /* (relish 393b) a handle read or written as the 64-bit number the compiler copies it as */
+      if (t && off == 0 && t->kind == AIR_TYPE_POINTER && want && want->kind == AIR_TYPE_INT && want->bits == 64)
+         return cell;
       if (!t)
          return NULL;
 
@@ -403,6 +406,56 @@ air_val_ptr_select(struct air_ctx *c, nir_def *cond,
    v->elems[0] = a;
    v->elems[1] = b;
    return v;
+}
+
+/* (relish 393) A pointer loaded at an offset known only at run time: from an array of textures the kernel was given, or from
+ * a local that such an array was put in. It is a choice between all the pointers there. NULL without an error: not that. */
+static struct air_val *
+load_handle(struct air_ctx *c, const struct air_ptr *p, const struct air_type *type)
+{
+   nir_def *off = p->offset ? nir_u2u32(&c->b, p->offset) : nir_imm_int(&c->b, 0);
+   const bool known = nir_src_is_const(nir_src_for_ssa(off));
+   const struct air_handles *h = p->class == AIR_PTR_HANDLES ? &c->handles[p->binding] : NULL;
+   const uint64_t size = h ? 8 * h->count : air_type_alloc_size(c->m, c->slots[p->binding].type);
+   if (size > 8 * AIR_MAX_CHOICE)
+      return NULL;
+   struct air_val *res = NULL;
+   for (uint64_t at = 0; at < size; at += 8) {
+      if (known && nir_src_as_uint(nir_src_for_ssa(off)) != at)
+         continue;
+      struct air_val *one = NULL;
+      if (h) {
+         one = air_val_ptr(c, (struct air_ptr) { .class = h->class, .binding = h->base + at / 8, .is_image = h->is_image });
+      } else {
+         struct air_val **cell = slot_cell(c, p->binding, at, type);
+         one = cell ? *cell : NULL;
+         if (!one || (one->kind != AIR_VAL_PTR && one->kind != AIR_VAL_PTR_SELECT))
+            continue;
+      }
+      res = res ? air_val_ptr_select(c, nir_ieq_imm(&c->b, off, at), one, res) : one;
+   }
+   return res;
+}
+
+/* the same through a pointer that is itself chosen: `c ? other : array[2]` reads one of two places */
+static struct air_val *
+load_handles(struct air_ctx *c, const struct air_val *p, const struct air_type *type)
+{
+   if (p->kind == AIR_VAL_PTR_SELECT) {
+      struct air_val *a = load_handles(c, p->elems[0], type), *b = a ? load_handles(c, p->elems[1], type) : NULL;
+      return b ? air_val_ptr_select(c, p->def, a, b) : NULL;
+   }
+   return p->kind == AIR_VAL_PTR && (p->ptr.class == AIR_PTR_HANDLES || p->ptr.class == AIR_PTR_SLOT)
+             ? load_handle(c, &p->ptr, type) : NULL;
+}
+
+/* a texture or a sampler, or a choice between some */
+static bool
+val_is_handle(const struct air_val *v)
+{
+   if (v && v->kind == AIR_VAL_PTR_SELECT)
+      return val_is_handle(v->elems[0]) && val_is_handle(v->elems[1]);
+   return v && v->kind == AIR_VAL_PTR && (v->ptr.class == AIR_PTR_TEXTURE || v->ptr.class == AIR_PTR_SAMPLER);
 }
 
 /* Is this value a pointer in any of the three senses? */
@@ -887,6 +940,60 @@ air_constant_val(struct air_ctx *c, const struct air_constant *k)
 
 /* -- memory ------------------------------------------------------------- */
 
+/* (relish 388) What the static initialisers wrote into the program-scope variables only they write (plan_known_globals):
+ * a byte of scratch is known once a store that surely runs put a constant there. Core Animation's uber shaders copy ~60
+ * function constants into a FragmentShaderConfig this way and branch on it everywhere; with every load of it opaque, all
+ * that the pipeline does not use was translated, and folded away again afterwards. The stores stay: what does not fold
+ * (an index known only at run time) reads the memory. */
+static void
+known_store(struct air_ctx *c, nir_def *off, nir_def *value)
+{
+   nir_const_value at[NIR_MAX_VEC_COMPONENTS], v[NIR_MAX_VEC_COMPONENTS];
+   if (!c->known_size || !c->in_static_init)
+      return;
+   if (!def_const(off, at, 16, 0)) {
+      for (unsigned i = 0; i < c->known_size; i++)
+         c->known_state[i] = MIN2(c->known_state[i], 1);
+      return;
+   }
+   const uint64_t base = nir_const_value_as_uint(at[0], off->bit_size);
+   const unsigned bytes = value->bit_size / 8;
+   const bool known = c->static_init_certain && c->fn_is_static_init && bytes &&
+                      def_const(value, v, 16, c->nir->info.float_controls_execution_mode);
+   for (unsigned i = 0; i < value->num_components * bytes && base + i < c->known_size; i++) {
+      if (!c->known_state[base + i])
+         continue;
+      c->known_state[base + i] = known ? 2 : 1;
+      if (known)
+         c->known_bytes[base + i] = nir_const_value_as_uint(v[i / bytes], value->bit_size) >> (i % bytes * 8);
+   }
+}
+
+static nir_def *
+known_load(struct air_ctx *c, nir_def *off, unsigned comps, unsigned bits)
+{
+   nir_const_value at[NIR_MAX_VEC_COMPONENTS], v[NIR_MAX_VEC_COMPONENTS];
+   /* while they run, only in their own straight line: a function they call may be called again after another store */
+   if (!c->known_size || (c->in_static_init && !(c->static_init_certain && c->fn_is_static_init)) ||
+       !def_const(off, at, 16, 0))
+      return NULL;
+   const uint64_t base = nir_const_value_as_uint(at[0], off->bit_size);
+   const unsigned bytes = bits / 8;
+   if (!bytes || base + comps * bytes > c->known_size)
+      return NULL;
+   memset(v, 0, sizeof(v));
+   for (unsigned i = 0; i < comps; i++) {
+      uint64_t x = 0;
+      for (unsigned k = 0; k < bytes; k++) {
+         if (c->known_state[base + i * bytes + k] != 2)
+            return NULL;
+         x |= (uint64_t)c->known_bytes[base + i * bytes + k] << (k * 8);
+      }
+      v[i] = nir_const_value_for_uint(x, bits);
+   }
+   return nir_build_imm(&c->b, comps, bits, v);
+}
+
 struct air_ptr
 air_ptr_add(struct air_ctx *c, struct air_ptr ptr, nir_def *bytes)
 {
@@ -965,7 +1072,9 @@ air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
       res = nir_load_shared(&c->b, comps, bits, off, .base = 0, .align_mul = align);
       break;
    case AIR_PTR_SCRATCH:
-      res = nir_load_scratch(&c->b, comps, bits, off, .align_mul = align);
+      res = known_load(c, off, comps, bits);
+      if (!res)
+         res = nir_load_scratch(&c->b, comps, bits, off, .align_mul = align);
       break;
    case AIR_PTR_CONSTANT_DATA:
       res = nir_load_constant(&c->b, comps, bits, off, .base = 0, .range = c->nir->constant_data_size,
@@ -977,6 +1086,9 @@ air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
       for (unsigned i = 0; c->options && i < c->options->num_constants; i++)
          if (c->options->constants[i].index == ptr.binding)
             v = &c->options->constants[i];
+      static const struct air_constant_value unsupplied;
+      if (!v && c->options && c->options->constants_as_supplied)
+         v = &unsupplied;
       if (!v)
          return air_error(c, "interface: function constant %u has no value", ptr.binding), NULL;
       /* READ, AND NOBODY SUPPLIED IT. air_module_function_constants registers
@@ -1032,14 +1144,15 @@ air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
        * first thing that would tell a wrong packing from a right one is a
        * pipeline that sets one of these two constants.
        */
-      if (comps * bits > 64)
+      if (comps * bits > 64 && (comps * bits > 128 || bits > 64 || (v->supplied && !v->has_hi)))
          return air_error(c, "interface: a function constant of %u components of %u bits, "
-                             "which does not fit the one word air_constant_value carries",
+                             "more than the pipeline's value has",
                           comps, bits), NULL;
       nir_def *fields[NIR_MAX_VEC_COMPONENTS];
       for (unsigned i = 0; i < comps; i++) {
          uint64_t mask = bits >= 64 ? ~0ull : (1ull << bits) - 1;
-         fields[i] = nir_imm_intN_t(&c->b, (v->bits >> (i * bits)) & mask,
+         const uint64_t word = i * bits < 64 ? v->bits : v->bits_hi;
+         fields[i] = nir_imm_intN_t(&c->b, (word >> (i * bits % 64)) & mask,
                                     as_bool ? 8 : bits);
       }
       res = nir_vec(&c->b, fields, comps);
@@ -1120,6 +1233,7 @@ air_store_ptr(struct air_ctx *c, struct air_ptr ptr, nir_def *value, unsigned al
                        .align_mul = align);
       return true;
    case AIR_PTR_SCRATCH:
+      known_store(c, off, value);
       nir_store_scratch(&c->b, value, off, .align_mul = align,
                         .write_mask = BITFIELD_MASK(comps));
       return true;
@@ -1374,7 +1488,7 @@ enum air_sysval {
    AIR_SV_FRONT_FACING, AIR_SV_SAMPLE_ID, AIR_SV_SAMPLE_MASK_IN, AIR_SV_POINT_COORD,
    AIR_SV_THREAD_POS_GRID, AIR_SV_THREAD_POS_TG, AIR_SV_TG_POS_GRID,
    AIR_SV_THREADS_PER_TG, AIR_SV_TGS_PER_GRID, AIR_SV_THREAD_INDEX_TG,
-   AIR_SV_THREADS_PER_GRID, AIR_SV_SIMD_LANE, AIR_SV_SIMD_INDEX, AIR_SV_SIMD_WIDTH,
+   AIR_SV_THREADS_PER_GRID, AIR_SV_DISPATCH_THREADS_PER_TG, AIR_SV_SIMD_LANE, AIR_SV_SIMD_INDEX, AIR_SV_SIMD_WIDTH,
    AIR_SV_SIMDS_PER_TG,
 };
 
@@ -1394,6 +1508,7 @@ static const struct { const char *key; enum air_sysval sv; } sysvals[] = {
    { "air.threadgroups_per_grid", AIR_SV_TGS_PER_GRID },
    { "air.thread_index_in_threadgroup", AIR_SV_THREAD_INDEX_TG },
    { "air.threads_per_grid", AIR_SV_THREADS_PER_GRID },
+   { "air.dispatch_threads_per_threadgroup", AIR_SV_DISPATCH_THREADS_PER_TG },
    { "air.thread_index_in_simdgroup", AIR_SV_SIMD_LANE },
    { "air.simdgroup_index_in_threadgroup", AIR_SV_SIMD_INDEX },
    { "air.threads_per_simdgroup", AIR_SV_SIMD_WIDTH },
@@ -1425,7 +1540,9 @@ load_sysval(struct air_ctx *c, enum air_sysval sv)
    case AIR_SV_TGS_PER_GRID: return nir_load_num_workgroups(&c->b);
    case AIR_SV_THREAD_INDEX_TG: return nir_load_local_invocation_index(&c->b);
    case AIR_SV_THREADS_PER_GRID:
-      return nir_imul(&c->b, nir_load_num_workgroups(&c->b), nir_load_workgroup_size(&c->b));
+      /* relish 391: not groups times size: Metal's grid need not be a whole number of threadgroups */
+      return nir_load_global_size(&c->b, 32);
+   case AIR_SV_DISPATCH_THREADS_PER_TG: return nir_load_base_workgroup_id(&c->b, 32);
    case AIR_SV_SIMD_LANE: return nir_load_subgroup_invocation(&c->b);
    case AIR_SV_SIMD_INDEX: return nir_load_subgroup_id(&c->b);
    case AIR_SV_SIMD_WIDTH: return nir_load_subgroup_size(&c->b);
@@ -1454,6 +1571,16 @@ fit(struct air_ctx *c, nir_def *def, const struct air_type *t)
                ? nir_u2fN(&c->b, def, bits)
                : nir_u2uN(&c->b, def, bits);
    return def;
+}
+
+/* a system value that is a float already (the position, the point coordinate): OpenGL ES's mediump shaders declare them as
+ * halves, and fit() above takes a value of another size for an integer (relish 385) */
+static nir_def *
+fit_float(struct air_ctx *c, nir_def *def, const struct air_type *t)
+{
+   if (air_type_is_float(air_type_scalar(t)))
+      def = nir_f2fN(&c->b, def, air_nir_bit_size(c, t));
+   return fit(c, def, t);
 }
 
 /* Returns the resource it added, so that a caller with more to say about it --
@@ -1549,8 +1676,13 @@ make_io_var(struct air_ctx *c, nir_variable_mode mode, const struct air_type *t,
    const struct glsl_type *gt;
    unsigned comps = air_nir_components(t);
    unsigned bits = air_nir_bit_size(c, t);
+   /* The rasterizer reads a position, a point size and a depth as 32-bit floats whatever the shader calls them: OpenGL ES's
+    * mediump gl_PointSize arrives as a half, and a half register there drew no points at all (2026-12-26). */
+   const bool fixed = mode == nir_var_shader_out &&
+                      (c->nir->info.stage == MESA_SHADER_FRAGMENT ? location == FRAG_RESULT_DEPTH
+                                                                  : location == VARYING_SLOT_POS || location == VARYING_SLOT_PSIZ);
    if (air_type_is_float(air_type_scalar(t)))
-      gt = bits == 16 ? glsl_f16vec_type(comps) : glsl_vec_type(comps);
+      gt = bits == 16 && !fixed ? glsl_f16vec_type(comps) : glsl_vec_type(comps);
    else if (location == VARYING_SLOT_LAYER || location == VARYING_SLOT_VIEWPORT || bits == 1)
       gt = glsl_vector_type(GLSL_TYPE_INT, comps);
    else
@@ -2242,6 +2374,133 @@ argbuf_load(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type)
    return air_val_ptr(c, p);
 }
 
+/* a fragment function's `[[color(n)]]` argument: the value attachment n holds now (translate_input has the reasons) */
+static bool
+color_input(struct air_ctx *c, const struct air_md *node, unsigned param, const struct air_type *t, uint64_t n)
+{
+   if (n >= MAX_DRAW_BUFFERS)
+      return air_error(c, "interface: air.render_target input %u", (unsigned)n);
+   /* Float or integer render-target fetch (GPU-14: Rive Metal PLS reads uint
+    * [[color(1..3)]] alongside half4 [[color(0)]]). dest_type carries the signed/
+    * unsigned/float class so compiler.cpp's lowerFbRead emits isam with the
+    * matching type instead of float-converting integer attachment bits.
+    */
+   const struct air_type *sc = air_type_scalar(t);
+   bool is_flt = air_type_is_float(sc);
+   bool is_int = sc->kind == AIR_TYPE_INT;
+   unsigned bits = air_nir_bit_size(c, t);
+   const char *tn = md_key_str(node, "air.arg_type_name");
+   if ((!is_flt && !is_int) ||
+       (is_flt && bits != 16 && bits != 32) ||
+       (is_int && bits != 8 && bits != 16 && bits != 32)) {
+      return air_error(c, "interface: an air.render_target input of type %s",
+                       tn ? tn : "?");
+   }
+   nir_alu_type dtype = is_flt ? nir_type_float32
+                               : (tn && tn[0] == 'u') ? nir_type_uint32 : nir_type_int32;
+
+   nir_io_semantics sem = {
+      .location = FRAG_RESULT_DATA0 + n,
+      .num_slots = 1,
+      .fb_fetch_output = true,
+      /* Coherent, which is Metal's guarantee and not a safe default picked here: a
+       * `[[color(n)]]` read sees what the primitives already drawn left behind, which
+       * is the whole of how CoreAnimation blends a layer in place. On a6xx the flag
+       * is what makes the GMEM path flush per overlap instead of not at all
+       * (fd6_emit.cc); the sysmem path flushes either way.
+       */
+      .fb_fetch_output_coherent = true,
+   };
+   nir_def *fetched = nir_load_output(&c->b, 4, 32, nir_imm_int(&c->b, 0),
+                                      .dest_type = dtype,
+                                      .io_semantics = sem);
+   unsigned want = air_nir_components(t);
+   if (want < 4)
+      fetched = nir_trim_vector(&c->b, fetched, want);
+   if (bits == 16)
+      fetched = is_flt ? nir_f2f16(&c->b, fetched)
+                       : (dtype == nir_type_uint32 ? nir_u2u16(&c->b, fetched)
+                                                   : nir_i2i16(&c->b, fetched));
+   else if (bits == 8)
+      fetched = dtype == nir_type_uint32 ? nir_u2u8(&c->b, fetched)
+                                         : nir_i2i8(&c->b, fetched);
+
+   /* nir_shader_gather_info does not run on this path -- ir3 calls it only for a
+    * binning variant -- so what it would have set from the intrinsic
+    * (nir_gather_info.c) is set here. Without uses_fbfetch_output the draw gets no
+    * flush at all and the read returns whatever the tile buffer happened to hold.
+    */
+   c->nir->info.outputs_read |= BITFIELD64_BIT(sem.location);
+   c->nir->info.fs.uses_fbfetch_output = true;
+   c->nir->info.fs.fbfetch_coherent = true;
+   c->info->fbfetch_targets |= 1u << n;
+
+   /* The layer the fetch reads is not this frontend's to choose, and it is
+    * not safe by default, so it goes in the log rather than only in a
+    * document. nir_lower_fb_read builds the coordinate as (x, y, layer)
+    * with the layer from nir_load_layer_id, which ir3_nir_lower_layer_id
+    * turns into a flat varying read of VARYING_SLOT_LAYER. If the pipeline's
+    * vertex stage writes air.render_target_array_index, ir3_link_shaders
+    * finds it by slot and the fetch reads the right layer; if nothing wrote
+    * it, ir3_link_add skips the entry (regid(63, 0)) and the varying holds
+    * whatever the VPC location held. Which of the two it is cannot be known
+    * from this module -- the fragment shader is identical either way -- so
+    * the condition is stated for whoever builds the pipeline.
+    */
+   air_note(c, "the framebuffer fetch reads its layer from VARYING_SLOT_LAYER, which "
+               "nir_lower_fb_read asks for and this module cannot write: for a LAYERED "
+               "render target the pipeline's vertex stage must write "
+               "air.render_target_array_index, or the fetch reads an undefined layer. "
+               "A single-layer target is unaffected -- there is no second layer in the "
+               "descriptor to reach");
+
+   c->params[param] = air_val_ssa(c, fetched);
+   return true;
+}
+
+static bool
+note_computed_color(struct air_ctx *c, const struct air_md *node, const struct air_type *t, int global, bool output,
+                    unsigned slot)
+{
+   if (c->num_computed_colors >= ARRAY_SIZE(c->computed_colors))
+      return air_error(c, "interface: more than %u color attachments whose number is computed",
+                       (unsigned)ARRAY_SIZE(c->computed_colors));
+   c->computed_colors[c->num_computed_colors++] = (struct air_computed_color) {
+      .node = node, .type = t, .global = global, .output = output, .slot = slot,
+      .predicate = md_op_global(c->m, md_key_node(node, "air.function_constant"), 0),
+   };
+   return true;
+}
+
+/* (relish 393) array<texture2d<...>, N> as an argument: how many, or 0 when it is not one or when its place, number or presence
+ * depends on function constants (MPS's array_refs: those go on as one texture, which only a use of them refuses) */
+static unsigned
+handle_count(const struct air_type *t, const struct air_md *node)
+{
+   uint64_t index, count;
+   const int at = md_key(node, "air.location_index");
+   if (t->kind != AIR_TYPE_POINTER || t->addrspace != 0 || at < 0 || !md_int(node, at + 1, &index) ||
+       !md_int(node, at + 2, &count) || count > AIR_MAX_CHOICE || md_key(node, "air.function_constant") >= 0)
+      return 0;
+   return count;
+}
+
+/* N bindings from `index` on */
+static bool
+translate_handles(struct air_ctx *c, const struct air_md *node, unsigned param, enum air_ptr_class class, unsigned index,
+                  unsigned count, bool read, bool write)
+{
+   if (c->num_handles == ARRAY_SIZE(c->handles))
+      return air_error(c, "interface: more than %u arrays of textures", (unsigned)ARRAY_SIZE(c->handles));
+   for (unsigned i = 0; i < count; i++)
+      if (!add_resource(c, class == AIR_PTR_SAMPLER ? AIR_RESOURCE_SAMPLER : write ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE,
+                        index + i, 0, read, write, param, node))
+         return false;
+   c->handles[c->num_handles] = (struct air_handles) { .class = class, .base = index, .count = count, .is_image = write };
+   c->params[param] = air_val_ptr(c, (struct air_ptr) { .class = AIR_PTR_HANDLES, .binding = c->num_handles++ });
+   return true;
+}
+
 static bool
 translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_varying)
 {
@@ -2309,6 +2568,8 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       /* A texture the shader writes is an image to Gallium, with its own
        * binding space; one it only samples or reads is a sampler view.
        */
+      if (handle_count(t, node))
+         return translate_handles(c, node, param, AIR_PTR_TEXTURE, index, handle_count(t, node), sample || read, write);
       struct air_ptr p = {
          .class = AIR_PTR_TEXTURE,
          .binding = index,
@@ -2323,70 +2584,30 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
    if (md_key(node, "air.sampler") >= 0) {
       uint64_t index = 0;
       md_key_int(node, "air.location_index", &index);
+      if (handle_count(t, node))
+         return translate_handles(c, node, param, AIR_PTR_SAMPLER, index, handle_count(t, node), true, false);
       struct air_ptr p = { .class = AIR_PTR_SAMPLER, .binding = index };
       struct air_resource *r = add_resource(c, AIR_RESOURCE_SAMPLER, index, 0, true, false, param, node);
       c->params[param] = air_val_ptr(c, p);
       return note_computed_location(c, node, param, r);
    }
 
-   /* A TILE SHADER's imageblock. Named here rather than left to the catch-all
-    * at the end of this function, because that one printed "interface: input
-    * air.imageblock" -- the key it met, which reads like a decision and was
-    * only a gap. There are two walls behind it and the near one is NOT the
-    * Adreno's, so the sentence has to say which is which or the next reader
-    * spends a day on the wrong one.
-    *
-    * THE NEAR WALL: nothing on this device can ask for these modules.
-    * QuartzCore reaches its four tile_downsample_* pipelines from exactly two
-    * places, and both ask one question first -- the same bit either way, bit 23
-    * of the capability word at ctx+0xa3c:
-    *
-    *   CA::OGL::BlurState::tile_downsample   0x1883d3578  get(property 37), and
-    *                                                      returns 0 on a zero
-    *   CA::OGL::MetalContext::warmup_shaders 0x188476350  ldrb [ctx, #0xa3e]
-    *                                         0x188476354  tbz w8, #7 -> skip
-    *
-    * `get` (0x1882e8a78) is that bit and a CA default; the bit is set by
-    * CA::OGL::new_metal_context (0x18847fbfc) from -[MTLDevice
-    * supportsTileShaders]; and Metal answers that as
-    * -[_MTLDevice supportsTileShaders] (0x181aa897c) ->
-    * -[_MTLDeviceFeatureQueries familySupportsTileShaders] (0x181b216b0), whose
-    * whole body is `supportsFamily:` with w2 = 0x3ec -- MTLGPUFamilyApple4.
-    * -[_MTLDevice initGPUFamilySupport] (0x181a1be1c) builds that list from
-    * -featureProfile through a jump table at 0x181b5bc7c: profile 0 claims
-    * Apple1, profile 1 adds Apple2, and Apple4 first appears at profile 5
-    * (0x181a1c424). This port answers 0 or 1 (userland/src/redwoodmetal.m,
-    * boot-arg metal_profile=), and the phone itself has printed
-    * supportsFamily:Apple4 = 0.
-    *
-    * Apple4 is not a later generation's feature, which is the part worth
-    * saying out loud: it is the iPhone X's OWN family, and Apple's A11 driver
-    * answers profile 5. These four shaders run on this very phone under iOS.
-    * The only reason nothing here can ask for them is that this port claims
-    * less than its hardware is.
-    *
-    * THE FAR WALL is the Adreno's, and it is why raising the profile would buy
-    * a refusal rather than a shader: Mesa 25.0.7 has no tile memory anywhere in
-    * src/freedreno, and the one instruction that reads the tile buffer is
-    * fragment-only by assertion (ir3_compiler_nir.c, nir_texop_txf_ms_fb).
-    * docs/air.md section 3 has what the DRIVER would have to do instead -- break
-    * the pass, resolve the attachment, dispatch an ordinary kernel -- which is
-    * the round trip tile shading exists to avoid, and which belongs to whoever
-    * writes the pass splitting and not to this function.
-    *
-    * Only the near wall is in the message, because air_error's buffer is 256
-    * bytes (air_private.h) and vsnprintf cuts the rest off mid-word without
-    * saying so: a longer sentence would have ended at "-featureProfile" in
-    * every report, and the second wall is exactly the half that would have
-    * gone. The message names the one that decides and points here for the one
-    * that would decide next.
-    */
-   if (md_key(node, "air.imageblock") >= 0)
-      return air_error(c, "interface: an imageblock input -- a tile shader nothing on "
-                          "this device can ask for: CoreAnimation builds these only "
-                          "behind -[MTLDevice supportsTileShaders] = "
-                          "supportsFamily:Apple4, and this port claims at most Apple2 "
-                          "(docs/air.md 3 has the other wall)");
+   /* An explicit imageblock of a KERNEL is memory its threadgroup shares, a struct for each pixel: threadgroup memory
+    * here (relish 392; the camera's image processing uses about a hundred of them). A tile shader's is the render
+    * pass's own memory, which Mesa has no access to; nothing asks for those while the device claims Apple2 at most
+    * (CoreAnimation's four are behind -supportsTileShaders). */
+   if (md_key(node, "air.imageblock") >= 0) {
+      uint64_t stride = 0;
+      if (c->nir->info.stage != MESA_SHADER_COMPUTE || md_key(node, "explicit") < 0)
+         return air_error(c, "interface: an imageblock of a render pass (a tile shader)");
+      if (!md_key_int(node, "air.imageblock_data_size", &stride) || !stride || stride > 256)
+         return air_error(c, "interface: an imageblock without its size");
+      if (c->ib_stride)
+         return air_error(c, "interface: a second imageblock");
+      c->ib_stride = stride;
+      c->params[param] = air_val_ptr(c, (struct air_ptr) { .class = AIR_PTR_NONE });
+      return true;
+   }
 
    /* system values */
    for (unsigned i = 0; i < ARRAY_SIZE(sysvals); i++) {
@@ -2395,7 +2616,7 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       nir_def *def = load_sysval(c, sysvals[i].sv);
       if (!def)
          return air_error(c, "interface: %s", sysvals[i].key);
-      c->params[param] = air_val_ssa(c, fit(c, def, t));
+      c->params[param] = air_val_ssa(c, sysvals[i].sv == AIR_SV_POINT_COORD ? fit_float(c, def, t) : fit(c, def, t));
       return true;
    }
 
@@ -2446,7 +2667,7 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
          var->data.location = SYSTEM_VALUE_FRAG_COORD;
          var->data.interpolation = INTERP_MODE_NOPERSPECTIVE;
          nir_def *pos = nir_load_var(&c->b, var);
-         c->params[param] = air_val_ssa(c, fit(c, pos, t));
+         c->params[param] = air_val_ssa(c, fit_float(c, pos, t));
          c->nir->info.fs.origin_upper_left = true;
          c->nir->info.fs.pixel_center_integer = false;
          /* nothing in this path calls nir_shader_gather_info, and nir_to_tgsi emits the
@@ -2495,6 +2716,14 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
     * channels and `half4` (every _lph build) loses precision here, where the conversion
     * is visible, rather than silently inside the lowering.
     */
+   /* (relish 387) A table of function pointers (RenderBox's uber_fragment, for pipelines with custom effects). Nothing
+    * is bound for it; what reads one is an air.* call this translator refuses, so a pipeline whose constants leave
+    * that out is served and one that uses the table is not. */
+   if (md_key(node, "air.visible_function_table") >= 0) {
+      c->params[param] = air_val_ptr(c, (struct air_ptr) { .class = AIR_PTR_NONE });
+      return true;
+   }
+
    int rt_in = md_key(node, "air.render_target");
    if (rt_in >= 0) {
       if (c->nir->info.stage != MESA_SHADER_FRAGMENT)
@@ -2512,86 +2741,14 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
          return true;
       }
       uint64_t n = 0;
-      if (!md_int(node, rt_in + 1, &n))
-         return air_error(c, "interface: an air.render_target input without a target");
-      if (n >= MAX_DRAW_BUFFERS)
-         return air_error(c, "interface: air.render_target input %u", (unsigned)n);
-      /* Float or integer render-target fetch (GPU-14: Rive Metal PLS reads uint
-       * [[color(1..3)]] alongside half4 [[color(0)]]). dest_type carries the signed/
-       * unsigned/float class so compiler.cpp's lowerFbRead emits isam with the
-       * matching type instead of float-converting integer attachment bits.
-       */
-      const struct air_type *sc = air_type_scalar(t);
-      bool is_flt = air_type_is_float(sc);
-      bool is_int = sc->kind == AIR_TYPE_INT;
-      unsigned bits = air_nir_bit_size(c, t);
-      const char *tn = md_key_str(node, "air.arg_type_name");
-      if ((!is_flt && !is_int) ||
-          (is_flt && bits != 16 && bits != 32) ||
-          (is_int && bits != 8 && bits != 16 && bits != 32)) {
-         return air_error(c, "interface: an air.render_target input of type %s",
-                          tn ? tn : "?");
+      if (!md_int(node, rt_in + 1, &n)) {
+         int g = md_op_global(c->m, node, rt_in + 1);
+         if (g < 0)
+            return air_error(c, "interface: an air.render_target input without a target");
+         c->params[param] = air_val_ssa(c, nir_undef(&c->b, air_nir_components(t), air_nir_bit_size(c, t)));
+         return note_computed_color(c, node, t, g, false, param);
       }
-      nir_alu_type dtype = is_flt ? nir_type_float32
-                                  : (tn && tn[0] == 'u') ? nir_type_uint32 : nir_type_int32;
-
-      nir_io_semantics sem = {
-         .location = FRAG_RESULT_DATA0 + n,
-         .num_slots = 1,
-         .fb_fetch_output = true,
-         /* Coherent, which is Metal's guarantee and not a safe default picked here: a
-          * `[[color(n)]]` read sees what the primitives already drawn left behind, which
-          * is the whole of how CoreAnimation blends a layer in place. On a6xx the flag
-          * is what makes the GMEM path flush per overlap instead of not at all
-          * (fd6_emit.cc); the sysmem path flushes either way.
-          */
-         .fb_fetch_output_coherent = true,
-      };
-      nir_def *fetched = nir_load_output(&c->b, 4, 32, nir_imm_int(&c->b, 0),
-                                         .dest_type = dtype,
-                                         .io_semantics = sem);
-      unsigned want = air_nir_components(t);
-      if (want < 4)
-         fetched = nir_trim_vector(&c->b, fetched, want);
-      if (bits == 16)
-         fetched = is_flt ? nir_f2f16(&c->b, fetched)
-                          : (dtype == nir_type_uint32 ? nir_u2u16(&c->b, fetched)
-                                                      : nir_i2i16(&c->b, fetched));
-      else if (bits == 8)
-         fetched = dtype == nir_type_uint32 ? nir_u2u8(&c->b, fetched)
-                                            : nir_i2i8(&c->b, fetched);
-
-      /* nir_shader_gather_info does not run on this path -- ir3 calls it only for a
-       * binning variant -- so what it would have set from the intrinsic
-       * (nir_gather_info.c) is set here. Without uses_fbfetch_output the draw gets no
-       * flush at all and the read returns whatever the tile buffer happened to hold.
-       */
-      c->nir->info.outputs_read |= BITFIELD64_BIT(sem.location);
-      c->nir->info.fs.uses_fbfetch_output = true;
-      c->nir->info.fs.fbfetch_coherent = true;
-      c->info->fbfetch_targets |= 1u << n;
-
-      /* The layer the fetch reads is not this frontend's to choose, and it is
-       * not safe by default, so it goes in the log rather than only in a
-       * document. nir_lower_fb_read builds the coordinate as (x, y, layer)
-       * with the layer from nir_load_layer_id, which ir3_nir_lower_layer_id
-       * turns into a flat varying read of VARYING_SLOT_LAYER. If the pipeline's
-       * vertex stage writes air.render_target_array_index, ir3_link_shaders
-       * finds it by slot and the fetch reads the right layer; if nothing wrote
-       * it, ir3_link_add skips the entry (regid(63, 0)) and the varying holds
-       * whatever the VPC location held. Which of the two it is cannot be known
-       * from this module -- the fragment shader is identical either way -- so
-       * the condition is stated for whoever builds the pipeline.
-       */
-      air_note(c, "the framebuffer fetch reads its layer from VARYING_SLOT_LAYER, which "
-                  "nir_lower_fb_read asks for and this module cannot write: for a LAYERED "
-                  "render target the pipeline's vertex stage must write "
-                  "air.render_target_array_index, or the fetch reads an undefined layer. "
-                  "A single-layer target is unaffected -- there is no second layer in the "
-                  "descriptor to reach");
-
-      c->params[param] = air_val_ssa(c, fetched);
-      return true;
+      return color_input(c, node, param, t, n);
    }
 
    if (md_key(node, "air.fragment_input") >= 0 || md_key(node, "air.vertex_input") >= 0 ||
@@ -2658,7 +2815,11 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
    int rt = md_key(node, "air.render_target");
    if (rt >= 0) {
       uint64_t n = 0, dual = 0;
-      md_int(node, rt + 1, &n);
+      if (!md_int(node, rt + 1, &n)) {
+         int g = md_op_global(c->m, node, rt + 1);
+         if (g < 0 || !note_computed_color(c, node, t, g, true, field))
+            return air_error(c, "interface: an air.render_target output without a target");
+      }
       md_int(node, rt + 2, &dual);
       location = FRAG_RESULT_DATA0 + n;
       index = dual;
@@ -2951,6 +3112,16 @@ translate_cast(struct air_ctx *c, const struct air_inst *in)
          return false;
       air_set(c, &in->base, v);
       return true;
+   }
+
+   if (in->sub == AIR_CAST_PTRTOINT || in->sub == AIR_CAST_INTTOPTR) {
+      struct air_val *v = air_get(c, in->operands[0]);
+      if (!v)
+         return false;
+      if (val_is_handle(v)) { /* (relish 393b) still the handle: nothing computes with one, it is only copied so */
+         air_set(c, &in->base, v);
+         return true;
+      }
    }
 
    nir_def *x = air_get_ssa(c, in->operands[0]);
@@ -3621,6 +3792,13 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
             return air_error(c, "instruction: a load from a member of a local that "
                                 "holds a pointer and has not been written");
       }
+      if (in->base.type->kind == AIR_TYPE_POINTER || (in->base.type->kind == AIR_TYPE_INT && in->base.type->bits == 64)) {
+         struct air_val *v = load_handles(c, p, in->base.type);
+         if (v)
+            air_set(c, &in->base, v);
+         if (v || c->error[0])
+            return v != NULL;
+      }
       if (p->kind == AIR_VAL_PTR && p->ptr.class == AIR_PTR_SLOT)
          return air_error(c, "instruction: a load at an offset into a local that holds "
                              "a pointer which does not name one of its members, so "
@@ -3840,6 +4018,8 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
             d = nir_b2iN(&c->b, d, vbits);   /* see io_is_boolean */
          else if (d->bit_size < vbits && glsl_type_is_integer(glsl_without_array(c->outputs[i].var->type)))
             d = nir_u2uN(&c->b, d, vbits);
+         else if (d->bit_size < vbits)
+            d = nir_f2fN(&c->b, d, vbits);   /* see make_io_var */
          nir_store_var(&c->b, c->outputs[i].var, d,
                        BITFIELD_MASK(d->num_components));
       }
@@ -3855,6 +4035,8 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
       d = nir_b2iN(&c->b, d, vbits);
    else if (d->bit_size < vbits && glsl_type_is_integer(glsl_without_array(c->outputs[0].var->type)))
       d = nir_u2uN(&c->b, d, vbits);
+   else if (d->bit_size < vbits)
+      d = nir_f2fN(&c->b, d, vbits);   /* see make_io_var */
    nir_store_var(&c->b, c->outputs[0].var, d, BITFIELD_MASK(d->num_components));
    return true;
 }
@@ -4376,7 +4558,46 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
       specialised |= ptr;
    }
 
-   struct hash_entry *e = specialised ? NULL : _mesa_hash_table_search(c->fns, f);
+   /* (relish 388) Numbers the caller knows are known in the callee too: its branches and switches on them fold while it
+    * is translated (cond_const, uint_const). Core Animation's fixed_frag_lph_cph gives apply_color_opcode, a switch over
+    * every color operation there is, one opcode of the pipeline's constants a call: each call inlined all of it, 80,000
+    * instructions of which 12,000 stayed, about a second for backboardd at a variant it had not cached (387's log). The
+    * parameters stay as they are, so the call is built the same way. One translation for each set of integer values. */
+   struct { bool is; uint8_t comps, bits; nir_const_value v[NIR_MAX_VEC_COMPONENTS]; } *known = NULL;
+   unsigned num_leaves = 0;
+   bool known_int = false;
+   if (argv && !f->is_declaration && f->num_blocks > 1) {
+      known = rzalloc_array_size(c->mem_ctx, sizeof(*known), MAX2(f->num_args, 1) * AIR_MAX_ARG_LEAVES);
+      for (unsigned i = 0; i < f->num_args; i++) {
+         if (!is_param[i])
+            continue;
+         nir_def *lv[AIR_MAX_ARG_LEAVES];
+         unsigned n = 0;
+         if (!val_leaves(c, f->args[i].type, argv[i], lv, &n))
+            return NULL;
+         for (unsigned k = 0; k < n; k++, num_leaves++) {
+            nir_const_value v[NIR_MAX_VEC_COMPONENTS];
+            memset(v, 0, sizeof(v));
+            if (!lv[k] || !def_const(lv[k], v, 16, c->nir->info.float_controls_execution_mode))
+               continue;
+            known[num_leaves].is = true;
+            known[num_leaves].comps = lv[k]->num_components;
+            known[num_leaves].bits = lv[k]->bit_size;
+            memcpy(known[num_leaves].v, v, sizeof(v));
+            const struct air_type *lt = air_type_scalar(f->args[i].type);
+            known_int |= !lt || !air_type_is_float(lt);
+         }
+      }
+   }
+   if (!known_int)
+      known = NULL;
+   if (known && !specialised) {
+      for (struct air_known_fn *k = c->known_fns; k; k = k->next)
+         if (k->f == f && k->size == num_leaves * sizeof(*known) && !memcmp(k->known, known, k->size))
+            return k->fn;
+   }
+
+   struct hash_entry *e = specialised || known ? NULL : _mesa_hash_table_search(c->fns, f);
    if (e)
       return e->data;
 
@@ -4493,7 +4714,12 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
 
    /* cached before the body is translated, so that a callee which calls itself
     * meets its own declaration rather than being translated for ever */
-   if (!specialised)
+   if (known && !specialised) {
+      struct air_known_fn *k = rzalloc(c->mem_ctx, struct air_known_fn);
+      *k = (struct air_known_fn) { .next = c->known_fns, .f = f, .fn = fn, .size = num_leaves * sizeof(*known), .known = known };
+      c->known_fns = k;
+      _mesa_hash_table_insert(c->fns, fn, fn);
+   } else if (!specialised)
       _mesa_hash_table_insert(c->fns, f, fn);
    else
       _mesa_hash_table_insert(c->fns, fn, fn);
@@ -4551,7 +4777,7 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
       c->ret_deref = nir_build_deref_cast(&c->b, nir_load_param(&c->b, 0),
                                           nir_var_function_temp, ret_glsl, 0);
    }
-   unsigned pidx = nret;
+   unsigned pidx = nret, leaf = 0;
    for (unsigned i = 0; i < f->num_args && ok; i++) {
       if (!is_param[i]) {
          if (ptr_offset_to_pass(argv[i])) {
@@ -4613,8 +4839,9 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
             ok = false;
             break;
          }
-         for (unsigned k = 0; k < need; k++)
-            lv[k] = nir_load_param(&c->b, pidx++);
+         for (unsigned k = 0; k < need; k++, leaf++, pidx++)
+            lv[k] = known && known[leaf].is ? nir_build_imm(&c->b, known[leaf].comps, known[leaf].bits, known[leaf].v)
+                                            : nir_load_param(&c->b, pidx);
          struct air_val *v = val_from_leaves(c, at, lv, &taken);
          if (!v) {
             ok = false;
@@ -4623,10 +4850,18 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
          air_set(c, &f->args[i], v);
          continue;
       }
-      air_set(c, &f->args[i], air_val_ssa(c, nir_load_param(&c->b, pidx++)));
+      air_set(c, &f->args[i], air_val_ssa(c, known && known[leaf].is
+                                                ? nir_build_imm(&c->b, known[leaf].comps, known[leaf].bits, known[leaf].v)
+                                                : nir_load_param(&c->b, pidx)));
+      leaf++;
+      pidx++;
    }
+   const bool saved_is_init = c->fn_is_static_init, saved_certain = c->static_init_certain;
+   c->fn_is_static_init = f->section && !strcmp(f->section, "air.static_init");
    if (ok)
       ok = translate_body(c);
+   c->fn_is_static_init = saved_is_init;
+   c->static_init_certain = saved_certain;
 
    c->b = saved_b;
    c->fn = saved_fn;
@@ -4665,6 +4900,32 @@ air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *nam
    if (!f)
       return air_error(c, "intrinsic: a call of %s, which is not a function of this "
                           "module", name);
+
+   /* (relish 387) RenderBox calls `custom_blend.MTL_VISIBLE_FN_REF`, a [[visible]] function the pipeline links with
+    * linkedFunctions. A pipeline that links none is valid only when its constants leave the call out, which for some
+    * branches is known only after NIR's own folding: the result is a value nothing else makes here, and the runtime
+    * refuses the shader if it is still read then (relish_gallium.c). */
+   const size_t nlen = strlen(name), rlen = strlen(".MTL_VISIBLE_FN_REF");
+   if (f->is_declaration && nlen > rlen && !strcmp(name + nlen - rlen, ".MTL_VISIBLE_FN_REF")) {
+      const struct air_type *rt = f->fn_type->elem, *types[AIR_MAX_ARG_LEAVES];
+      nir_def *leaves[AIR_MAX_ARG_LEAVES];
+      unsigned n = 0, taken = 0;
+      if (!rt || rt->kind == AIR_TYPE_VOID)
+         return air_error(c, "intrinsic: a call of %s, which nothing links and which returns nothing", name);
+      if (!type_leaves(c, rt, types, &n))
+         return false;
+      nir_def *mark = nir_load_printf_buffer_size(&c->b);
+      for (unsigned i = 0; i < n; i++) {
+         const unsigned bits = air_nir_bit_size(c, types[i]);
+         nir_def *m = bits == 1 ? nir_i2b(&c->b, mark) : nir_u2uN(&c->b, mark, bits);
+         leaves[i] = nir_replicate(&c->b, m, air_nir_components(types[i]));
+      }
+      struct air_val *v = val_from_leaves(c, rt, leaves, &taken);
+      if (!v)
+         return false;
+      air_set(c, &in->base, v);
+      return true;
+   }
 
    if (in->num_operands - 1 != f->num_args)
       return air_error(c, "intrinsic: a call of %s with %u arguments, wanting %u", name,
@@ -5429,12 +5690,75 @@ undef_operand(const struct air_value *v)
    return k == AIR_CONST_UNDEF || k == AIR_CONST_POISON;
 }
 
+/* (relish 387) A phi of pointers into memory whose operands name several resources, or are choices themselves
+ * (RenderBox's vertex functions pick between two buffers and phi the picks): which of the resources, and the offset, each
+ * in a register that every edge stores. The phi is then a choice between those resources, as a `select` makes one. */
+#define AIR_MAX_PHI_BASES 8
+struct air_phi_ptr {
+   nir_def *sel, *off;     /* sel: NULL with one resource */
+   unsigned num;
+   struct air_ptr base[AIR_MAX_PHI_BASES];
+};
+
+static bool
+same_resource(const struct air_ptr *a, const struct air_ptr *b)
+{
+   return a->class == b->class && a->binding == b->binding && a->is_image == b->is_image;
+}
+
+static bool
+phi_ptr_bases(struct air_ctx *c, struct air_phi_ptr *p, const struct air_val *v)
+{
+   if (v && v->kind == AIR_VAL_PTR_SELECT)
+      return phi_ptr_bases(c, p, v->elems[0]) && phi_ptr_bases(c, p, v->elems[1]);
+   if (!v || v->kind != AIR_VAL_PTR)
+      return air_error(c, "instruction: a phi of pointers one of whose operands is not a resolved pointer");
+   for (unsigned i = 0; i < p->num; i++)
+      if (same_resource(&p->base[i], &v->ptr))
+         return true;
+   const enum air_ptr_class cl = v->ptr.class;
+   const bool handle = (cl == AIR_PTR_TEXTURE || cl == AIR_PTR_SAMPLER) && v->ptr.binding < AIR_CHOICE; /* (relish 393) */
+   if (!handle && (v->ptr.is_image || (cl != AIR_PTR_UBO && cl != AIR_PTR_SSBO && cl != AIR_PTR_SHARED && cl != AIR_PTR_SCRATCH &&
+                           cl != AIR_PTR_CONSTANT_DATA && cl != AIR_PTR_NONE)))
+      return air_error(c, "instruction: a phi between pointers that name different places, which would have to be "
+                          "chosen at run time (class %u)", (unsigned)cl);
+   if (p->num == AIR_MAX_PHI_BASES)
+      return air_error(c, "instruction: a phi between more than %u resources", AIR_MAX_PHI_BASES);
+   p->base[p->num++] = v->ptr;
+   return true;
+}
+
+/* what an edge stores for operand v */
+static bool
+phi_ptr_edge(struct air_ctx *c, const struct air_phi_ptr *p, const struct air_val *v, nir_def **sel, nir_def **off)
+{
+   if (v && v->kind == AIR_VAL_PTR_SELECT) {
+      nir_def *s[2], *o[2];
+      if (!phi_ptr_edge(c, p, v->elems[0], &s[0], &o[0]) || !phi_ptr_edge(c, p, v->elems[1], &s[1], &o[1]))
+         return false;
+      *sel = nir_bcsel(&c->b, v->def, s[0], s[1]);
+      *off = nir_bcsel(&c->b, v->def, o[0], o[1]);
+      return true;
+   }
+   for (unsigned i = 0; v && v->kind == AIR_VAL_PTR && i < p->num; i++) {
+      if (!same_resource(&p->base[i], &v->ptr))
+         continue;
+      *sel = nir_imm_int(&c->b, i);
+      *off = v->ptr.offset ? nir_u2u32(&c->b, v->ptr.offset) : nir_imm_int(&c->b, 0);
+      return true;
+   }
+   return air_error(c, "instruction: a phi of pointers whose operand over an edge names another resource, so which one "
+                       "it is depends on the path taken");
+}
+
 static bool
 resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *live,
                     const int *taken_succ, const unsigned *rpo_pos, unsigned my_block)
 {
    struct air_val *first = NULL;
-   bool carried = false;   /* an operand over a loop edge, or offsets same_ptr cannot equate */
+   bool carried = false;   /* an operand over a loop edge, or ones same_ptr cannot equate */
+   const struct air_val *seen[64];
+   unsigned num_seen = 0;
    for (unsigned k = 0; k < in->num_operands; k++) {
       if (!in->targets[k])
          continue;
@@ -5469,19 +5793,16 @@ resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *li
          continue;
       }
       struct air_val *v = e->data;
-      if (!v || v->kind != AIR_VAL_PTR)
-         return air_error(c, "instruction: a phi of pointers one of whose operands is "
-                             "%s", v && v->kind == AIR_VAL_PTR_SELECT
-                                      ? "itself a pointer chosen at run time"
-                                      : "not a resolved pointer");
+      if (!val_is_pointerish(v))
+         return air_error(c, "instruction: a phi of pointers one of whose operands is not a resolved pointer");
       if (!first)
          first = v;
-      else if (first->ptr.class != v->ptr.class || first->ptr.binding != v->ptr.binding ||
-               first->ptr.is_image != v->ptr.is_image)
-         return air_error(c, "instruction: a phi between pointers that name different "
-                             "places, which would have to be chosen at run time");
-      else if (!same_ptr(&first->ptr, &v->ptr))
+      else if (first != v && (first->kind != AIR_VAL_PTR || v->kind != AIR_VAL_PTR || !same_ptr(&first->ptr, &v->ptr)))
          carried = true;
+      if (num_seen < ARRAY_SIZE(seen))
+         seen[num_seen++] = v;
+      else
+         return air_error(c, "instruction: a phi of pointers with more than %u operands", (unsigned)ARRAY_SIZE(seen));
    }
    if (!first && carried)
       return air_error(c, "instruction: a phi of pointers whose operand comes in over "
@@ -5497,17 +5818,24 @@ resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *li
     * slot is a handle, and an argument buffer's offset is resolved to a member
     * while translating, which a value known only at run time cannot be
     */
-   const enum air_ptr_class cl = first->ptr.class;
-   if (first->ptr.is_image || (cl != AIR_PTR_UBO && cl != AIR_PTR_SSBO && cl != AIR_PTR_SHARED &&
-                               cl != AIR_PTR_SCRATCH && cl != AIR_PTR_CONSTANT_DATA))
-      return air_error(c, "instruction: a phi of a pointer that is not into memory (class %u) "
-                          "and changes round a loop or is computed twice", (unsigned)cl);
+   struct air_phi_ptr *pp = rzalloc(c->mem_ctx, struct air_phi_ptr);
+   for (unsigned i = 0; i < num_seen; i++)
+      if (!phi_ptr_bases(c, pp, seen[i]))
+         return false;
    nir_builder entry = nir_builder_at(nir_before_impl(c->b.impl));
-   nir_def *reg = nir_decl_reg(&entry, 1, 32, 0);
-   _mesa_hash_table_insert(c->phi_regs, in, reg);
-   struct air_ptr p = first->ptr;
-   p.offset = nir_load_reg(&c->b, reg);
-   air_set(c, &in->base, air_val_ptr(c, p));
+   pp->off = nir_decl_reg(&entry, 1, 32, 0);
+   if (pp->num > 1)
+      pp->sel = nir_decl_reg(&entry, 1, 32, 0);
+   _mesa_hash_table_insert(c->phi_regs, in, pp);
+   nir_def *off = nir_load_reg(&c->b, pp->off), *sel = pp->sel ? nir_load_reg(&c->b, pp->sel) : NULL;
+   struct air_val *v = NULL;
+   for (unsigned i = pp->num; i-- > 0;) {
+      struct air_ptr p = pp->base[i];
+      p.offset = p.class == AIR_PTR_TEXTURE || p.class == AIR_PTR_SAMPLER ? NULL : off;
+      struct air_val *one = air_val_ptr(c, p);
+      v = v ? air_val_ptr_select(c, nir_ieq_imm(&c->b, sel, i), one, v) : one;
+   }
+   air_set(c, &in->base, v);
    return true;
 }
 
@@ -5569,6 +5897,32 @@ phi_val_leaves(struct air_ctx *c, const struct air_type *t, struct air_val *v,
       return air_error(c, "instruction: a phi operand leaf that is not a number");
    out[(*n)++] = v->def;
    return true;
+}
+
+/* (relish 388) a phi only one edge can reach (the others left by branches that folded, or were never entered): the value
+ * that edge brings, which is the block's own then; or the constant all its edges bring. NULL: it needs its register. */
+static nir_def *
+decided_phi(struct air_ctx *c, const struct air_inst *in, const bool *live, const int *taken_succ,
+            const unsigned *rpo_pos, unsigned my_block)
+{
+   const struct air_value *only = NULL;
+   unsigned edges = 0;
+   for (unsigned k = 0; k < in->num_operands; k++) {
+      if (!in->targets[k])
+         continue;
+      const unsigned p = in->targets[k]->index;
+      if (rpo_pos[p] == UINT_MAX)
+         continue;
+      if (rpo_pos[p] >= rpo_pos[my_block])
+         return NULL;   /* round a loop */
+      if (!live[p] || (taken_succ[p] >= 0 && taken_succ[p] != (int)my_block))
+         continue;
+      if (only && in->operands[k] != only)
+         return NULL;
+      only = in->operands[k];
+      edges++;
+   }
+   return edges ? air_get_ssa(c, only) : NULL;
 }
 
 static bool
@@ -5722,8 +6076,9 @@ translate_body(struct air_ctx *c)
             air_set(c, &in->base, agg);
             continue;
          }
+         nir_def *one = decided_phi(c, in, live, taken_succ, rpo_pos, bi);
          air_set(c, &in->base,
-                 air_val_ssa(c, nir_load_reg(&c->b, e->data)));
+                 air_val_ssa(c, one ? one : nir_load_reg(&c->b, e->data)));
       }
 
       for (unsigned i = 0; i < blk->num_insts; i++) {
@@ -5789,6 +6144,7 @@ translate_body(struct air_ctx *c)
                taken_succ[bi] = (int)to->index;
                nir_goto(&c->b, nir_block_of(c, to));
             } else {
+               c->static_init_certain = false;
                live[term->targets[0]->index] = true;
                live[term->targets[1]->index] = true;
                nir_goto_if(&c->b, nir_block_of(c, term->targets[0]), cond,
@@ -5853,6 +6209,7 @@ translate_body(struct air_ctx *c)
             nir_goto(&c->b, nir_block_of(c, (struct air_block *)to));
             break;
          }
+         c->static_init_certain = false;
          for (unsigned k = 0; k < term->num_targets; k++)
             live[term->targets[k]->index] = true;
          nir_block *deflt = nir_block_of(c, term->targets[0]);
@@ -5952,15 +6309,16 @@ translate_body(struct air_ctx *c)
                 * it is known to name the phi's resource -- over a loop edge this is the
                 * first time it is seen at all
                 */
-               struct hash_entry *pe = _mesa_hash_table_search(c->values, &in->base);
                struct hash_entry *oe = _mesa_hash_table_search(c->values, in->operands[k]);
-               const struct air_val *pv = pe ? pe->data : NULL, *ov = oe ? oe->data : NULL;
-               if (!pv || !ov || ov->kind != AIR_VAL_PTR || ov->ptr.class != pv->ptr.class ||
-                   ov->ptr.binding != pv->ptr.binding || ov->ptr.is_image != pv->ptr.is_image)
-                  return air_error(c, "instruction: a phi of pointers whose operand over "
-                                      "an edge names another resource, so which one it is "
-                                      "depends on the path taken");
-               val = ov->ptr.offset ? nir_u2u32(&c->b, ov->ptr.offset) : nir_imm_int(&c->b, 0);
+               const struct air_phi_ptr *pp = re->data;
+               nir_def *sel;
+               if (!phi_ptr_edge(c, pp, oe ? oe->data : NULL, &sel, &val))
+                  return false;
+               if (pp->sel)
+                  nir_store_reg(&c->b, sel, pp->sel);
+               nir_store_reg(&c->b, val, pp->off);
+               *(nir_cursor *)ce->data = c->b.cursor;
+               continue;
             } else {
                val = air_get_ssa(c, in->operands[k]);
             }
@@ -6082,43 +6440,6 @@ air_decode_sampler_state(uint64_t w)
  * is reached through exactly that shape -- a global nothing but whole loads
  * touch, and folded a byte of it over the struct the shader actually reads.
  */
-static bool
-const_mentions(const struct air_value *v, const struct air_value *target,
-               unsigned depth)
-{
-   if (!v || depth == 0)
-      return false;
-   if (v == target)
-      return true;
-   const struct air_constant *k = air_value_as_constant(v);
-   if (!k)
-      return false;
-   /* ON THE KIND, and not on whichever count happens to be non-zero.
-    * air_constant shares `num_elems` between an AGGREGATE, whose members are
-    * in `elems`, and DATA, whose numbers are in `data` and whose `elems` is
-    * NULL (air_module.c, CST_CODE_DATA) -- so walking `elems` whenever
-    * num_elems is set dereferences NULL on every string and every
-    * `<4 x i8>` data constant. That is what it did: 42 modules of the corpus
-    * died in here with SIGSEGV, every one of them a module whose
-    * air.static_init made this run at all.
-    */
-   switch (k->ckind) {
-   case AIR_CONST_AGGREGATE:
-      for (unsigned i = 0; i < k->num_elems; i++)
-         if (const_mentions(k->elems[i], target, depth - 1))
-            return true;
-      return false;
-   case AIR_CONST_EXPR:
-      for (unsigned i = 0; i < k->num_operands; i++)
-         if (const_mentions(k->operands[i], target, depth - 1))
-            return true;
-      return false;
-   default:
-      /* INT, FLOAT, NULL, UNDEF, POISON, DATA: numbers, and no value in them */
-      return false;
-   }
-}
-
 /* THE RESERVED SLOT A NULL TEXTURE LIVES IN -- road B of docs/air.md section 3,
  * the frontend's half of it.
  *
@@ -6188,6 +6509,28 @@ air_null_texture_slot(struct air_ctx *c)
    };
    c->null_texture_index = (int)slot;
    return (int)slot;
+}
+
+/* every candidate global (index: value -> number + 1) the constant v mentions, but number `self`, is not to be folded */
+static void
+const_unfold(struct hash_table *index, const struct air_value *v, bool *ok, unsigned self, unsigned depth)
+{
+   if (!v || depth == 0)
+      return;
+   if (v->kind == AIR_VALUE_GLOBAL) {
+      struct hash_entry *e = _mesa_hash_table_search(index, v);
+      if (e && (unsigned)(uintptr_t)e->data - 1 != self)
+         ok[(uintptr_t)e->data - 1] = false;
+      return;
+   }
+   const struct air_constant *k = air_value_as_constant(v);
+   if (k && k->ckind == AIR_CONST_AGGREGATE) {
+      for (unsigned i = 0; i < k->num_elems; i++)
+         const_unfold(index, k->elems[i], ok, self, depth - 1);
+   } else if (k && k->ckind == AIR_CONST_EXPR) {
+      for (unsigned i = 0; i < k->num_operands; i++)
+         const_unfold(index, k->operands[i], ok, self, depth - 1);
+   }
 }
 
 /* Which program-scope variables are a VALUE rather than memory.
@@ -6260,60 +6603,61 @@ air_null_texture_slot(struct air_ctx *c)
 static void
 plan_global_folding(struct air_ctx *c)
 {
-   for (unsigned i = 0; i < c->m->num_globals; i++) {
-      struct air_global_plan *pl = &c->global_plan[i];
-      const struct air_global *g = c->m->globals[i];
-      if (pl->skip || pl->class != AIR_PTR_SCRATCH)
-         continue;
+   /* (relish 388) one walk over the module for all of them: a walk for each was a quarter of a build of Core Animation's
+    * uber shader (120 variables, 11,000 instructions) */
+   const unsigned n = c->m->num_globals;
+   bool *ok = rzalloc_array(c->mem_ctx, bool, MAX2(n, 1));
+   unsigned *stores = rzalloc_array(c->mem_ctx, unsigned, MAX2(n, 1));
+   struct hash_table *index = _mesa_pointer_hash_table_create(c->mem_ctx);
+   for (unsigned i = 0; i < n; i++) {
+      const struct air_global_plan *pl = &c->global_plan[i];
+      const struct air_type *t = c->m->globals[i]->value_type;
+      ok[i] = !pl->skip && pl->class == AIR_PTR_SCRATCH && t && t->kind == AIR_TYPE_INT &&
+              (t->bits == 8 || t->bits == 16 || t->bits == 32 || t->bits == 64);
+      if (ok[i])
+         _mesa_hash_table_insert(index, &c->m->globals[i]->base, (void *)(uintptr_t)(i + 1));
+   }
 
-      const struct air_type *t = g->value_type;
-      if (!t || t->kind != AIR_TYPE_INT ||
-          (t->bits != 8 && t->bits != 16 && t->bits != 32 && t->bits != 64))
-         continue;
+   /* (redfin hm-int4, from umi 05f7477) llvm.used / llvm.compiler.used
+    * are lists for the linker that keep the implicit predicates alive;
+    * naming a global there is no access. Off with keep_false_outputs. */
+   for (unsigned k = 0; k < n; k++) {
+      if ((c->options && c->options->keep_false_outputs) || !c->global_plan[k].skip)
+         const_unfold(index, c->m->globals[k]->init, ok, k, 8);
+   }
 
-      bool ok = true;
-      unsigned stores = 0;
-
-      /* (redfin hm-int4, from umi 05f7477) llvm.used / llvm.compiler.used
-       * are lists for the linker that keep the implicit predicates alive;
-       * naming a global there is no access. Off with keep_false_outputs. */
-      for (unsigned k = 0; ok && k < c->m->num_globals; k++) {
-         if (k != i && ((c->options && c->options->keep_false_outputs) || !c->global_plan[k].skip) &&
-             const_mentions(c->m->globals[k]->init, &g->base, 8))
-            ok = false;
-      }
-
-      for (unsigned fi = 0; ok && fi < c->m->num_functions; fi++) {
-         const struct air_function *f = c->m->functions[fi];
-         bool is_init = f->section && !strcmp(f->section, "air.static_init");
-         for (unsigned bi = 0; ok && bi < f->num_blocks; bi++) {
-            const struct air_block *blk = &f->blocks[bi];
-            for (unsigned ii = 0; ok && ii < blk->num_insts; ii++) {
-               const struct air_inst *in = blk->insts[ii];
-               for (unsigned oi = 0; ok && oi < in->num_operands; oi++) {
-                  const struct air_value *v = in->operands[oi];
-                  if (v == &g->base) {
-                     if (in->op == AIR_OP_LOAD && oi == 0 &&
-                         in->base.type == t) {
-                        continue;
-                     }
-                     if (in->op == AIR_OP_STORE && oi == 1 &&
-                         in->operands[0]->type == t && is_init) {
-                        stores++;
-                        continue;
-                     }
-                     ok = false;
-                  } else if (const_mentions(v, &g->base, 8)) {
-                     ok = false;
+   for (unsigned fi = 0; fi < c->m->num_functions; fi++) {
+      const struct air_function *f = c->m->functions[fi];
+      const bool is_init = f->section && !strcmp(f->section, "air.static_init");
+      for (unsigned bi = 0; bi < f->num_blocks; bi++) {
+         const struct air_block *blk = &f->blocks[bi];
+         for (unsigned ii = 0; ii < blk->num_insts; ii++) {
+            const struct air_inst *in = blk->insts[ii];
+            for (unsigned oi = 0; oi < in->num_operands; oi++) {
+               const struct air_value *v = in->operands[oi];
+               if (!v || (v->kind != AIR_VALUE_GLOBAL && v->kind != AIR_VALUE_CONSTANT))
+                  continue;
+               struct hash_entry *e = v->kind == AIR_VALUE_GLOBAL ? _mesa_hash_table_search(index, v) : NULL;
+               if (e) {
+                  const unsigned g = (unsigned)(uintptr_t)e->data - 1;
+                  const struct air_type *t = c->m->globals[g]->value_type;
+                  if (in->op == AIR_OP_LOAD && oi == 0 && in->base.type == t)
+                     continue;
+                  if (in->op == AIR_OP_STORE && oi == 1 && in->operands[0]->type == t && is_init) {
+                     stores[g]++;
+                     continue;
                   }
+                  ok[g] = false;
+               } else {
+                  const_unfold(index, v, ok, UINT_MAX, 8);
                }
             }
          }
       }
-
-      if (ok && stores == 1)
-         pl->fold = true;
    }
+   for (unsigned i = 0; i < n; i++)
+      if (ok[i] && stores[i] == 1)
+         c->global_plan[i].fold = true;
 }
 
 /* The global this operand IS -- not one it points into. Only a global used
@@ -6384,6 +6728,49 @@ write_constant(struct air_ctx *c, const struct air_type *t, const struct air_val
    default:
       return false;
    }
+}
+
+/* Which scratch bytes known_store may answer for: the program-scope variables in the constant address space, which only a
+ * static initialiser can write -- as long as the module bears that out: a store, a copy or an atomic to that space
+ * anywhere else, and nothing is followed. */
+static void
+plan_known_globals(struct air_ctx *c)
+{
+   bool init = false;
+   for (unsigned fi = 0; fi < c->m->num_functions; fi++) {
+      const struct air_function *f = c->m->functions[fi];
+      if (f->section && !strcmp(f->section, "air.static_init")) {
+         init = true;
+         continue;
+      }
+      for (unsigned bi = 0; bi < f->num_blocks; bi++) {
+         for (unsigned ii = 0; ii < f->blocks[bi].num_insts; ii++) {
+            const struct air_inst *in = f->blocks[bi].insts[ii];
+            const struct air_value *to = NULL;
+            if (in->op == AIR_OP_STORE)
+               to = in->operands[1];
+            else if (in->op == AIR_OP_ATOMICRMW || in->op == AIR_OP_CMPXCHG)
+               to = in->operands[0];
+            else if (in->op == AIR_OP_CALL && in->num_operands > 1 && in->operands[0]->name &&
+                     !strncmp(in->operands[0]->name, "llvm.mem", 8))
+               to = in->operands[1];
+            if (to && to->type && to->type->kind == AIR_TYPE_POINTER && to->type->addrspace == 2)
+               return;
+         }
+      }
+   }
+   if (!init || !c->scratch_size)
+      return;
+   c->known_state = rzalloc_array(c->mem_ctx, uint8_t, c->scratch_size);
+   c->known_bytes = rzalloc_array(c->mem_ctx, uint8_t, c->scratch_size);
+   for (unsigned i = 0; i < c->m->num_globals; i++) {
+      const struct air_global_plan *pl = &c->global_plan[i];
+      const struct air_global *g = c->m->globals[i];
+      if (pl->skip || pl->class != AIR_PTR_SCRATCH || !pl->has_offset || g->addrspace != 2 || type_has_pointer(g->value_type, 8))
+         continue;
+      memset(c->known_state + pl->offset, 1, air_type_alloc_size(c->m, g->value_type));
+   }
+   c->known_size = c->scratch_size;
 }
 
 static void
@@ -6534,6 +6921,7 @@ plan_globals(struct air_ctx *c)
 
    /* after the loop, because it reads the class every global ended up with */
    plan_global_folding(c);
+   plan_known_globals(c);
 }
 
 /* Build the globals as values of the function being translated now. Called for
@@ -6641,8 +7029,40 @@ resolve_computed_locations(struct air_ctx *c)
    return true;
 }
 
+/* the attachments note_computed_color left open, as resolve_computed_locations does for resources */
+static bool
+resolve_computed_colors(struct air_ctx *c)
+{
+   for (unsigned i = 0; i < c->num_computed_colors; i++) {
+      const struct air_computed_color *l = &c->computed_colors[i];
+      const struct air_global_plan *pred = folded_global(c, l->predicate);
+      if (pred && pred->bits == 0)
+         continue;      /* an output's store has the predicate itself (emit_return) */
+      const struct air_global_plan *gpl = folded_global(c, l->global);
+      const char *gname = c->m->globals[l->global]->base.name;
+      if (!gpl)
+         return air_error(c, "interface: the color attachment %s is not a constant of the pipeline", gname ? gname : "?");
+      if (gpl->bits >= MAX_DRAW_BUFFERS)
+         return air_error(c, "interface: the color attachment %s comes to %llu", gname ? gname : "?",
+                          (unsigned long long)gpl->bits);
+      if (l->output) {
+         c->outputs[l->slot].location = FRAG_RESULT_DATA0 + (unsigned)gpl->bits;
+         c->outputs[l->slot].var->data.location = FRAG_RESULT_DATA0 + (unsigned)gpl->bits;
+         c->info->num_render_targets = MAX2(c->info->num_render_targets, (unsigned)gpl->bits + 1);
+      } else {
+         /* in place: the parameter's value is already known by this pointer to whatever reads it */
+         struct air_val *v = c->params[l->slot];
+         if (!color_input(c, l->node, l->slot, l->type, gpl->bits))
+            return false;
+         *v = *c->params[l->slot];
+         c->params[l->slot] = v;
+      }
+   }
+   return true;
+}
+
 static void
-run_static_initializers(struct air_ctx *c)
+translate_static_initializers(struct air_ctx *c)
 {
    for (unsigned i = 0; i < c->m->num_functions; i++) {
       const struct air_function *f = c->m->functions[i];
@@ -6713,6 +7133,14 @@ run_static_initializers(struct air_ctx *c)
  * store this scan cannot attribute to a declared buffer marks every device buffer in
  * the module, because the alternative to over-refusing one draw is dropping a write.
  */
+static void
+run_static_initializers(struct air_ctx *c)
+{
+   c->in_static_init = c->static_init_certain = c->fn_is_static_init = true;
+   translate_static_initializers(c);
+   c->in_static_init = c->fn_is_static_init = false;
+}
+
 static void
 device_writes_from_ir(nir_shader *nir, struct air_shader_info *info)
 {
@@ -6819,6 +7247,272 @@ keep_info(void *mem_ctx, struct air_shader_info *info)
          info->notes[i] = ralloc_strdup(mem_ctx, info->notes[i]);
    }
    info->entry_point = ralloc_strdup(mem_ctx, info->entry_point);
+}
+
+/* (relish 393) the choice an instruction's texture (image, or with `sampler` the sampler) is; NULL: none */
+static const struct air_choice *
+instr_choice(struct air_ctx *c, nir_instr *instr, bool sampler, nir_def **index)
+{
+   unsigned n = 0;
+   if (instr->type == nir_instr_type_tex) {
+      nir_tex_instr *t = nir_instr_as_tex(instr);
+      n = sampler ? t->sampler_index : t->texture_index;
+      const int s = nir_tex_instr_src_index(t, sampler ? nir_tex_src_sampler_offset : nir_tex_src_texture_offset);
+      if (n < AIR_CHOICE || s < 0)
+         return NULL;
+      *index = t->src[s].src.ssa;
+   } else if (instr->type == nir_instr_type_intrinsic && !sampler) {
+      nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+      switch (in->intrinsic) {
+      case nir_intrinsic_image_load:
+      case nir_intrinsic_image_store:
+      case nir_intrinsic_image_size:
+      case nir_intrinsic_image_levels:
+      case nir_intrinsic_image_samples:
+         break;
+      default:
+         return NULL;
+      }
+      nir_alu_instr *add = nir_def_as_alu_or_null(in->src[0].ssa);
+      if (!add || add->op != nir_op_iadd || !nir_src_is_const(add->src[1].src))
+         return NULL;
+      n = nir_src_as_uint(add->src[1].src);
+      nir_alu_instr *shl = nir_def_as_alu_or_null(add->src[0].src.ssa);
+      if (n < AIR_CHOICE || !shl || shl->op != nir_op_ishl)
+         return NULL;
+      *index = shl->src[0].src.ssa;
+   } else {
+      return NULL;
+   }
+   return n - AIR_CHOICE < c->num_choices ? &c->choices[n - AIR_CHOICE] : NULL;
+}
+
+static nir_def *
+emit_choice(nir_builder *b, nir_instr *instr, bool sampler, const struct air_choice *ch, nir_def *index, unsigned i, bool all)
+{
+   nir_if *f = NULL;
+   if (i + 1 < ch->num && !all)
+      f = nir_push_if(b, nir_ieq_imm(b, index, i));
+   nir_def *fixed = nir_imm_int(b, ch->binding[i]);
+   nir_instr *one = nir_instr_clone(b->shader, instr);
+   nir_builder_instr_insert(b, one);
+   nir_def *def = NULL;
+   if (one->type == nir_instr_type_tex) {
+      nir_tex_instr *t = nir_instr_as_tex(one);
+      nir_tex_instr_remove_src(t, nir_tex_instr_src_index(t, sampler ? nir_tex_src_sampler_offset : nir_tex_src_texture_offset));
+      *(sampler ? &t->sampler_index : &t->texture_index) = ch->binding[i];
+      def = &t->def;
+   } else {
+      nir_intrinsic_instr *in = nir_instr_as_intrinsic(one);
+      nir_src_rewrite(&in->src[0], fixed);
+      def = nir_intrinsic_infos[in->intrinsic].has_dest ? &in->def : NULL;
+   }
+   if (i + 1 == ch->num)
+      return def;
+   if (f)
+      nir_push_else(b, f);
+   nir_def *rest = emit_choice(b, instr, sampler, ch, index, i + 1, all);
+   if (!f)
+      return nir_bcsel(b, nir_ieq_imm(b, index, i), def, rest);
+   nir_pop_if(b, f);
+   return def ? nir_if_phi(b, def, rest) : NULL;
+}
+
+/* (relish 393) A texture, image or sampler chosen at run time: a branch for each it can be. The hardware can index its
+ * descriptors, but only with one index for the whole wave, and gallium's slots are handed out by what a shader names. */
+static void
+lower_handle_choices(struct air_ctx *c)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(c->nir);
+   nir_builder b = nir_builder_create(impl);
+   for (int sampler = 0; sampler < 2; sampler++) {
+      struct util_dynarray list;
+      util_dynarray_init(&list, c->mem_ctx);
+      nir_def *index = NULL;
+      nir_foreach_block (block, impl)
+         nir_foreach_instr (instr, block)
+            if (instr_choice(c, instr, sampler, &index))
+               util_dynarray_append(&list, instr);
+      util_dynarray_foreach (&list, nir_instr *, it) {
+         nir_instr *instr = *it;
+         const struct air_choice *ch = instr_choice(c, instr, sampler, &index);
+         b.cursor = nir_before_instr(instr);
+         /* a fragment shader's sample takes its level from its neighbours, which a branch may leave out: all are taken */
+         const bool all = instr->type == nir_instr_type_tex && c->nir->info.stage == MESA_SHADER_FRAGMENT &&
+                          nir_tex_instr_has_implicit_derivative(nir_instr_as_tex(instr));
+         nir_def *def = emit_choice(&b, instr, sampler, ch, index, 0, all);
+         if (def)
+            nir_def_rewrite_uses(nir_instr_def(instr), def);
+         nir_instr_remove(instr);
+      }
+   }
+   nir_progress(true, impl, nir_metadata_none);
+}
+
+static bool
+is_group_barrier(const nir_instr *instr)
+{
+   return instr->type == nir_instr_type_intrinsic &&
+          nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_barrier &&
+          nir_intrinsic_execution_scope(nir_instr_as_intrinsic(instr)) == SCOPE_WORKGROUP;
+}
+
+static bool
+cf_node_jumps(nir_cf_node *node)
+{
+   nir_foreach_block_in_cf_node (block, node)
+      nir_foreach_instr (instr, block)
+         if (instr->type == nir_instr_type_jump)
+            return true;
+   return false;
+}
+
+/* (relish 392) The copies of an imageblock's slices to textures. A Metal kernel has one thread of the group make each,
+ * after a barrier: `if (all(tid == 0)) imageblock.write(slice, tid_in_grid)`. Copying the block's pixels one after the other there
+ * would leave the other threads idle, so that thread only notes the arguments; they go to threadgroup memory, and every
+ * thread copies the pixels at its own place in the block (more than one when the block is larger than the group).
+ *
+ * That takes a barrier, where the whole group must arrive: after the outermost branch that the copy is in and that
+ * directly follows a barrier of the kernel's own in the same list of the control flow, with no jump in between. */
+static bool
+lower_imageblock_writes(struct air_ctx *c)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(c->nir);
+   nir_builder bld = nir_builder_create(impl), *b = &bld;
+   nir_cf_node *after[ARRAY_SIZE(c->ib_writes)] = { 0 };
+   nir_instr *bar[ARRAY_SIZE(c->ib_writes)] = { 0 };
+
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic || nir_instr_as_intrinsic(instr)->intrinsic != nir_intrinsic_store_deref)
+            continue;
+         nir_variable *var = nir_intrinsic_get_var(nir_instr_as_intrinsic(instr), 0);
+         unsigned w = 0;
+         while (w < c->num_ib_writes && c->ib_writes[w].did != var)
+            w++;
+         if (w == c->num_ib_writes)
+            continue;
+         if (bar[w])
+            return air_error(c, "imageblock: a copy that is there twice");
+         for (nir_cf_node *n = &block->cf_node; n && n->type != nir_cf_node_function && !bar[w]; n = n->parent) {
+            if (n->type == nir_cf_node_block)
+               continue;
+            for (nir_cf_node *p = nir_cf_node_prev(n); p && !bar[w]; p = nir_cf_node_prev(p)) {
+               if (p->type == nir_cf_node_block)
+                  nir_foreach_instr_reverse (i, nir_cf_node_as_block(p))
+                     if (is_group_barrier(i)) {
+                        bar[w] = i;
+                        break;
+                     }
+               if (!bar[w] && cf_node_jumps(p))
+                  break;
+            }
+            after[w] = n;
+         }
+         if (!bar[w] || cf_node_jumps(after[w]))
+            return air_error(c, "imageblock: a copy to a texture that no branch behind a barrier holds");
+      }
+   }
+
+   for (unsigned w = 0; w < c->num_ib_writes; w++) {
+      if (!bar[w])
+         continue;
+      nir_cf_node *at = after[w];
+      nir_instr *barrier = bar[w];
+      bool loops = false;
+      for (nir_cf_node *n = at->parent; n; n = n->parent)
+         loops |= n->type == nir_cf_node_loop;
+
+      /* before the barrier: no copy yet */
+      b->cursor = nir_before_instr(barrier);
+      nir_def *none = nir_imm_int(b, 0);
+      for (unsigned k = w; k < c->num_ib_writes; k++)
+         if (after[k] == at && bar[k] == barrier)
+            nir_store_var(b, c->ib_writes[k].did, none, 1);
+      nir_push_if(b, nir_ieq_imm(b, nir_load_local_invocation_index(b), 0));
+      for (unsigned k = w; k < c->num_ib_writes; k++)
+         if (after[k] == at && bar[k] == barrier)
+            nir_store_shared(b, none, nir_imm_int(b, c->ib_records + 32 * k), .base = 0, .write_mask = 1, .align_mul = 32);
+      nir_pop_if(b, NULL);
+      nir_intrinsic_instr *bi = nir_instr_as_intrinsic(barrier);
+      nir_intrinsic_set_memory_modes(bi, nir_intrinsic_memory_modes(bi) | nir_var_mem_shared);
+      nir_intrinsic_set_memory_semantics(bi, NIR_MEMORY_ACQ_REL);
+      nir_intrinsic_set_memory_scope(bi, SCOPE_WORKGROUP);
+
+      /* after the branch: the arguments to everyone */
+      b->cursor = nir_after_cf_node(at);
+      for (unsigned k = w; k < c->num_ib_writes; k++) {
+         if (after[k] != at || bar[k] != barrier)
+            continue;
+         const struct air_ib_write *iw = &c->ib_writes[k];
+         nir_def *did = nir_load_var(b, iw->did);
+         nir_push_if(b, nir_ine_imm(b, did, 0));
+         nir_def *xy = nir_load_var(b, iw->at), *wh = nir_load_var(b, iw->size);
+         nir_store_shared(b, nir_vec4(b, did, nir_channel(b, wh, 0), nir_channel(b, wh, 1), nir_channel(b, xy, 2)),
+                          nir_imm_int(b, c->ib_records + 32 * k), .base = 0, .write_mask = 0xf, .align_mul = 32);
+         nir_store_shared(b, nir_vec3(b, nir_channel(b, xy, 0), nir_channel(b, xy, 1), nir_channel(b, xy, 3)),
+                          nir_imm_int(b, c->ib_records + 32 * k + 16), .base = 0, .write_mask = 0x7, .align_mul = 16);
+         nir_pop_if(b, NULL);
+      }
+      nir_barrier(b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
+      nir_def *r0[ARRAY_SIZE(c->ib_writes)], *r1[ARRAY_SIZE(c->ib_writes)];
+      for (unsigned k = w; k < c->num_ib_writes; k++) {
+         if (after[k] != at || bar[k] != barrier)
+            continue;
+         r0[k] = nir_load_shared(b, 4, 32, nir_imm_int(b, c->ib_records + 32 * k), .base = 0, .align_mul = 32);
+         r1[k] = nir_load_shared(b, 3, 32, nir_imm_int(b, c->ib_records + 32 * k + 16), .base = 0, .align_mul = 16);
+      }
+      if (loops) /* the next round clears them */
+         nir_barrier(b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
+                     .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
+
+      nir_def *tid = nir_load_local_invocation_id(b), *group = nir_load_workgroup_size(b);
+      nir_def *block = nir_load_ray_launch_size(b), *part = nir_load_ray_launch_id(b);
+      for (unsigned k = w; k < c->num_ib_writes; k++) {
+         if (after[k] != at || bar[k] != barrier)
+            continue;
+         const struct air_ib_write *iw = &c->ib_writes[k];
+         nir_push_if(b, nir_ine_imm(b, nir_channel(b, r0[k], 0), 0));
+         nir_variable *iv[2];
+         nir_def *size[2], *rounds[2], *p[2];
+         for (int d = 0; d < 2; d++) {
+            size[d] = iw->sized ? nir_channel(b, r0[k], 1 + d) : nir_channel(b, part, d);
+            nir_def *g = nir_channel(b, group, d);
+            rounds[d] = nir_udiv(b, nir_iadd(b, size[d], nir_iadd_imm(b, g, -1)), g);
+            iv[d] = nir_local_variable_create(impl, glsl_uint_type(), NULL);
+         }
+         for (int d = 1; d >= 0; d--) {
+            nir_store_var(b, iv[d], nir_imm_int(b, 0), 1);
+            nir_push_loop(b);
+            nir_def *i = nir_load_var(b, iv[d]);
+            nir_break_if(b, nir_uge(b, i, rounds[d]));
+            p[d] = nir_iadd(b, nir_channel(b, tid, d), nir_imul(b, i, nir_channel(b, group, d)));
+         }
+         nir_push_if(b, nir_iand(b, nir_ult(b, p[0], size[0]), nir_ult(b, p[1], size[1])));
+         nir_def *pixel = nir_iadd(b, nir_imul(b, p[1], nir_channel(b, block, 0)), p[0]);
+         nir_def *off = nir_iadd(b, nir_channel(b, r1[k], 2), nir_imul_imm(b, pixel, c->ib_stride));
+         const unsigned align = 1u << (ffs(c->ib_stride | iw->comps * iw->bits / 8) - 1);
+         nir_def *v = nir_load_shared(b, iw->comps, iw->bits, off, .base = 0, .align_mul = align);
+         nir_def *x = nir_iadd(b, nir_channel(b, r1[k], 0), p[0]), *y = nir_iadd(b, nir_channel(b, r1[k], 1), p[1]);
+         nir_def *zero = nir_imm_int(b, 0);
+         nir_image_store(b, nir_imm_int(b, iw->image),
+                         nir_vec4(b, x, y, iw->is_array ? nir_channel(b, r0[k], 3) : zero, zero), zero,
+                         nir_pad_vector(b, v, 4), zero, .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = iw->is_array,
+                         .src_type = iw->type);
+         nir_pop_if(b, NULL);
+         for (int d = 0; d < 2; d++) {
+            nir_store_var(b, iv[d], nir_iadd_imm(b, nir_load_var(b, iv[d]), 1), 1);
+            nir_pop_loop(b, NULL);
+         }
+         nir_pop_if(b, NULL);
+      }
+      for (unsigned k = w + 1; k < c->num_ib_writes; k++)
+         if (after[k] == at && bar[k] == barrier)
+            bar[k] = NULL;
+   }
+   nir_progress(true, impl, nir_metadata_none);
+   return true;
 }
 
 nir_shader *
@@ -6983,6 +7677,11 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
 
    if (!c.error[0])
       plan_globals(&c);
+   if (!c.error[0] && c.ib_stride) {
+      c.ib_records = c.shared_size = ALIGN_POT(c.shared_size, 16);
+      c.shared_size += 32 * ARRAY_SIZE(c.ib_writes);
+      c.info->imageblock_stride = c.ib_stride;
+   }
    if (!c.error[0] && c.tg_param_plus1) {
       /* the threadgroup argument past the static arrays, 16-aligned as Metal
        * aligns threadgroup memory; the value is shared with every use of the
@@ -7000,6 +7699,8 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
       run_static_initializers(&c);
    if (!c.error[0])
       resolve_computed_locations(&c);
+   if (!c.error[0])
+      resolve_computed_colors(&c);
 
    if (!c.error[0]) {
       if (stitch) {
@@ -7091,6 +7792,16 @@ interface_read:
       NIR_PASS(_, c.nir, nir_inline_functions);
       NIR_PASS(_, c.nir, nir_opt_deref);
       nir_remove_non_entrypoints(c.nir);
+   }
+
+   if (c.num_choices)
+      lower_handle_choices(&c);
+   if (c.num_ib_writes && !lower_imageblock_writes(&c)) {
+      if (error)
+         *error = ralloc_strdup(mem_ctx, c.error);
+      ralloc_free(c.nir);
+      ralloc_free(ctx);
+      return NULL;
    }
 
    /* GPU-39: promote function_temp variables to SSA unconditionally (not only

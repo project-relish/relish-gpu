@@ -55,7 +55,16 @@ enum air_ptr_class {
     * on (air_to_nir.c, slot_at_zero).
     */
    AIR_PTR_SLOT,
+
+   /* (relish 393) an argument that is an ARRAY of textures or samplers (`array<texture2d<half>, 8>`, a byval pointer to its
+    * handles): .binding is its number in air_ctx.handles, .offset the byte offset, 8 a handle. A load names one of them. */
+   AIR_PTR_HANDLES,
 };
+
+/* (relish 393) A texture or sampler chosen at run time has a binding from here up: air_ctx.choices[binding - AIR_CHOICE].
+ * lower_handle_choices makes a branch for each it can be, once the control flow is a tree. */
+#define AIR_CHOICE 0x1000u
+#define AIR_MAX_CHOICE 32
 
 /* relish-gpu (327): the binding of air.get_read_sampler's handle, which no sampler slot has */
 #define AIR_READ_SAMPLER 0xfffffffeu
@@ -135,6 +144,15 @@ struct air_argbuf {
    struct air_argbuf_member *members;
 };
 
+/* (relish 388) a function translated for a call's known arguments (translate_callee) */
+struct air_known_fn {
+   struct air_known_fn *next;
+   const struct air_function *f;
+   nir_function *fn;
+   size_t size;
+   const void *known;
+};
+
 struct air_ctx {
    void *mem_ctx;
    const struct air_module *m;
@@ -153,6 +171,12 @@ struct air_ctx {
    struct hash_table *phi_cursors;
    /* phi -> nir register decl */
    struct hash_table *phi_regs;
+   struct air_known_fn *known_fns;
+
+   /* (relish 388) scratch bytes the static initialisers set for good (known_store): 0 not followed, 1 unknown, 2 known */
+   uint8_t *known_state, *known_bytes;
+   unsigned known_size;
+   bool in_static_init, fn_is_static_init, static_init_certain;
    /* Where this function's constants are built: the top of its entry block,
     * which dominates every use of them. air_get caches a constant the first
     * time it is asked for, so the def has to be somewhere every later block
@@ -268,9 +292,35 @@ struct air_ctx {
       const struct air_value *predicate;
    } *outputs;
 
+   unsigned num_handles;
+   struct air_handles {
+      enum air_ptr_class class;   /* TEXTURE or SAMPLER */
+      unsigned base, count;
+      bool is_image;
+   } handles[16];
+   unsigned num_choices;
+   struct air_choice {
+      unsigned num;
+      unsigned binding[AIR_MAX_CHOICE];
+      nir_def *index;             /* which of them */
+   } *choices;
+
    unsigned scratch_size;
    unsigned shared_size;
    unsigned tg_param_plus1;   /* the [[threadgroup(0)]] argument's parameter + 1; 0 none */
+
+   /* (relish 392) An explicit imageblock: threadgroup memory of ib_stride bytes a pixel, whose size and place the runtime
+    * gives with the dispatch (nir_air.h). Each copy of a slice of it to a texture notes its arguments in variables, and
+    * lower_imageblock_writes has every thread copy its own pixel. */
+   unsigned ib_stride;        /* 0: the kernel has none */
+   unsigned ib_records;       /* where in threadgroup memory the copies' arguments go */
+   unsigned num_ib_writes;
+   struct air_ib_write {
+      nir_variable *did, *at, *size;   /* at: x, y, layer, the slice's offset */
+      unsigned image, comps, bits;
+      nir_alu_type type;
+      bool is_array, sized;
+   } ib_writes[8];
 
    /* (upstream 80dfcc2e) A resource whose air.location_index is not a number but a program-scope
     * variable its air.static_init computes from function constants
@@ -287,6 +337,18 @@ struct air_ctx {
       unsigned resource;     /* c->info->resources[resource] */
    } computed_locations[192];  /* (VideoToolbox's VTMTSComputeFunction has more than 32) */
    unsigned num_computed_locations;
+
+   /* (relish 386) The same for the colour attachment of a `[[color(n)]]` input or output: RenderBox computes n from its
+    * function constants (`!"air.render_target", ptr addrspace(2) @..., ...`). An input's value stays undefined when its
+    * predicate folds to false. */
+   struct air_computed_color {
+      const struct air_md *node;
+      const struct air_type *type;   /* an input's */
+      int global, predicate;
+      bool output;
+      unsigned slot;                 /* c->params[slot] of an input, c->outputs[slot] of an output */
+   } computed_colors[32];
+   unsigned num_computed_colors;
 
    /* module-scope variables, by their air_global */
    struct hash_table *globals;

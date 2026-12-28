@@ -1,0 +1,78 @@
+relish-gpu: the BO cache keeps at most 384 MB of idle buffers a process. It had no limit but age (12 s, patch 0041).
+No compiled shader changes.
+X-Relish-Cache-Id: same
+
+diff -ru a/src/freedreno/drm/freedreno_bo_cache.c b/src/freedreno/drm/freedreno_bo_cache.c
+--- a/src/freedreno/drm/freedreno_bo_cache.c	2026-12-28 12:30:54.712001307 +0000
++++ b/src/freedreno/drm/freedreno_bo_cache.c	2026-12-28 12:30:54.720001307 +0000
+@@ -30,9 +30,15 @@
+       }                                                         \
+    } while (0)
+ 
++/* relish-gpu (0049): what the caches of this process hold, idle, and the most they may: 12 s (0041) of an animation whose
++ * full-screen textures have another size each frame came to gigabytes. */
++int64_t fd_bo_cached_bytes;
++#define RELISH_BO_CACHE_MAX (384ll << 20)
++
+ static void
+ bo_remove_from_bucket(struct fd_bo_bucket *bucket, struct fd_bo *bo)
+ {
++   p_atomic_add(&fd_bo_cached_bytes, -(int64_t)bo->size);
+    list_delinit(&bo->node);
+    BO_CACHE_DEC(bucket, count);
+ }
+@@ -340,6 +346,40 @@
+    return NULL;
+ }
+ 
++/* relish-gpu (0049): over the most, the longest unused go (of the same second: the largest), down to three quarters of it */
++static void
++trim_cache(struct fd_bo_cache *cache)
++{
++   if (p_atomic_read(&fd_bo_cached_bytes) <= RELISH_BO_CACHE_MAX)
++      return;
++
++   struct list_head freelist;
++   list_inithead(&freelist);
++
++   simple_mtx_lock(&cache->lock);
++   while (p_atomic_read(&fd_bo_cached_bytes) > RELISH_BO_CACHE_MAX / 4 * 3) {
++      struct fd_bo_bucket *from = NULL;
++      for (int i = 0; i < cache->num_buckets; i++) {
++         struct fd_bo_bucket *bucket = &cache->cache_bucket[i];
++         if (!list_is_empty(&bucket->list) &&
++             (!from || first_bo(&bucket->list)->free_time <= first_bo(&from->list)->free_time))
++            from = bucket;
++      }
++      if (!from)
++         break;
++      struct fd_bo *bo = first_bo(&from->list);
++      VG_BO_OBTAIN(bo);
++      bo_remove_from_bucket(from, bo);
++      BO_CACHE_INC(from, expired);
++      p_atomic_inc(&fd_bo_cache_stat[6]);
++      list_addtail(&bo->node, &freelist);
++      fd_alloc_log(bo, FD_ALLOC_CACHE, FD_ALLOC_NONE);
++   }
++   simple_mtx_unlock(&cache->lock);
++
++   fd_bo_del_list_nocache(&freelist);
++}
++
+ int
+ fd_bo_cache_free(struct fd_bo_cache *cache, struct fd_bo *bo)
+ {
+@@ -363,11 +403,13 @@
+ 
+       simple_mtx_lock(&cache->lock);
+       list_addtail(&bo->node, &bucket->list);
++      p_atomic_add(&fd_bo_cached_bytes, (int64_t)bo->size);
+       BO_CACHE_INC(bucket, count);
+       simple_mtx_unlock(&cache->lock);
+ 
+       fd_alloc_log(bo, FD_ALLOC_ACTIVE, FD_ALLOC_CACHE);
+       fd_bo_cache_cleanup(cache, time.tv_sec);
++      trim_cache(cache);
+       p_atomic_inc(&fd_bo_cache_stat[4]);
+ 
+       return 0;

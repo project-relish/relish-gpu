@@ -143,6 +143,8 @@ pub struct rg_pass_color {
     pub resolve: *mut rg_texture,
     pub resolve_level: u32,
     pub resolve_slice: u32,
+    /// into it upside down (OpenGL's yInvert)
+    pub resolve_flip: u32,
 }
 
 #[repr(C)]
@@ -156,6 +158,18 @@ pub struct rg_pass_desc {
     pub stencil_clear: u32,
     pub clear_depth: f64,
     pub clear_stencil: u32,
+    /// the stencil attachment when it is a texture of its own
+    pub stencil: *mut rg_texture,
+}
+
+/// Metal's private OpenGL state (relish_gallium.h rg_gl)
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct rg_gl {
+    pub flags: u32,
+    pub alpha_func: u32,
+    pub alpha_ref: f32,
+    pub invert: u32,
 }
 
 #[repr(C)]
@@ -195,6 +209,7 @@ extern "C" {
 
     pub fn rg_buffer_create(dev: *mut rg_device, size: u64) -> *mut rg_buffer;
     pub fn rg_buffer_contents(buf: *mut rg_buffer) -> *mut c_void;
+    pub fn rg_buffer_cpu_sync(dev: *mut rg_device, buf: *mut rg_buffer, write: bool);
     pub fn rg_buffer_destroy(dev: *mut rg_device, buf: *mut rg_buffer);
     pub fn rg_buffer_create_user(dev: *mut rg_device, ptr: *mut c_void, size: u64) -> *mut rg_buffer;
     pub fn rg_cpu_cache_flush(ptr: *const c_void, size: u64);
@@ -252,6 +267,24 @@ extern "C" {
         fs_out: *mut *mut rg_shader,
         native: *mut rg_air_native,
     ) -> i32;
+    /// a pipeline's native shaders built or loaded on this thread, without the driver lock (384): 1 ready, -1 refused
+    pub fn rg_air_prepare(
+        dev: *mut rg_device,
+        key: u64,
+        vs: *const rg_air_stage_in,
+        fs: *const rg_air_stage_in,
+        locs: *const u32,
+        nlocs: u32,
+    ) -> i32;
+    /// a Metal kernel from its AIR (391), translated or read from the cache; no driver lock needed
+    pub fn rg_air_kernel_create(dev: *mut rg_device, stage: *const rg_air_stage_in, why: *mut c_char, whylen: usize) -> *mut rg_air_kernel;
+    pub fn rg_air_kernel_destroy(k: *mut rg_air_kernel);
+    /// it takes a state per threadgroup size (a barrier, threadgroup memory)
+    pub fn rg_air_kernel_is_sized(k: *const rg_air_kernel) -> bool;
+    pub fn rg_air_kernel_info(dev: *mut rg_device, k: *const rg_air_kernel, out: *mut rg_air_cs_info);
+    pub fn rg_air_kernel_state(dev: *mut rg_device, k: *const rg_air_kernel, size: *const u32, tg_len: u32, srgb: u32, ib: *const u32) -> *mut rg_compute;
+    pub fn rg_set_image_view(dev: *mut rg_device, index: u32, tex: *mut rg_texture);
+    pub fn rg_texture_is_srgb(tex: *mut rg_texture) -> bool;
     /// queues a Metal function's AIR for the shadow worker (AIR frontend + ir3, logged, kept nowhere); copies its inputs
     pub fn rg_air_shadow(
         dev: *mut rg_device,
@@ -401,6 +434,7 @@ extern "C" {
     );
     pub fn rg_set_scissor(dev: *mut rg_device, x: u32, y: u32, w: u32, h: u32);
     pub fn rg_set_raster(dev: *mut rg_device, cull: u32, winding: u32, fill: u32, depth_clamp: u32);
+    pub fn rg_set_gl(dev: *mut rg_device, gl: *const rg_gl);
     pub fn rg_set_depth_bias(dev: *mut rg_device, bias: f32, slope: f32, clamp: f32);
     pub fn rg_dsa_create(dev: *mut rg_device, desc: *const rg_dsa_desc) -> *mut rg_dsa;
     pub fn rg_dsa_destroy(dev: *mut rg_device, dsa: *mut rg_dsa);
@@ -481,7 +515,59 @@ pub struct rg_air_native {
     pub img: [u32; 2],
     pub fbfetch: u32,
     pub fixed: [[*mut rg_sampler; 16]; 2],
+    /// 384: the Metal vertex attributes read, those read as floats, the color attachments written, RG_AIR_FACT_*
+    pub attrs: u32,
+    pub attrs_float: u32,
+    pub colors: u32,
+    pub facts: u32,
+    /// 393: the Metal texture in each slot of a stage
+    pub tex_from: [[u8; 32]; 2],
 }
+
+/// a kernel from its AIR (relish_gallium.h rg_air_kernel)
+#[repr(C)]
+pub struct rg_air_kernel {
+    _p: [u8; 0],
+}
+
+/// what a kernel from its AIR has bound, by gallium slot (relish_gallium.h rg_air_cs_info)
+#[repr(C)]
+pub struct rg_air_cs_info {
+    pub ncb: u32,
+    pub nsb: u32,
+    pub ntex: u32,
+    pub nsmp: u32,
+    pub nimg: u32,
+    pub cb: [u8; 14],
+    pub sb: [u8; 32],
+    pub tex: [u8; 32],
+    pub smp: [u8; 16],
+    pub img: [u8; 16],
+    pub sized: u32,
+    pub tg_arg: u32,
+    pub simd: u32,
+    pub ib_stride: u32,
+    pub fixed: [*mut rg_sampler; 16],
+}
+
+/// a kernel's constant buffer 0 (relish_gallium.h rg_air_cs_push)
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct rg_air_cs_push {
+    pub cb_offset: [u32; 16],
+    pub sb_offset: [u32; 32],
+    pub size: [u32; 4],
+    pub groups: [u32; 4],
+    pub threads: [u32; 4],
+    pub base: [u32; 4],
+}
+
+pub const RG_AIR_FACT_DISCARD: u32 = 1;
+pub const RG_AIR_FACT_SAMPLE_MASK: u32 = 2;
+pub const RG_AIR_FACT_FS_WRITES: u32 = 4;
+pub const RG_AIR_FACT_VS_WRITES: u32 = 8;
+/// in `nlocs`: the locations are the vertex descriptor's attributes, the shader's live ones become the elements
+pub const RG_AIR_OWN_ATTRS: u32 = 0x8000_0000;
 
 impl Default for rg_air_native {
     fn default() -> Self {
@@ -492,6 +578,11 @@ impl Default for rg_air_native {
             smp: [0; 2],
             img: [0; 2],
             fbfetch: 0,
+            attrs: 0,
+            attrs_float: 0,
+            colors: 0,
+            facts: 0,
+            tex_from: [[0; 32]; 2],
             fixed: [[std::ptr::null_mut(); 16]; 2],
         }
     }

@@ -289,7 +289,7 @@ textures (no-copy buffer over the surface, linear texture over the buffer): samp
   constants or has a static initializer is imported from a specialized copy of the module (values bound, initializers
   evaluated, the kept bodies run through SCCP), as the newer linker does; the old one refused it ("Linking (custom_fn);
   needs NotImplemented", iconservicesagent's Core Image effects, so System Settings drew no icons). A fourth
-  (`metal-work/m2v-core-image-library.patch`): Core Image kernel libraries (metallib file type 1, `metallib -cikernel`)
+  (`metal-work/m2v-core-image-library.patch`; `m2v-opengl.patch` is 375's): Core Image kernel libraries (metallib file type 1, `metallib -cikernel`)
   load: their kernels are extern functions (`TYPE` 5, `FunctionStage::Extern`, function type 4 to the frontend) over one
   shared module, their `HASH` is kept raw and the content key computed (Apple's tool writes another value), and their
   functions may share one empty metadata record; refused before as `LibraryKind(1)`, so Core Image's own kernels
@@ -854,6 +854,195 @@ textures (no-copy buffer over the surface, linear texture over the buffer): samp
 - 369 (patch 0044): the frame always goes to sysmem again, as up to 367; the test switch stays. In the same recording, with
   that rule: 7.5 ms of GPU a frame (median), 12.6 (p90), 15.2 (p95) against the 11.1 ms of 90 Hz. Before the December GPU
   work it was ~10 and 18.
+- 401 (not tested yet, 2026-12-28; nmb.rs glass_snap, render.rs path): with the glass log on, the picture of a settled App Library and dock and the two images their glass read
+  (/tmp/relish-glass-*), and for each fill its pipeline, shaders and where its uniforms are.
+- 400 (works, 2026-12-28; nmb.rs glass_fills, glass_after): the glass log gives each frosted fill's uniforms, whether they changed before the GPU was done, what colour the surface
+  has there afterwards, and what Core Animation reads back: iOS asking for clear glass, a uniform buffer used again too early, or the same draw coming out different.
+- 399 (works: backboardd 1.0-1.3 GB instead of 3.3, free memory 44 % with Minecraft instead of 26; the glass still flickers, 2026-12-28; nmb.rs, lib.rs, patch 0049): **textures wrongly "aliasable".** Metal's makeAliasable was kept in a list of addresses that nothing was ever taken out of: each
+  new texture at an address used before said its contents may be gone, and was parked instead of reused, more of them the longer and busier the process, until a respring. It is a mark on
+  the texture now, gone when the heap gives it out again; an aliasable one no longer counts in its heap's usedSize. And memory: 398's log showed backboardd at 3336 MB of buffers 17 s after
+  it started. Parked textures: at most 128 MB a heap (were 64 of any size); idle buffers in freedreno's cache: at most 384 MB a process (had only an age, 12 s).
+- 398 (works, the glass still goes clear, 2026-12-28; patch 0048, nmb.rs glass_reads, darwin_bo.c note_um): the numbers that name a texture's descriptors in freedreno's state cache are never used twice.
+  They came from an allocator without a lock that gives numbers again at once: two live views with one number make a draw read the other's texture until the process ends, which would fit
+  the glass that stays clear until a respring (not proven). A texture whose memory was exchanged after it was bound is brought up to date. Both are logged ("texture state put right").
+  The glass log names what the fill reads and when that was drawn; each process logs what it holds of system memory every 128 MB.
+- 397 (works, 2026-12-28; nmb.rs glass_log): `/var/local/relish-nmb-glass-log`, a line a frame saying whether Liquid Glass's frosted fill was drawn
+  (ProjectRelish `scripts/ios/glass-log.sh`). The fill itself is right: 14 recorded draws gave the same picture on the phone and on a Mac's GPU.
+- 396 (installed 2026-12-27, draws everything; works: 3014 of the pool's 3015 MB stay free; darwin_bo.c um_bo_new): **unified memory.** Buffers come from the system's own memory (a write-combined memory object, imported
+  like an app's surface) instead of the kernel's 3 GB GPU pool, which is the fallback now. `/var/local/relish-nmb-pool-first`: the pool first, as before. Each process
+  logs the first one: "buffers from system memory". Needs a kernel from relish73 on.
+- 395 (works, 2026-12-27: 1179x2556 no longer freezes; darwin_device.c note_slow_wait, darwin_bo.c darwin_bo_new): **a frozen SpringBoard at larger resolutions.** With
+  all 8 kernel job slots taken, submit_chunk waits for the oldest job with submit_lock held; when that took over 20 ms, note_slow_wait took the same
+  lock for its log line, so the submit thread waited for itself, and everything that finished GPU work waited for it. It reads without the lock now.
+  A refused buffer of up to 1 MB is asked again for up to a second: freedreno does not check those and crashed.
+- 394 (installed 2026-12-26: the camera service's metal2vulkan pipelines are 4 of 920 compute and, of drawing, two that it makes later; `many` is right, photos look normal; patches/mesa/0047, relish_gallium.c rg_air_texture_slots, RG_AIR_CS_TEX): **32 textures a stage, and a wrong texture past the
+  16th.** freedreno finds the texture state of a draw it made before by a key with 16 places, while a stage can bind 32: the 17th texture's place
+  was the first sampler's, so a draw that differed from an earlier one only in its 17th or 18th texture took that one's state, old texture
+  included. The camera's photo fusion reads 17 and 18 in 16 of its 56 recorded shaders, on metal2vulkan's path as well. The key has 32 places now,
+  and the walks over the cached states stop at the textures in use (they compared 16 whatever a state had). With that the shaders from the AIR
+  frontend may read 32 too: all 56 of the fusion's pairs compile. Also median3. Test: `many` in `compute-test.sh`, three dispatches that
+  differ in textures 16 and 17 alone.
+- 393 (works, 2026-12-26: of the camera service's pipelines 10 of 1,632 compute and 130 of 1,398 drawing still through metal2vulkan; air_to_nir.c lower_handle_choices, load_handle, translate_handles, air_intrinsics.c tex_handle): **textures and samplers
+  chosen at run time**, 14 of the 17 camera kernels 392 left: picked out of an argument that is an array of them (`array<texture2d<half>, 8>`), by a
+  condition, or round a loop. The frontend keeps such a pointer as a choice between the bindings it can be, as it did for buffers; each use becomes a
+  branch for each (a fragment shader's implicit-level sample takes all and picks one). Offline, with the bitcode from the phone: 88 of the
+  camera service's 91 recipes that metal2vulkan had compile; 2,795 of the 3,100 other kernels (2,790 with 392, those unchanged), the 1,067
+  interface shader pairs that compiled unchanged. Left: the raw demosaic's SIMD shuffles with a window (2 kernels), one with
+  constants in an argument buffer, and some of the camera's fusion below. The phone's first run of the test for this (`pick`) was refused: the compiler
+  copies a handle as a 64-bit number (a load of i64, ptrtoint, inttoptr); it stays the handle now, which RawDFSyntheticReference needed too.
+  Also (rg_air_texture_slots, rg_air_native.tex_from): the camera's photo fusion draws with textures numbered up to 31, past the 16 slots a stage
+  has, though most of its specialized shaders read 16 or fewer: those past the end go to free slots now. 40 of its 56 recorded shader pairs
+  compile; the other 16 read 17 or 18 textures and stay.
+- 392 (works in `compute-test.sh`, 2026-12-26: 424 of the camera service's 446 compute pipelines; air_to_nir.c lower_imageblock_writes, air_intrinsics.c imageblock_op, relish_gallium.c rg_cs_imageblock): **kernels with an
+  imageblock**, the last thing in a day's log that still used metal2vulkan, nearly all of them the camera's (`compute-test.sh --log`). An explicit
+  imageblock is a struct for each pixel that a threadgroup shares: threadgroup memory here, past the kernel's own, as large as the
+  group or what setImageblockWidth:height: said (UniXNU's encoder has no such method and dropped the call: tools/nmbdispatch.py adds it to
+  the class). A kernel fills it, waits at a barrier, and one thread copies the block to a texture. Done literally the others
+  would wait for up to a thousand writes in a row, so that thread only passes on where the copy goes and every thread writes its own pixel.
+  Also: pack_float_to_unorm10a2 and back (10-bit video), llvm.maxnum/minnum, the kernel attributes as functions
+  (get_local_size, get_group_id, get_simdgroup_size and so on). Tile shaders stay refused: nothing asks for them while the device says Apple2.
+  Offline: 2,790 of the 3,100 kernels compile (2,687 before), 103 of the 112 with an imageblock; the camera's own library was not among them.
+  The log keeps 400 reasons a process now instead of 64: the camera's list had been cut off there.
+- 391 (works, 2026-12-26; relish_gallium.c rg_air_kernel_*, lib.rs KernelReady / AirKernel / dispatch_air, patches/mesa/0046): **compute without metal2vulkan.**
+  A kernel is translated from its AIR and compiled when its pipeline is made, outside the driver lock, once for every threadgroup size (NIR's
+  variable size; a kernel with a barrier or threadgroup memory still gets one state per size). Before, ir3 compiled it at the first dispatch of
+  every size, on the thread that replays (first dispatches of 100 to 690 ms in the logs). Its buffers, textures and images get gallium slots in
+  the order it uses them; constant buffer 0 (rg_air_cs_push) has each buffer's offset below 64 bytes and the grid. A grid that ends inside a
+  threadgroup (dispatchThreads) runs as up to 8 dispatches of the one state. Images are bound as the view they are (format, level, slices: the
+  old path took level 0 of the whole texture), and sRGB ones are encoded in the shader. Kernels with SIMD-group functions run 64 wide, what
+  threadExecutionWidth says (0046). Offline: 2,687 of the 3,100 kernels in the libraries seen on the phone compile, all of MPS's image filters;
+  the rest (mostly MPS's neural networks, tile shaders, argument buffers) stays with metal2vulkan, "pipeline through metal2vulkan: kernel NAME: why"
+  in the log. relish-air-warm builds kernels too (.crcp). `/var/local/relish-nmb-m2v-for` keeps a process on metal2vulkan for these as well.
+  Test: ProjectRelish's `scripts/ios/compute-test.sh`. It found one bug older than 391 (rg_set_ssbo): a storage buffer's descriptor counts
+  whole words, rounded down, so the last short of a buffer with an odd number of them read as 0; the size is rounded up now.
+- 390 (works; patches/mesa/0045): **triangles missing from every tile: Geometry Dash black, Minecraft without most of its picture, flicker.** Before
+  a pass is drawn in GMEM tiles, a cut-down copy of each vertex shader (ir3's binning variant) sorts the triangles into the tiles. It
+  drops the varyings but keeps their places in outputs[], empty, with slot 0, and slot 0 is the position's own number. ir3_find_output took
+  the first match, so a vertex shader whose position is not its first output had no position there, and its triangles were in no tile.
+  metal2vulkan writes the position first; the AIR frontend keeps Metal's order, so games got this with 384. Passes in sysmem are right:
+  the interface's always are, and freedreno's autotune sends a game's pass there now and then (the flicker). The lookup now takes
+  an output that has a register. Offline: 12 of 710 shader pairs were affected (Geometry Dash's, and pairs made with Minecraft's), none now.
+- 389 (to test; nmb.rs, lib.rs, UniXNU's NativeBridgeMetalFrontend.mm): **Core Animation's thread waits less for the driver.** Of the render
+  thread's 717 samples in 388's late frames (hitch 1226-130900) 240 waited for the replay thread (waitUntilScheduled) and ~115 for the
+  driver lock, mostly in nmb_heap_new_texture.
+  1. The frontend's encode thread is not used where relish replays on a thread of its own (backboardd). Since 350 it only recorded, and
+     polled 1.5 ms after every batch at the render thread's priority: 2.26 s of big-core time, more than the render thread.
+     `/var/local/relish-nmb-encode-thread-too` keeps it.
+  2. The replay and completion threads take the client's fixed scheduling (54 for the render thread). They ran at 37, 39 % on big
+     cores (CLIENT_SCHED, adopt_client_sched; the log has a line for each).
+  3. Heap textures without the driver lock: the heap's lists and the texture pool have locks of their own. A texture whose last
+     handle goes is left to a holder of the driver lock (give_up, end_textures). Command buffer enqueue, events and release too.
+  4. A texture with a swizzle never goes back into the texture pool: the next one made from it read through the old swizzle.
+  5. Games (render.rs note_applied): since 384 an app's passes mix pipelines of the AIR frontend with ones of metal2vulkan. A draw of the
+     latter with an unbound texture slot puts the neutral texture there for both stages, and the native path, which notes one stage at a
+     time, went on believing its texture was bound: the draws after it sampled nothing. Reported with 388: OpenGL games flicker.
+     Works: Balatro, Cut the Rope. Not the cause of Geometry Dash (black) and Minecraft (no title screen). And pipelines share shaders by the bitcode itself,
+     no longer by the hash the library states.
+  The frontend changed: the stock plugin first (`python3 scripts/build-adreno-metal-plugin.py --target ios27` in UniXNU).
+- 370 (to test; metal/src/lib.rs): texel offsets a shader works out (sample and gather), writable RG16, RG8, R16, RG32, RG11B10 and
+  RGB10A2 textures, and 16 written textures a stage. metal2vulkan refused such shaders; Metal Performance Shaders aborts when one of
+  its own does not build, so cameracaptured crashed and began again every minute once the camera was installed (2026-12-24). Still
+  refused: more than 16 sampled textures a stage, imageblocks (until 392), pointers loaded from buffers.
+- 379 (works; nmb.rs forget_spans): a released surface's range stayed in ATTACHMENTS_CLEAN, so a new surface mapped at the
+  same address was drawn without the commit's cache clean, and lines the CPU still held could land on the GPU's pixels. Seen as
+  16 wrong pixels in a row (64 bytes) once in gl-test.sh; its `repeated` line draws 300 new surfaces: 231 damaged with 378, none with 379.
+- 388 (works: the compositor's longest pipeline 24 ms after 1,038; air_to_nir.c known_store / known_load, decided_phi, translate_callee, plan_global_folding): **pipelines the phone has not cached,
+  about 20 times faster to build**. 387's log had backboardd at 0.8-1.0 s for one new variant of Core Animation's uber shader (fixed_frag_lph_cph),
+  on the thread that draws: since 384 a new pipeline is built when it is made. Its static initialiser copies ~60 function constants into a
+  struct all its branches read; the frontend wrote the struct to scratch and read it back unknown, so 79,000 NIR instructions were made and
+  all but a few hundred folded away. The initialisers' constant stores are remembered now (constant address space, written nowhere else),
+  known arguments go into callees, phis with one way in are resolved, and the module is read once instead of twice. The 681 recipes: 160 s
+  -> 8 s on a server core, that shader 300 ms -> 8 ms; the fragment code is bit for bit 387's in 631 of them, in the other 50 without a false
+  framebuffer read and discard (no flush for each overlapping primitive), and vertex outputs whose predicate is false are gone.
+- 387 (works: iconservicesagent 403 pipelines alone and 20 by metal2vulkan (custom effects, no fragment function), WidgetRenderer 69 and 0,
+  backboardd 235 and 2; gl-test all right; air_to_nir.c air_phi_ptr, relish_gallium.c rg_air_inline_slots): the reasons 386's log had left for icons, widgets and SwiftUI
+  (RenderBox), worked through offline with the phone's own recipes (its air-recipes folder run through rg_air_prepare and ir3): of the 740
+  current native ones 681 build, 56 of the rest are the camera's fusion shaders. Phis of pointers that name several buffers or are choices
+  themselves: which buffer and the offset in a register each. A call of a [[visible]] function nothing links: a marked value, and the
+  shader is refused only if the mark is still read once the constants are folded (one of 87). A visible function table as an argument.
+  A shader's own samplers past slot 15 (uber_fragment has 16 of them) in free slots. Recipes from before 386 lack half of a uint4
+  constant: relish-air-warm counts about 180 as failed; harmless.
+- 386 (works: backboardd 241 pipelines alone, 2 by metal2vulkan, 45 before; gl-test all right; icons and widgets still need the two below; render.rs air_consts, relish_gallium.c rg_air_const_take, air_to_nir.c color_input / resolve_computed_colors): what the log of a
+  day's use (2026-12-26, 294 refusals) gave as reasons to go to metal2vulkan, the first two of them RenderBox's (icons, widgets, SwiftUI):
+  function constants of 16 bytes (a uint4; the second half in an entry of its own), and a `[[color(n)]]` whose n the shader computes from its
+  constants. An output with such an n went to attachment 0 without a word before. And pipelines for color formats no texture here can
+  have (XR10, two-plane; 45 in backboardd) are no longer compiled by metal2vulkan: they never draw. Still there (log of 386): calls of RenderBox's `custom_blend`,
+  a visible function no pipeline links (127), phis of pointers chosen at run time (84), pointers loaded from argument
+  buffers (camera fusion), a choice between pointers (RenderBox's uber shader), linked functions, compute, the reflection.
+- 385 (works; air_to_nir.c fit_float, nmb.rs): two OpenGL pictures 384 broke. OpenGL ES's mediump gl_FragCoord and gl_PointCoord are halves,
+  and the AIR frontend turned the 32-bit value into one as if it were an integer; until 384 metal2vulkan drew those shaders. And making a
+  buffer no longer waits for a whole encoder's replay (the lock is lent to it, as to texture creation since 342).
+- 384 (works but for 385's two pictures; render.rs OwnAsk, build_own, relish_gallium.c rg_air_prepare): **render pipelines without metal2vulkan's compiler**. Until now
+  every pipeline was compiled by metal2vulkan when it was made, and again by the AIR frontend, whose shaders then drew. Now the AIR frontend builds
+  it first, on the thread that makes it and without the driver lock; the vertex elements, blend state and culling facts come from the Metal
+  descriptor and the shader itself (metal2vulkan's tables of formats and blend factors are still read). metal2vulkan compiles only what the
+  AIR frontend refuses or build_own does not do yet: no fragment function, linked functions, signed or converted integer vertex formats, constant
+  attributes (OpenGL), unusual color formats ("pipeline through metal2vulkan: WHY" in the log), and a pipeline whose draw is indirect or reads
+  past its index buffer, at that draw. Compute and pipeline reflection are still metal2vulkan's. Pipelines of the same functions share one
+  compiled copy. Every process now, not the ones in relish-nmb-air-draw (that file is no longer read): `/var/local/relish-nmb-m2v-for` names
+  processes (one a line, `*` for all) that stay with metal2vulkan for everything. The frametimes line counts pipelines by either.
+  The AIR reader takes LLVM 3.x's records (old metadata nodes, getelementptr, store), which iOS's OpenGL ES converter writes: every OpenGL
+  shader was refused for them. The 19 pairs of gl-reference.sh all build (0.6-2 ms each in the container).
+- 383 (not installed yet): 382 without its line check. Nothing else changed.
+- 382 (works, with kernel relish73 or later; nmb.rs replay_early): a plain no-copy buffer (up to 2 MB) is cleaned from the CPU's caches for every
+  encoder that uses it. It was cleaned once per command buffer, so what an app wrote into it for a later encoder could stay in the caches, unseen
+  by the GPU; OpenGL fills one upload buffer all frame long. A line check in this build (gone in 383) found Balatro's missing letters: its vertex
+  pages are uncached memory (16 KB read in 26 us), and the zeros the kernel had filled them with at import were still dirty in the CPU's caches;
+  every clean pushed them onto the data. Fixed in the kernel (pmap_batch_set_cache_attributes, relish73).
+- 381 (works; rg_shaders_create_linked): metal2vulkan's linked shaders could read the wrong vertex attribute. Linking drops the vertex inputs
+  the fragment shader has no use for and numbers the rest from 0 again, but the vertex elements stay in the vertex descriptor's order: with an
+  unused one before it, an input read its neighbour's data. Balatro on iOS's OpenGL (color, texture coordinate, position) had its position from
+  the color wherever the color is not used: all corners in one place, black screen. Each input gets its element's number back. Any Metal app
+  whose shaders are metal2vulkan's could have had this; the AIR frontend's are numbered by its own list. Test: `gltest -b DIR 9`.
+- 380 (works): a pass with a stencil and no depth cleared one plane, so freedreno loaded the other, never written, into every tile and stored it
+  again: that plane is cleared with the stencil now and not stored (rg_begin_render). Not what kept Balatro black: that was the kernel's scaler
+  (relish71). After a GPU stop (500 ms) the log has, once a process, "GPU stall: buffers"/"freed" with every BO's address, to match with the
+  kernel's "smmu CB1 ... FAR" (darwin_device.c); an address in none of them is another client's or the kernel's own job. `gltest -b`: nine
+  passes of a game's size (tiles, stencil, windows), run by ProjectRelish `scripts/ios/gl-test.sh PHONE_IP big`.
+- 378 (works; rg_set_raster): `[[point_coord]]` was upside down, in Metal as in OpenGL: the a6xx's own T is 0 at the
+  target's first row, as Metal's is, and the rasterizer state turned it over. Seen when 377's points came out beside an Apple GPU's.
+- 377 (works; OpenGL ES, 2026-12-26: every gl-test.sh picture but the points' direction, and multisampling exact with it on): what 376's run showed (fans, stencil buffers, RGBX, ES 1's textured drawing work).
+  Points: the pipeline reflection's private `-usageFlags` was a constant 0; bit 7 says the vertex function writes a point size, and
+  AppleMetalGLRenderer skips point draws without it (that, more than 376's half, is why there were none). Depth: OpenGL's clip space
+  has z from -w to w and its viewport the range 0.5..1, so with Metal's near plane at 0 everything in the nearer half was cut away
+  (`RG_GL_CLIP_Z`, from the pass's openGLModeEnabled). Drawing from client memory, OpenGL writes gl_InstanceID into the vertices and makes
+  one draw an instance: the draw's first instance is read from there (`glFirstInstance`). A1BGR5 textures in metal2vulkan's device
+  description; a Depth32Float view of a texture that has a stencil plane. `RELISH_MULTISAMPLE=1` (tests): multisampling on for a process.
+- 376 (run 2026-12-26, see 377; OpenGL ES): what 375's first run on the phone showed (9 of the first 17 pictures right).
+  Points: OpenGL's mediump gl_PointSize is a half in AIR and the rasterizer reads a 32-bit one, so none was drawn (air_to_nir.c
+  `make_io_var`: position, point size and depth are always floats). Stencil8 (253) as a render target was refused: freedreno knows
+  stencil only as a second plane; without a depth attachment it gets a depth plane of its own (`begin_stencil_only`). Private formats
+  and primitives, numbered as AppleMetalGLRenderer's tables have them: RGBX (300-304, 315), BGRA4 (44), and the public ABGR4 and
+  A1BGR5; line loops (5) and triangle fans (6); the vertex formats of gl_VertexID and gl_InstanceID are 43 and 44, not above 55.
+  iOS's ES 1 vertex shaders give their outputs' interpolation, which the Mac's do not (metal2vulkan refused them: `m2v-opengl.patch`).
+- 375 (first run 2026-12-26, see 376; OpenGL ES, 2026-12-25): iOS's OpenGL ES draws through Metal (AppleMetalGLRenderer) and asks the driver for
+  private Metal. `-newFunctionWithGLESIR:inputsDescription:functionType:` was missing, so every shader was a "foreign function". The
+  shader comes in OpenGLES's own serialized form; the frontend has iOS's libGLVMPlugin make AIR of it (`OpenGLShaderAir.h`), as Metal's
+  compiler service does for Apple's drivers. What such AIR has that Metal's has not is done in both compilers: `air.mad`, `air.mod`
+  (GLSL's: the divisor's sign), `air.projective_coordinates` (metal2vulkan: `metal-work/m2v-opengl.patch`; air_intrinsics.c).
+  Render state: `nmb_gl_state` and `nmb_gl_resolve` (nmb.rs), which the frontend finds with `relish_nmb_symbol` (tools/nmbdispatch.py),
+  -> `rg_set_gl`: alpha test, point coordinate flip, last provoking vertex, no primitive restart, a target stored bottom up (`yInvert`:
+  viewport, scissor and winding turned over; not gl_FragCoord or dFdy). A stencil attachment that is a texture of its own is the
+  depth texture's second plane (`pair_stencil`); it was dropped before. Blits give corners in pixels (viewport transform off): made clip
+  positions in `setVertexBytes`. Unanswered SPI that returned 0 and misled the renderer: readsDepth and its three siblings,
+  isComplete, deviceLinearTextureAlignmentBytes; waitUntilComplete really waits in a process that uses OpenGL.
+  Test: ProjectRelish `scripts/ios/gl-reference.sh` (Mac), then `gl-test.sh PHONE_IP`.
+- 374 (works; ycbcr420.comp): 8-bit 4:2:0 pictures (the camera's preview) are converted 4x2 pixels a thread from whole words of the
+  surface: 4 storage reads for 8 pixels instead of 3 for each. The same integers as ycbcr.comp (checked on lavapipe), which still does
+  the other formats and planes that do not begin on whole words.
+- 373 (works; ycbcr.comp, Texture::ycbcr_gpu): the two-plane YCbCr pictures of 372 are converted by the GPU, in the queue just before
+  the encoder that samples them, instead of by the CPU on the thread that replays the compositor's frame (every frame of the camera's
+  preview). The kernel (`metal/src/ycbcr.spv`, made from `ycbcr.comp` by glslangValidator) gives the CPU's integers exactly (checked on
+  lavapipe for every format); sRGB ones and unimportable memory stay with the CPU. A texture is converted when a command buffer first binds it.
+- 372 (works; nmb_encoder_set_buffer, YCbCr in lib.rs): a nil buffer bound to a slot empties it, as in Metal. It was refused, which
+  drops the command buffer: Photos binds nil in every frame but its first, so it submitted one frame of about 1,600 and stayed on it,
+  black, whatever its textures held (2026-12-24). And a surface with two planes: each plane in a format of its own is a linear
+  texture, and both in one of Metal's YCbCr formats (YCBCR8 / YCBCR10 4xx 2P, also as sRGB) an RGB picture the CPU converts, again
+  when the surface's seed changes (about 20 ms for a 4 MP photo on a server core). Not done: packed, PQ and extended-range YCbCr.
+- 371 (CompressedCopy in nmb.rs, copy_compressed in lib.rs, rg_buffer_cpu_sync): copies between a buffer and an ASTC or
+  ETC2 texture. They were refused; Photos copies its small thumbnails (ASTC 4x4, 124x124) into an atlas, by this way when the texture
+  is shareable (it was not what made the photos black: 372). The a6xx has no linear image of a compressed texture, so the CPU hands the blocks to gallium, as replaceRegion does;
+  bytes in the caller's own pages are read when the copy is encoded (it may unmap them after the commit).
 - `build-m5.sh`: `relish-mtltest` (system Metal: today's plugin) and `relish-mtlnative` (UniXNU's frontend linked to
   librelish_nmb.dylib, nothing installed changes), the same program (`tools/m5/relish_mtltest.m`): textured quad, blit,
   completed handler, a quad drawn into an IOSurface, 200 small command buffers. 2026-12-11: native PASS 6/6 (the

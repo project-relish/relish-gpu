@@ -14,6 +14,10 @@ here=$(cd "$(dirname "$0")/../.." && pwd)
 B=$here/out/m5-plugin-ios27/NativeAdrenoMetal.bundle
 [ -f "$B/NativeAdrenoMetal" ] && [ -f "$B/librelish_nmb.dylib" ] ||
 	{ echo "install-plugin-ios.sh: no $B (run TARGET=ios27 sh build-m5-plugin.sh)"; exit 1; }
+# a bundle older than the driver library it should hold: build-m5-plugin.sh stopped and left the last build's bundle there
+# (2026-12-26: 388 went onto the phone as 389)
+[ "$here/out/ios27/librelish_nmb.dylib" -nt "$B/librelish_nmb.dylib" ] &&
+	{ echo "install-plugin-ios.sh: NOT installed: $B is older than out/ios27/librelish_nmb.dylib (build-m5-plugin.sh did not finish; see what it printed)"; exit 1; }
 codesign --verify --strict "$B"
 IP=${1:-${PHONE_IP:-}}
 H=${IP:+-o HostName=$IP}

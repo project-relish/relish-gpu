@@ -69,13 +69,14 @@ mkdir -p "$TREE/src/freedreno/drm/darwin/compat" "$TREE/src/gallium/targets/reli
 #   ir3's disk cache (patches/mesa/0027): Mesa's commit, its local changes and our patches, in place of the binary's
 #     LC_UUID, which every Rust frontend change renewed (each install recompiled every shader from scratch)
 #   relish's linked-NIR cache (relish_gallium.c): that, plus relish_gallium.c itself, whose passes shape the NIR
+#     and (385) the AIR frontend, whose fixes the phone would not see otherwise: its shaders are kept as NIR in the same cache
 setid() {
 	printf '#define %s "%s"\n' "$2" "$3" > "$1.new"
 	if cmp -s "$1.new" "$1"; then rm -f "$1.new"; else mv -f "$1.new" "$1"; fi
 }
 #   a patch with the line "X-Relish-Cache-Id: same" leaves it as it is (it changes no compiled shader: 0028's logging)
 IR3ID=$( { git -C "$MESA_SRC" rev-parse HEAD; cat "$B/mesa-local.diff" 2>/dev/null; cat $(grep -L '^X-Relish-Cache-Id: same' "$here"/patches/mesa/*.patch); echo "$TARGET $BTYPE"; } | shasum -a 256 | cut -c1-32)
-NIRID=$( { echo "$IR3ID"; cat "$here/src/gallium/relish_gallium.c" "$here/src/gallium/relish_gallium.h"; } | shasum -a 256 | cut -c1-32)
+NIRID=$( { echo "$IR3ID"; cat "$here/src/gallium/relish_gallium.c" "$here/src/gallium/relish_gallium.h" "$here"/src/compiler/air/*.[ch]; } | shasum -a 256 | cut -c1-32)
 setid "$TREE/src/freedreno/ir3/relish_ir3_cache_id.h" RELISH_IR3_CACHE_ID "$IR3ID"
 setid "$TREE/src/gallium/targets/relish/relish_nir_cache_id.h" RELISH_NIR_CACHE_ID "$NIRID"
 echo "   shader cache ids: ir3 $IR3ID, linked NIR $NIRID"

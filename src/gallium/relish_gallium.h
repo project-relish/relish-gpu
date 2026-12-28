@@ -103,10 +103,58 @@ typedef struct rg_air_native {
    uint32_t cb[2], sb[2], tex[2], smp[2], img[2];
    uint32_t fbfetch;
    rg_sampler *fixed[2][16];
+   /* 384: the Metal vertex attributes the shader reads (with the high bit of nlocs set: they are the vertex elements, by
+    * rising index), which of them as floats, the color attachments it writes, RG_AIR_FACT_* */
+   uint32_t attrs, attrs_float, colors, facts;
+   uint8_t tex_from[2][32]; /* 393: the Metal texture in slot n of a stage (n itself, but for ones past 31) */
 } rg_air_native;
+enum { RG_AIR_FACT_DISCARD = 1, RG_AIR_FACT_SAMPLE_MASK = 2, RG_AIR_FACT_FS_WRITES = 4, RG_AIR_FACT_VS_WRITES = 8 };
+/* a pipeline's native shaders built or loaded on the calling thread, no driver lock needed: 1 ready, -1 refused */
+int rg_air_prepare(rg_device *dev, uint64_t key, const rg_air_stage_in *vs, const rg_air_stage_in *fs, const uint32_t *locs,
+                   uint32_t nlocs);
 int rg_air_render(rg_device *dev, uint64_t key, const rg_air_stage_in *vs, const rg_air_stage_in *fs,
                   const rg_air_slot *slots, uint32_t nslots, const uint32_t *locs, uint32_t nlocs, rg_shader **vs_out,
                   rg_shader **fs_out, rg_air_native *native);
+/* COMPUTE (391): a Metal kernel from its AIR, without metal2vulkan. Its resources get gallium slots in the order the
+ * shader uses them (a pipeline has its own, unlike the render layout): constant buffer i + 1 holds Metal buffer cb[i],
+ * SSBO i Metal buffer sb[i], view i texture tex[i], sampler i sampler smp[i] (0xff: the kernel's own, fixed[i], owned by
+ * the caller), image i texture img[i]. Constant buffer 0 is an rg_air_cs_push. */
+#define RG_AIR_CS_CB 14
+#define RG_AIR_CS_SB 32
+#define RG_AIR_CS_TEX 32
+#define RG_AIR_CS_SMP 16
+#define RG_AIR_CS_IMG 16
+typedef struct rg_air_cs_info {
+   uint32_t ncb, nsb, ntex, nsmp, nimg;
+   uint8_t cb[RG_AIR_CS_CB], sb[RG_AIR_CS_SB], tex[RG_AIR_CS_TEX], smp[RG_AIR_CS_SMP], img[RG_AIR_CS_IMG];
+   uint32_t sized;    /* a barrier or threadgroup memory: one state per threadgroup size */
+   uint32_t tg_arg;   /* 1 + the Metal index of its threadgroup memory argument, 0 none */
+   uint32_t simd;     /* SIMD-group functions: 64 threads wide, as threadExecutionWidth says */
+   uint32_t ib_stride; /* 392: bytes a pixel of its imageblock (threadgroup memory past the rest), 0 none */
+   rg_sampler *fixed[RG_AIR_CS_SMP];
+} rg_air_cs_info;
+typedef struct rg_air_cs_push {
+   uint32_t cb_offset[16], sb_offset[32]; /* what is left of each buffer's offset below its binding's alignment */
+   uint32_t size[4];    /* threads per threadgroup as dispatched (a group at the grid's edge may be smaller) */
+   uint32_t groups[4];  /* threadgroups per grid */
+   uint32_t threads[4]; /* threads per grid */
+   uint32_t base[4];    /* the first threadgroup of this part of the grid */
+} rg_air_cs_push;
+typedef struct rg_air_kernel rg_air_kernel;
+/* the kernel translated, or read from the cache, on the calling thread; no driver lock needed. NULL: refused, *why says */
+rg_air_kernel *rg_air_kernel_create(rg_device *dev, const rg_air_stage_in *in, char *why, size_t whylen);
+void rg_air_kernel_destroy(rg_air_kernel *k);
+bool rg_air_kernel_is_sized(const rg_air_kernel *k);
+/* under the driver lock: what the caller binds (makes the fixed samplers) */
+void rg_air_kernel_info(rg_device *dev, const rg_air_kernel *k, rg_air_cs_info *out);
+/* a state for a threadgroup size (ignored unless sized), a threadgroup argument's length, and the images (a bit each) whose
+ * texture is sRGB; NULL: ir3 refuses it. ib (392), for a kernel with an imageblock: its width and height, and those of the
+ * part of it this group's threads cover */
+rg_compute *rg_air_kernel_state(rg_device *dev, const rg_air_kernel *k, const uint32_t size[3], uint32_t tg_len, uint32_t srgb,
+                                const uint32_t ib[4]);
+/* an image as the texture view it is: its own format (sRGB as linear), level and slices */
+void rg_set_image_view(rg_device *dev, uint32_t index, rg_texture *tex);
+bool rg_texture_is_srgb(rg_texture *tex);
 /* queues a Metal function's AIR (stage 0 vertex, 1 fragment) for the shadow worker, which translates it with the AIR
  * frontend, compiles it with ir3, logs one "air shadow" line and keeps nothing; copies everything it is given */
 void rg_air_shadow(rg_device *dev, uint32_t stage, const uint8_t *bc, size_t size, const char *entry,
@@ -118,6 +166,8 @@ const char *rg_device_name(rg_device *dev);
 /* Buffers are CPU-visible (shared storage) and persistently mapped: rg_buffer_contents stays valid for their life. */
 rg_buffer *rg_buffer_create(rg_device *dev, uint64_t size);
 void *rg_buffer_contents(rg_buffer *buf);
+/* The CPU may read the buffer (write: write it): waits for the GPU's work on it recorded or submitted so far, if any. */
+void rg_buffer_cpu_sync(rg_device *dev, rg_buffer *buf, bool write);
 uint64_t rg_buffer_size(rg_buffer *buf);
 void rg_buffer_destroy(rg_device *dev, rg_buffer *buf);
 /* A buffer over the caller's own pages (an IOSurface's memory, newBufferWithBytesNoCopy): ptr 4K aligned, size rounded
@@ -243,6 +293,19 @@ void rg_set_blend_color(rg_device *dev, const float rgba[4]);
 void rg_set_raster(rg_device *dev, uint32_t cull, uint32_t winding, uint32_t fill, uint32_t depth_clamp);
 /* setDepthBias:slopeScale:clamp:, used by the next rg_set_raster (a pass starts with none) */
 void rg_set_depth_bias(rg_device *dev, float bias, float slope, float clamp);
+/* What Metal's private OpenGL state changes in a pass (iOS's OpenGL ES on Metal); a pass starts with none of it. Set it before
+ * rg_set_raster, rg_bind_dsa, viewports and scissors, which read it. */
+#define RG_GL_POINT_FLIP 1u     /* [[point_coord]] counts from the bottom (pointCoordYFlipEnabled) */
+#define RG_GL_PROVOKING_LAST 2u /* a flat varying is the primitive's last vertex's (setProvokingVertexMode:1) */
+#define RG_GL_CLIP_Z 8u         /* clip space's z runs from -w to w (openGLModeEnabled); the viewport takes it to 0..1 */
+#define RG_GL_NO_RESTART 4u     /* the all-ones index is a vertex (setPrimitiveRestartEnabled:NO) */
+typedef struct rg_gl {
+   uint32_t flags;
+   uint32_t alpha_func; /* 0: no alpha test, else MTLCompareFunction + 1 */
+   float alpha_ref;
+   uint32_t invert; /* the target's height when its rows are stored bottom up (yInvert), else 0 */
+} rg_gl;
+void rg_set_gl(rg_device *dev, const rg_gl *gl);
 
 /* A render pass: one color attachment (may be NULL), an optional depth/stencil attachment; each cleared or not.
  * Sets the viewport and scissor to the whole pass and the default rasterizer and depth/stencil state. */
@@ -251,7 +314,7 @@ typedef struct rg_pass_color {
    uint32_t level, slice, clear;
    double clear_color[4];
    rg_texture *resolve; /* multisample resolve target (MTLStoreActionMultisampleResolve), or NULL */
-   uint32_t resolve_level, resolve_slice;
+   uint32_t resolve_level, resolve_slice, resolve_flip; /* flip: into it upside down (OpenGL's yInvert) */
 } rg_pass_color;
 typedef struct rg_pass_desc {
    uint32_t ncolor;
@@ -260,6 +323,7 @@ typedef struct rg_pass_desc {
    uint32_t depth_level, depth_slice, depth_clear, stencil_clear;
    double clear_depth;
    uint32_t clear_stencil;
+   rg_texture *stencil; /* the stencil attachment when it is a texture of its own (Depth32Float + Stencil8), or NULL */
 } rg_pass_desc;
 void rg_begin_render(rg_device *dev, const rg_pass_desc *pass);
 /* the end of the pass: multisample resolves */

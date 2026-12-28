@@ -406,6 +406,11 @@ struct air_shader_info {
     */
    bool has_threadgroup_arg;
    unsigned threadgroup_arg_base;
+   /* (relish 392) bytes a pixel of the kernel's explicit imageblock, 0 none. The runtime puts it in threadgroup memory
+    * past everything else, and answers for load_ray_launch_size with (its width, its height, its offset) and for
+    * load_ray_launch_id with (width, height, 0) of the part of it that the threads of this group cover. Neither has
+    * another meaning in a Metal kernel. */
+   unsigned imageblock_stride;
 };
 
 /* The word, field by field. A runtime that holds only `sampler_state` can call
@@ -418,6 +423,8 @@ struct air_sampler_state air_decode_sampler_state(uint64_t word);
 struct air_constant_value {
    unsigned index;     /* the function constant's index */
    uint64_t bits;      /* its value, as the bits of its type */
+   uint64_t bits_hi;   /* (relish 386) bytes 8 to 15 of a vector's: RenderBox's shaders take a uint4 */
+   bool has_hi;        /* bits_hi was supplied too; a vector that needs it is refused without */
 
    /*
     * Whether the PIPELINE actually supplied that value, which is not the same question
@@ -519,6 +526,9 @@ unsigned air_stitch_functions_of(void *mem_ctx, const struct air_stitch_graph *g
 struct air_to_nir_options {
    const struct air_constant_value *constants;
    unsigned num_constants;
+   /* (relish 388) `constants` has the supplied ones only: one it lacks was not supplied (no air_module_function_constants
+    * before, which reads the whole module once more) */
+   bool constants_as_supplied;
 
    /* Translate an air.visible library function by generating an entry point
     * that calls it: argument i read from device buffer 0 at byte 16*i, the

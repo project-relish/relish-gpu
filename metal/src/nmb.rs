@@ -549,6 +549,94 @@ fn run_later() {
     }
 }
 
+// ---- 389: textures that ended outside the driver lock ------------------------------------------------------------
+
+/// What a texture given up without the driver lock left (Texture::give_up), until someone who has the lock ends it:
+/// the replay thread after its jobs, or any entry that ran on the gallium context.
+static ENDED: Mutex<Vec<Locked<crate::LastTexture>>> = Mutex::new(Vec::new());
+static ENDED_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn give_up(t: Texture) {
+    if let Some(last) = t.give_up() {
+        let mut e = ENDED.lock().unwrap_or_else(|e| e.into_inner());
+        e.push(Locked(last));
+        ENDED_N.store(e.len(), std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Ends them, under the driver lock (not one lent out in the middle of a replay).
+fn end_textures() {
+    if ENDED_N.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
+    let all = {
+        let mut e = ENDED.lock().unwrap_or_else(|e| e.into_inner());
+        ENDED_N.store(0, std::sync::atomic::Ordering::Release);
+        std::mem::take(&mut *e)
+    };
+    drop(all);
+}
+
+/// Many of them (or no replay thread to end them soon): here, if the lock is free; waiting for it only with very many.
+fn end_textures_soon() {
+    let n = ENDED_N.load(std::sync::atomic::Ordering::Acquire);
+    if n == 0 || (n < 64 && replay_thread_on()) {
+        return;
+    }
+    if n >= 512 {
+        entry((), || Ok(()));
+        return;
+    }
+    if let Ok(g) = BIG.try_lock() {
+        if !YIELDED.load(std::sync::atomic::Ordering::Acquire) {
+            end_textures();
+        }
+        drop(g);
+    }
+}
+
+/// 389: relish's own threads at the client's priority. Core Animation's render thread runs at a fixed priority of its
+/// own (54) and waits for the replay thread every frame, which ran at 37, on the small cores 61% of the time; the
+/// completion thread shares the driver lock with both. The policy of the first thread that commits with a fixed one is
+/// theirs too. (policy << 32 | priority; 0: none seen)
+static CLIENT_SCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[repr(C)]
+struct SchedParam {
+    priority: i32,
+    opaque: [u8; 4],
+}
+const SCHED_OTHER: i32 = 1;
+unsafe extern "C" {
+    fn pthread_self() -> usize;
+    fn pthread_getschedparam(thread: usize, policy: *mut i32, param: *mut SchedParam) -> i32;
+    fn pthread_setschedparam(thread: usize, policy: i32, param: *const SchedParam) -> i32;
+}
+
+/// the committing thread's policy noted (replay_send, a commit)
+fn note_client_sched() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if CLIENT_SCHED.load(Relaxed) != 0 {
+        return;
+    }
+    let (mut policy, mut param) = (SCHED_OTHER, SchedParam { priority: 0, opaque: [0; 4] });
+    if unsafe { pthread_getschedparam(pthread_self(), &mut policy, &mut param) } == 0 && policy != SCHED_OTHER && param.priority > 0 {
+        CLIENT_SCHED.store((policy as u64) << 32 | param.priority as u64, Relaxed);
+    }
+}
+
+/// one of relish's threads takes it, once there is one
+fn adopt_client_sched(adopted: &mut bool) {
+    let v = CLIENT_SCHED.load(std::sync::atomic::Ordering::Relaxed);
+    if *adopted || v == 0 {
+        return;
+    }
+    *adopted = true;
+    let param = SchedParam { priority: v as u32 as i32, opaque: [0; 4] };
+    let r = unsafe { pthread_setschedparam(pthread_self(), (v >> 32) as i32, &param) };
+    let me = std::thread::current().name().unwrap_or("?").to_string();
+    note(&format!("{me}: the client's scheduling, policy {} priority {}{}", v >> 32, param.priority, if r == 0 { String::new() } else { format!(": refused ({r})") }));
+}
+
 /// Runs `f` under the lock; a refusal or a panic becomes `fail` and the reason. Deferred callbacks run after.
 /// One line for the person running a process on the native driver: stderr, and /var/local/relish-metal.log when it
 /// exists (install-plugin.sh makes it, 0666; never created here), so a system process's needs can be read afterwards.
@@ -654,6 +742,9 @@ fn entry_impl<T, F: FnOnce() -> Result<T>>(fail: T, f: F, polite: bool) -> T {
                 fail
             }
         };
+        if !polite {
+            end_textures();
+        }
         if let Some(held) = held {
             hold_stat(std::any::type_name::<F>(), held);
         }
@@ -810,6 +901,8 @@ enum ComputeCmd {
     Bind(Bind),
     Pipeline(ComputePipelineState),
     Threadgroup(u32, u32),
+    /// setImageblockWidth:height: (392)
+    Imageblock(u32, u32),
     Dispatch([u32; 3], [u32; 3], bool),
 }
 
@@ -832,6 +925,8 @@ enum RenderCmd {
     DrawIndexedIndirect(PrimitiveType, IndexType, Buffer, u64, Buffer, u64),
     /// setDepthClipMode: clamp (true) or clip
     DepthClamp(bool),
+    /// Metal's private OpenGL state, and the pass's size (nmb_gl_state)
+    Gl(crate::ffi::rg_gl, [u32; 2]),
     /// setDepthBias:slopeScale:clamp:
     DepthBias(f32, f32, f32),
 }
@@ -841,6 +936,23 @@ enum BlitCmd {
     Fill(Buffer, u64, u64, u8),
     CopyTexture(Texture, u32, u32, [u32; 3], [u32; 3], Texture, u32, u32, [u32; 3]),
     Mipmaps(Texture),
+    Compressed(Box<CompressedCopy>),
+}
+
+/// 371: a copy between a buffer and a compressed texture (Photos' library: every thumbnail is ASTC blocks copied into an
+/// atlas; refused before, and the photos were black)
+struct CompressedCopy {
+    buf: Buffer,
+    /// the blocks, read when the copy was encoded: the caller's own pages (no-copy), which it may unmap once it has
+    /// committed; None: a buffer of ours, read when its turn comes
+    taken: Option<Vec<u8>>,
+    offset: u64,
+    bytes_per_row: u32,
+    tex: Texture,
+    slice: u32,
+    level: u32,
+    region: Region,
+    to_texture: bool,
 }
 
 enum Recorded {
@@ -1240,7 +1352,9 @@ fn completer() -> &'static Mutex<std::sync::mpsc::Sender<InFlight>> {
                         note(&format!("completion thread: user-interactive QoS refused ({r})"));
                     }
                 }
+                let mut adopted = false;
                 for job in rx {
+                    adopt_client_sched(&mut adopted);
                     let on = timing();
                     let now = || on.then(Instant::now);
                     let t_pick = now();
@@ -1332,6 +1446,7 @@ fn completer() -> &'static Mutex<std::sync::mpsc::Sender<InFlight>> {
                             // every failure, with its time (note_refusal says each reason once): a frame not drawn
                             slow_note(&format!("command buffer failed: {e}"));
                         }
+                        glass_after(&recorded);
                         if let Some(c) = job.capture.0 {
                             capture_write(c);
                         }
@@ -1470,7 +1585,9 @@ pub unsafe extern "C" fn nmb_device_linear_bytes_per_row(_d: *const NmbDevice, f
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_buffer_new(d: *mut NmbDevice, length: u64, _options: u64, bytes: *const c_void) -> *mut NmbBuffer {
-    entry(std::ptr::null_mut(), || {
+    // 385: polite: memory and an unsynchronized map, nothing of the pass being replayed; Core Animation (image uploads) and
+    // Minecraft (82 ms) waited here for the whole encoder
+    entry_polite(std::ptr::null_mut(), || {
         let buf = unsafe { obj(d, "device") }?.dev.new_buffer(length)?;
         if !bytes.is_null() {
             unsafe { std::ptr::copy_nonoverlapping(bytes as *const u8, buf.contents(), length as usize) };
@@ -1481,7 +1598,7 @@ pub unsafe extern "C" fn nmb_buffer_new(d: *mut NmbDevice, length: u64, _options
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_buffer_new_no_copy(d: *mut NmbDevice, pointer: *mut c_void, length: u64, _options: u64) -> *mut NmbBuffer {
-    entry(std::ptr::null_mut(), || {
+    entry_polite(std::ptr::null_mut(), || {
         let buf = unsafe { obj(d, "device")?.dev.new_buffer_no_copy(pointer as *mut u8, length)? };
         if debug() {
             dlog!("no-copy buffer {pointer:p} +{length}");
@@ -1499,7 +1616,7 @@ pub unsafe extern "C" fn nmb_buffer_new_no_copy_releasing(
     release: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, u64)>,
     context: *mut c_void,
 ) -> *mut NmbBuffer {
-    entry(std::ptr::null_mut(), || {
+    entry_polite(std::ptr::null_mut(), || {
         let buf = unsafe { obj(d, "device")?.dev.new_buffer_no_copy(pointer as *mut u8, length)? };
         let dealloc = release.map(|f| (f, context as usize, pointer as usize, length));
         if debug() {
@@ -1513,6 +1630,8 @@ pub unsafe extern "C" fn nmb_buffer_new_no_copy_releasing(
 pub unsafe extern "C" fn nmb_buffer_release(b: *mut NmbBuffer) {
     if !b.is_null() {
         entry((), || {
+            let p = unsafe { &*b }.buf.contents() as usize;
+            ALIASABLE.lock().unwrap_or_else(|e| e.into_inner()).retain(|a| *a != p);
             drop(unsafe { Box::from_raw(b) });
             sweep_all();
             Ok(())
@@ -1633,6 +1752,13 @@ pub unsafe extern "C" fn nmb_texture_new_on_buffer(
 #[no_mangle]
 pub unsafe extern "C" fn nmb_texture_release(t: *mut NmbTexture) {
     if !t.is_null() {
+        // 389: a texture of its own memory given up without the driver lock (5,000-11,000 a 10 s in backboardd, waiting
+        // up to 10 ms behind a replay); the replay thread ends it if this was the last handle
+        if replay_thread_on() && unsafe { &*t }.tex.stands_alone() {
+            give_up(unsafe { Box::from_raw(t) }.tex);
+            end_textures_soon();
+            return;
+        }
         entry((), || {
             drop(unsafe { Box::from_raw(t) });
             sweep_all();
@@ -1708,7 +1834,9 @@ pub unsafe extern "C" fn nmb_texture_get_bytes(
 ) -> bool {
     entry(false, || {
         let data = unsafe { std::slice::from_raw_parts_mut(bytes as *mut u8, length as usize) };
-        unsafe { obj(t, "texture") }?.tex.get_bytes(data, bytes_per_row as u32, bytes_per_image as u32, region(r)?, level as u32, slice as u32)?;
+        let tex = &unsafe { obj(t, "texture") }?.tex;
+        tex.get_bytes(data, bytes_per_row as u32, bytes_per_image as u32, region(r)?, level as u32, slice as u32)?;
+        glass_read_note("getBytes", tex, data);
         Ok(true)
     })
 }
@@ -1830,13 +1958,33 @@ pub unsafe extern "C" fn nmb_function_type(f: *const NmbFunction) -> u64 {
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_compute_pipeline_new(d: *mut NmbDevice, f: *mut NmbFunction) -> *mut NmbComputePipeline {
+    let ready = kernel_ready(d, || Ok(unsafe { obj(f, "function") }?.desc.clone()));
     entry(std::ptr::null_mut(), || {
         let func = unsafe { obj(f, "function") }?;
-        let pso = unsafe { obj(d, "device") }?.dev.new_compute_pipeline_state_with(func.desc.clone())?;
+        let pso = unsafe { obj(d, "device") }?.dev.new_compute_pipeline_state_ready(func.desc.clone(), ready)?;
         note_compute_pipeline(&pso, func.alias.as_deref().unwrap_or(&func.name));
         capture_note_compute(pso.id(), func, Vec::new());
         Ok(boxed(NmbComputePipeline { pso }))
     })
+}
+
+/// 391: a compute pipeline's kernel translated and compiled without the driver lock held (as prewarm_render_pipeline): the
+/// description is read under it, briefly. None: metal2vulkan's to do, or an error the caller comes to by itself.
+fn kernel_ready(d: *mut NmbDevice, desc: impl FnOnce() -> Result<metal2vulkan::pipeline::FunctionDescriptor>) -> Option<crate::KernelReady> {
+    let (dev, desc) = {
+        let _g = big();
+        catch_unwind(AssertUnwindSafe(|| -> Option<_> { Some((unsafe { obj(d, "device") }.ok()?.dev.raw_device(), desc().ok()?)) })).ok().flatten()?
+    };
+    catch_unwind(AssertUnwindSafe(|| crate::KernelReady::new(dev, &desc))).ok().flatten()
+}
+
+/// A compute pipeline descriptor's function with its linked ones.
+fn compute_function(desc: &NmbComputePipelineDescriptor) -> Result<metal2vulkan::pipeline::FunctionDescriptor> {
+    let mut fdesc = unsafe { obj(desc.function, "function") }?.desc.clone();
+    if desc.linked_count != 0 || desc.private_linked_count != 0 {
+        fdesc = fdesc.with_linked(linked_functions(desc.linked, desc.linked_count, desc.private_linked, desc.private_linked_count)?);
+    }
+    Ok(fdesc)
 }
 
 #[repr(C)]
@@ -1876,15 +2024,12 @@ pub unsafe extern "C" fn nmb_compute_pipeline_new_with_descriptor(
     desc: *const NmbComputePipelineDescriptor,
     _options: *const NmbPipelineOptions,
 ) -> *mut NmbComputePipeline {
+    let ready = kernel_ready(d, || compute_function(unsafe { obj(desc, "descriptor") }?));
     entry(std::ptr::null_mut(), || {
         let desc = unsafe { obj(desc, "descriptor") }?;
         let func = unsafe { obj(desc.function, "function") }?;
         let fname = func.alias.clone().unwrap_or_else(|| func.name.clone());
-        let mut fdesc = func.desc.clone();
-        if desc.linked_count != 0 || desc.private_linked_count != 0 {
-            fdesc = fdesc.with_linked(linked_functions(desc.linked, desc.linked_count, desc.private_linked, desc.private_linked_count)?);
-        }
-        let pso = unsafe { obj(d, "device") }?.dev.new_compute_pipeline_state_with(fdesc)?;
+        let pso = unsafe { obj(d, "device") }?.dev.new_compute_pipeline_state_ready(compute_function(desc)?, ready)?;
         note_compute_pipeline(&pso, &fname);
         if debug() {
             let linked = [
@@ -2337,6 +2482,11 @@ pub unsafe extern "C" fn nmb_command_buffer_new(q: *mut NmbQueue) -> *mut NmbCom
 /// completion thread until the GPU is done.
 #[no_mangle]
 pub unsafe extern "C" fn nmb_command_buffer_release(c: *mut NmbCommandBuffer) {
+    // 389: one whose work went to the replay thread holds nothing of the driver's any more
+    if replay_thread_on() && unsafe { c.as_ref() }.is_some_and(|c| c.committed && c.recorded.is_empty() && c.eager.is_none() && c.queue.shared()) {
+        drop(unsafe { Box::from_raw(c) });
+        return;
+    }
     unsafe { release(c) }
 }
 
@@ -2429,6 +2579,9 @@ fn shadow_textures(recorded: &[Recorded]) -> Vec<(Texture, bool)> {
                 }
                 if let Some(d) = &pass.depth {
                     note(&mut out, &d.texture, true);
+                    if let Some(s) = &d.stencil {
+                        note(&mut out, s, true);
+                    }
                 }
                 for c in cmds {
                     if let RenderCmd::Bind(Bind::Texture(_, t, _)) = c {
@@ -2444,6 +2597,7 @@ fn shadow_textures(recorded: &[Recorded]) -> Vec<(Texture, bool)> {
                             note(&mut out, d, true);
                         }
                         BlitCmd::Mipmaps(t) => note(&mut out, t, true),
+                        BlitCmd::Compressed(c) => note(&mut out, &c.tex, c.to_texture),
                         _ => {}
                     }
                 }
@@ -2563,6 +2717,9 @@ fn imported_ranges(recorded: &[Recorded]) -> Imported {
                 }
                 if let Some(d) = &pass.depth {
                     tex(&d.texture, &mut add);
+                    if let Some(s) = &d.stencil {
+                        tex(s, &mut add);
+                    }
                 }
                 as_attachment.set(false);
                 writing.set(false);
@@ -2602,6 +2759,15 @@ fn imported_ranges(recorded: &[Recorded]) -> Imported {
                         BlitCmd::Mipmaps(t) => {
                             writing.set(true);
                             tex(t, &mut add);
+                            writing.set(false);
+                        }
+                        BlitCmd::Compressed(c) => {
+                            writing.set(!c.to_texture);
+                            if c.taken.is_none() {
+                                add(&c.buf);
+                            }
+                            writing.set(c.to_texture);
+                            tex(&c.tex, &mut add);
                             writing.set(false);
                         }
                     }
@@ -2669,6 +2835,8 @@ fn drawn_rows(cmds: &[RenderCmd], pass: &RenderPassDescriptor) -> Option<(u32, u
             RenderCmd::Viewport(v) => vp = [v[0], v[1], v[2], v[3]],
             RenderCmd::Scissor(s) => sc = [s[0] as i64, s[1] as i64, s[0] as i64 + s[2] as i64, s[1] as i64 + s[3] as i64],
             RenderCmd::ViewportAt(..) | RenderCmd::ScissorAt(..) => return None,
+            // a target stored bottom up: its rows are not the viewport's
+            RenderCmd::Gl(g, _) if g.invert != 0 => return None,
             RenderCmd::Draw(..) | RenderCmd::DrawIndexed(..) | RenderCmd::DrawIndirect(..) | RenderCmd::DrawIndexedIndirect(..) => {
                 draws += 1;
                 if telling && seen.len() < 6 {
@@ -2775,9 +2943,13 @@ fn flush_pipe_summary() -> String {
     let ph = std::mem::take(&mut *PIPE_PHASES.lock().unwrap_or_else(|e| e.into_inner()));
     let fk = std::mem::take(&mut *crate::m2v_cache::FRONT_STATS.lock().unwrap_or_else(|e| e.into_inner()));
     format!(
-        "; flush MB: commit {:.0} (written {:.0} in {}, no seed {:.0} in {}, seed moved {:.0} in {}), skipped seed {:.0} in {}, \
+        "; pipelines since the start: {} by relish alone, {} by metal2vulkan, {} of relish's that needed it later; compute {} / {} / {}; flush MB: commit {:.0} (written {:.0} in {}, no seed {:.0} in {}, seed moved {:.0} in {}), skipped seed {:.0} in {}, \
          attachments {:.0} in {}, written skipped seed {:.0} in {}; completion {:.0} in {}, skipped {:.0} in {}, rows not drawn {:.0} in {}; \
          pipelines {made} made ({again} made before), {:.0} ms (outside the lock {:.0}, lock wait {:.0}, under the lock {:.0}, longest {:.1}), front keys {} (found {}, new {}), texture pool: reused {}, new {} ({} of them evicted for room earlier), put back {}; bo cache: hits {}, missed busy {}, missed flags {}, too big {}, kept {}, refused {}, expired {}, last flags miss {:#x} (cached << 32 | asked), last busy fence {} vs done {}{waits}",
+        crate::render::OWN_STATS[0].load(std::sync::atomic::Ordering::Relaxed), crate::render::OWN_STATS[1].load(std::sync::atomic::Ordering::Relaxed),
+        crate::render::OWN_STATS[2].load(std::sync::atomic::Ordering::Relaxed),
+        crate::KERNEL_STATS[0].load(std::sync::atomic::Ordering::Relaxed), crate::KERNEL_STATS[1].load(std::sync::atomic::Ordering::Relaxed),
+        crate::KERNEL_STATS[2].load(std::sync::atomic::Ordering::Relaxed),
         mb(f[1] + f[3] + f[5]), mb(f[1]), f[0], mb(f[3]), f[2], mb(f[5]), f[4], mb(f[7]), f[6], mb(f[9]), f[8],
         mb(f[17]), f[16], mb(f[11]), f[10], mb(f[13]), f[12], mb(f[15]), f[14], us / 1000.0, ph[0] as f64 / 1000.0, ph[1] as f64 / 1000.0, ph[2] as f64 / 1000.0, ph[3] as f64 / 1000.0, fk[0], fk[1], fk[2], tp[0], tp[1], tp[3], tp[2], bc[0], bc[1], bc[2], bc[3], bc[4], bc[5], bc[6], bc[7], bc[8], bc[9]
     )
@@ -3041,6 +3213,9 @@ fn clean_ranges(ranges: &[(usize, u64)]) {
 
 /// 352: an imported buffer is gone: its range's readable spans are no longer known (another mapping may come there)
 pub(crate) fn forget_spans(contents: usize, length: u64) {
+    // 379: nor is it known clean as an attachment. It stayed so, and a new surface mapped there was drawn without the commit flush:
+    // the CPU's zeros from its making, still in a cache line, then landed on what the GPU drew (16 pixels in a row, now and then)
+    ATTACHMENTS_CLEAN.lock().unwrap_or_else(|e| e.into_inner()).retain(|r| *r != (contents, length));
     if let Some(map) = SPANS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         map.remove(&(contents, length));
     }
@@ -3220,6 +3395,7 @@ fn run_render_cmds(enc: &mut crate::render::RenderCommandEncoder<'_>, cmds: &[Re
             RenderCmd::DrawIndirect(ty, b, off) => enc.draw_primitives_indirect(*ty, b, *off),
             RenderCmd::DrawIndexedIndirect(ty, it, ib, ioff, b, off) => enc.draw_indexed_primitives_indirect(*ty, *it, ib, *ioff, b, *off),
             RenderCmd::DepthClamp(clamp) => enc.set_depth_clamp(*clamp),
+            RenderCmd::Gl(g, size) => enc.set_gl(g, *size),
             RenderCmd::DepthBias(b, s, c) => enc.set_depth_bias(*b, *s, *c),
         }
     }
@@ -3934,7 +4110,7 @@ fn cull_pass(pass: &RenderPassDescriptor, cmds: &[RenderCmd]) -> Vec<bool> {
             RenderCmd::Scissor(s) => {
                 sc = [s[0] as i32, s[1] as i32, (s[0] + s[2]) as i32, (s[1] + s[3]) as i32];
             }
-            RenderCmd::ViewportAt(..) | RenderCmd::ScissorAt(..) => return Vec::new(),
+            RenderCmd::ViewportAt(..) | RenderCmd::ScissorAt(..) | RenderCmd::Gl(..) => return Vec::new(),
             RenderCmd::Raster(cull, _, _) => cull_none = *cull == CullMode::None,
             RenderCmd::Draw(..) | RenderCmd::DrawIndexed(..) | RenderCmd::DrawIndirect(..) | RenderCmd::DrawIndexedIndirect(..) => {
                 let Some(p) = &pso else { continue };
@@ -4099,6 +4275,24 @@ fn replay_into(
     let mut t = on.then(Instant::now);
     let mut snaps: Vec<(u64, Texture)> = Vec::new();
     for (ri, r) in recorded.into_iter().enumerate() {
+        // YCbCr surfaces written since they were converted (372): before the pass, not in the middle of it
+        match &r {
+            Recorded::Compute(cmds) => cmds.iter().for_each(|c| {
+                if let ComputeCmd::Bind(Bind::Texture(_, t, _)) = c {
+                    t.ycbcr_refresh();
+                }
+            }),
+            Recorded::Render(_, cmds) => cmds.iter().for_each(|c| {
+                if let RenderCmd::Bind(Bind::Texture(_, t, _)) = c {
+                    t.ycbcr_refresh();
+                }
+            }),
+            Recorded::Blit(cmds) => cmds.iter().for_each(|c| {
+                if let BlitCmd::CopyTexture(t, ..) | BlitCmd::Mipmaps(t) = c {
+                    t.ycbcr_refresh();
+                }
+            }),
+        }
         if let Some((pi, texs)) = &snap {
             if *pi == ri {
                 let mut enc = cb.blit_command_encoder();
@@ -4134,6 +4328,7 @@ fn replay_into(
                         ComputeCmd::Bind(b) => bind_compute(&mut enc, clone_bind(b)),
                         ComputeCmd::Pipeline(p) => enc.set_compute_pipeline_state(p),
                         ComputeCmd::Threadgroup(len, i) => enc.set_threadgroup_memory_length(*len, *i),
+                        ComputeCmd::Imageblock(w, h) => enc.set_imageblock_size(*w, *h),
                         ComputeCmd::Dispatch(n, per, true) => enc.dispatch_threads(*n, *per),
                         ComputeCmd::Dispatch(n, per, false) => enc.dispatch_threadgroups(*n, *per),
                     }
@@ -4141,6 +4336,7 @@ fn replay_into(
                         ComputeCmd::Bind(_) => "bind",
                         ComputeCmd::Pipeline(_) => "pipeline",
                         ComputeCmd::Threadgroup(..) => "threadgroup memory",
+                        ComputeCmd::Imageblock(..) => "imageblock size",
                         ComputeCmd::Dispatch(..) => "dispatch",
                     }));
                 }
@@ -4156,6 +4352,9 @@ fn replay_into(
                 let check = gmem_check_before(&mut cb, &pass, &cmds);
                 if runtime_flag("nan-check") {
                     nan_snap(&mut cb, ri, &pass, &cmds, false);
+                }
+                if runtime_flag("glass-log") {
+                    glass_snap(&mut cb, &pass, &cmds);
                 }
                 match cb.render_command_encoder(&pass) {
                     Ok(mut enc) => {
@@ -4245,6 +4444,7 @@ fn replay_into(
                                     enc.draw_indexed_primitives_indirect(*ty, *it, ib, *ioff, b, *off)
                                 }
                                 RenderCmd::DepthClamp(clamp) => enc.set_depth_clamp(*clamp),
+                                RenderCmd::Gl(g, size) => enc.set_gl(g, *size),
                                 RenderCmd::DepthBias(b, s, c) => enc.set_depth_bias(*b, *s, *c),
                             }
                             phase(on, which, &mut t);
@@ -4284,12 +4484,24 @@ fn replay_into(
                             enc.copy_from_texture(s, *ss, *sl, *so, *size, d, *ds, *dl, *dorig)
                         }
                         BlitCmd::Mipmaps(t) => enc.generate_mipmaps(t),
+                        BlitCmd::Compressed(c) => enc.copy_compressed(
+                            &c.buf,
+                            c.taken.as_deref(),
+                            c.offset,
+                            c.bytes_per_row,
+                            &c.tex,
+                            c.slice,
+                            c.level,
+                            c.region,
+                            c.to_texture,
+                        ),
                     }
                     step.lap(|| format!("blit {}", match c {
                         BlitCmd::CopyBuffer(..) => "copy buffer",
                         BlitCmd::Fill(..) => "fill",
                         BlitCmd::CopyTexture(..) => "copy texture",
                         BlitCmd::Mipmaps(..) => "mipmaps",
+                        BlitCmd::Compressed(..) => "copy compressed",
                     }));
                 }
                 enc.end_encoding();
@@ -4531,6 +4743,7 @@ fn launch(mut p: Pending) -> Result<Vec<Handler>> {
         }
     }
     let shadows = cpu_shadows;
+    glass_log(&p.recorded);
     let capture = if debug() && runtime_flag("capture") { capture_scan(&p.recorded) } else { None };
     if debug() {
         dlog!("commit: {} encoders, imported memory {:?}", p.recorded.len(), ranges);
@@ -4645,7 +4858,7 @@ fn launch(mut p: Pending) -> Result<Vec<Handler>> {
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_command_buffer_enqueue(c: *mut NmbCommandBuffer) -> bool {
-    entry(false, || {
+    entry_split(false, || {
         let cb = unsafe { obj_mut(c, "command buffer") }?;
         let mut st = cb.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.0 == 0 {
@@ -4819,6 +5032,7 @@ fn pass(n: &NmbRenderPassDescriptor) -> Result<RenderPassDescriptor> {
             load_action: load(a.load),
             clear_color: a.clear,
             resolve,
+            resolve_flip: false,
         }));
     }
     while colors.last().is_some_and(|c| c.is_none()) {
@@ -4833,6 +5047,7 @@ fn pass(n: &NmbRenderPassDescriptor) -> Result<RenderPassDescriptor> {
         clear_depth: n.depth.clear[0],
         stencil_load_action: if n.stencil.texture.is_null() { LoadAction::DontCare } else { load(n.stencil.load) },
         clear_stencil: n.stencil.clear[0] as u32,
+        stencil: unsafe { n.stencil.texture.as_ref() }.filter(|s| s.tex.id() != t.tex.id()).map(|s| s.tex.clone()),
     });
     Ok(RenderPassDescriptor { colors, depth })
 }
@@ -4938,6 +5153,421 @@ fn eager_replay(cb: &mut NmbCommandBuffer) {
     };
 }
 
+/// 397: /var/local/relish-nmb-glass-log (a diagnostic, read live): a line for every render pass into a target as large as the screen: its
+/// draws, how many of them are Liquid Glass's (background: the frosted fill; other: outline, highlights), the area drawn into,
+/// and, for a pass without the fill, which fragment functions it has. Whether the frames with clear glass lack the fill, or have it and are not what the screen shows.
+/// 398: and for the fill, each texture it reads: its size, how many encoders ago it was written and by what (with the oldest
+/// input of that one), or `never`: a blurred background that was not drawn anew this frame shows as an old one.
+fn glass_log(recorded: &[Recorded]) {
+    // memory (Texture::memory_id) -> the encoder that wrote it last, and what it was
+    static WROTE: Mutex<(u64, Option<HashMap<usize, (u64, String)>>)> = Mutex::new((0, None));
+    if !runtime_flag("glass-log") {
+        return;
+    }
+    let mut guard = WROTE.lock().unwrap_or_else(|e| e.into_inner());
+    let (serial, wrote) = &mut *guard;
+    let wrote = wrote.get_or_insert_with(HashMap::new);
+    if wrote.len() > 20000 {
+        let old = serial.saturating_sub(20000);
+        wrote.retain(|_, w| w.0 > old);
+    }
+    for r in recorded {
+        *serial += 1;
+        let now = *serial;
+        let (pass, cmds) = match r {
+            Recorded::Render(pass, cmds) => (pass, cmds),
+            Recorded::Compute(cmds) => {
+                // which of them it writes is not looked at: those made for writing count
+                for c in cmds {
+                    if let ComputeCmd::Bind(Bind::Texture(_, t, _)) = c {
+                        if t.descriptor().usage & 2 != 0 {
+                            wrote.insert(t.memory_id(), (now, "compute".into()));
+                        }
+                    }
+                }
+                continue;
+            }
+            Recorded::Blit(cmds) => {
+                for c in cmds {
+                    match c {
+                        BlitCmd::CopyTexture(_, _, _, _, _, t, ..) | BlitCmd::Mipmaps(t) => {
+                            wrote.insert(t.memory_id(), (now, "blit".into()));
+                        }
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+        };
+        let targets: Vec<usize> = pass.colors.iter().flatten().map(|c| c.texture.memory_id()).collect();
+        let reads = glass_reads(cmds, &targets, wrote, now);
+        glass_params_note(cmds);
+        for m in &targets {
+            wrote.insert(*m, (now, reads.0.clone()));
+        }
+        let Some(c) = pass.colors.iter().flatten().next() else { continue };
+        let d = c.texture.descriptor();
+        if d.width.min(d.height) < 800 || d.width.max(d.height) < 1700 {
+            continue;
+        }
+        let (mut draws, mut fill, mut other) = (0u32, 0u32, 0u32);
+        let mut kind = 0; // the current pipeline: 1 the fill, 2 the rest of the glass
+        let mut frags: Vec<(String, u32)> = Vec::new();
+        let mut cur = usize::MAX;
+        let mut sc = [0u32, 0, d.width, d.height];
+        let mut area: Option<[u32; 4]> = None;
+        let mut fill_area: Option<[u32; 4]> = None;
+        let grow = |a: &mut Option<[u32; 4]>, s: [u32; 4]| {
+            let b = [s[0], s[1], s[0] + s[2], s[1] + s[3]];
+            *a = Some(a.map_or(b, |x| [x[0].min(b[0]), x[1].min(b[1]), x[2].max(b[2]), x[3].max(b[3])]));
+        };
+        for c in cmds {
+            match c {
+                RenderCmd::Pipeline(p) => {
+                    let n = render_name(p.id()).unwrap_or_default();
+                    let f = n.rsplit(" / ").next().unwrap_or("").trim_end_matches("_lph").to_string();
+                    kind = if f.starts_with("glass_background") { 1 } else if f.contains("glass") { 2 } else { 0 };
+                    cur = frags.iter().position(|x| x.0 == f).unwrap_or_else(|| {
+                        frags.push((f, 0));
+                        frags.len() - 1
+                    });
+                }
+                RenderCmd::Scissor(s) => sc = *s,
+                RenderCmd::Draw(..) | RenderCmd::DrawIndexed(..) => {
+                    draws += 1;
+                    grow(&mut area, sc);
+                    if let Some(f) = frags.get_mut(cur) {
+                        f.1 += 1;
+                    }
+                    match kind {
+                        1 => {
+                            fill += 1;
+                            grow(&mut fill_area, sc);
+                        }
+                        2 => other += 1,
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        let names = if fill == 0 {
+            let mut s = frags.iter().map(|f| format!("{}*{}", f.0, f.1)).collect::<Vec<_>>().join(" ");
+            s.truncate(500);
+            s
+        } else {
+            String::new()
+        };
+        note(&format!(
+            "glass-log: {:#x} {} {}x{} {:?}: {draws} draws, fill {fill} other {other}, area {:?}, fill area {:?} {names}{}",
+            c.texture.id(),
+            if c.texture.backing().is_some() { "surface" } else { "own" },
+            d.width,
+            d.height,
+            c.load_action,
+            area.unwrap_or_default(),
+            fill_area.unwrap_or_default(),
+            reads.1
+        ));
+    }
+}
+
+/// 400: a draw of the frosted fill: what it was told (the first bytes of its uniform buffers) and where it draws
+struct GlassFill {
+    /// 401: the pipeline, its shaders, and where its uniforms are (buffer, offset)
+    pipe: String,
+    binds: String,
+    params: Vec<u8>,
+    hash: u64,
+    rect: [u32; 4],
+}
+
+fn glass_fills(cmds: &[RenderCmd]) -> Vec<GlassFill> {
+    let mut out = Vec::new();
+    let mut bufs: Vec<(u32, u32, &Buffer, u64)> = Vec::new();
+    let mut rect = [0u32; 4];
+    let mut on = false;
+    let mut pipe = String::new();
+    for c in cmds {
+        match c {
+            RenderCmd::Bind(Bind::Buffer(stage, b, off, i)) => {
+                bufs.retain(|e| (e.0, e.1) != (*stage, *i));
+                bufs.push((*stage, *i, b, *off));
+            }
+            RenderCmd::Pipeline(p) => {
+                on = render_name(p.id()).unwrap_or_default().rsplit(" / ").next().unwrap_or("").starts_with("glass_background");
+                if on {
+                    pipe = format!("{:x} {}", p.id(), p.path());
+                }
+            }
+            RenderCmd::Scissor(s) => rect = *s,
+            RenderCmd::Draw(..) | RenderCmd::DrawIndexed(..) if on => {
+                let mut params = Vec::new();
+                let binds = bufs.iter().map(|e| format!("{}{}:{:x}+{}", if e.0 == 1 { "v" } else { "f" }, e.1, e.2.contents() as usize, e.3)).collect::<Vec<_>>().join(" ");
+                // the fragment buffers a recording showed: 1 the glass itself, 2 and 6 a pair of floats each, 9 the display's
+                for (i, n) in [(1u32, 272u64), (2, 8), (6, 8), (9, 32)] {
+                    if let Some(e) = bufs.iter().find(|e| e.0 != 1 && e.1 == i) {
+                        let p = e.2.contents();
+                        if !p.is_null() && e.3 + n <= e.2.length() {
+                            params.extend_from_slice(unsafe { std::slice::from_raw_parts(p.add(e.3 as usize), n as usize) });
+                        }
+                    }
+                }
+                let hash = params.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3));
+                out.push(GlassFill { pipe: pipe.clone(), binds, params, hash, rect });
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// the fills' uniforms as they are when the pass is replayed, by its command list: compared once the GPU is done (glass_after)
+static GLASS_PARAMS: Mutex<Option<HashMap<usize, Vec<u64>>>> = Mutex::new(None);
+
+fn glass_params_note(cmds: &[RenderCmd]) {
+    static TOLD: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    let fills = glass_fills(cmds);
+    if fills.is_empty() {
+        return;
+    }
+    let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+    for f in &fills {
+        if told.len() < 6000 && !told.contains(&f.hash) {
+            told.push(f.hash);
+            let hex: String = f.params.iter().map(|b| format!("{b:02x}")).collect();
+            note(&format!("glass-params {:016x} {:?} {hex}", f.hash, f.rect));
+        }
+    }
+    let mut g = GLASS_PARAMS.lock().unwrap_or_else(|e| e.into_inner());
+    let m = g.get_or_insert_with(HashMap::new);
+    if m.len() > 4096 {
+        m.clear();
+    }
+    m.insert(cmds.as_ptr() as usize, fills.iter().map(|f| f.hash).collect());
+}
+
+/// 401: the picture of a settled App Library or dock and the two images its glass read, to /tmp/relish-glass-N-*: the surface's
+/// bytes when the GPU is done, textures 3 (the blurred background, each level) and 4 (the shape) copied just before the pass.
+/// At most one of a kind every 4 s, 6 of a kind a process.
+struct GlassSnap {
+    key: usize,
+    n: u32,
+    rect: [u32; 4],
+    copies: Vec<(u32, Texture)>,
+}
+static GLASS_SNAPS: Mutex<Vec<Locked<GlassSnap>>> = Mutex::new(Vec::new());
+
+fn glass_snap(cb: &mut CommandBuffer, pass: &RenderPassDescriptor, cmds: &[RenderCmd]) {
+    static TAKEN: Mutex<[(u32, Option<Instant>); 2]> = Mutex::new([(0, None); 2]);
+    let Some(c) = pass.colors.iter().flatten().next() else { return };
+    if c.texture.backing().is_none() {
+        return;
+    }
+    // the first fill's textures and scissor
+    let (mut t3, mut t4, mut rect, mut hit) = (None, None, [0u32; 4], false);
+    let mut on = false;
+    for c in cmds {
+        match c {
+            RenderCmd::Bind(Bind::Texture(s, t, 3)) if *s != 1 => t3 = Some(t),
+            RenderCmd::Bind(Bind::Texture(s, t, 4)) if *s != 1 => t4 = Some(t),
+            RenderCmd::Pipeline(p) => on = render_name(p.id()).unwrap_or_default().contains("/ glass_background_cr"),
+            RenderCmd::Scissor(s) => rect = *s,
+            RenderCmd::Draw(..) | RenderCmd::DrawIndexed(..) if on => {
+                hit = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let kind = match rect {
+        [86, 515, 1148, _] => 0,
+        [44, 2458, 1232, _] => 1,
+        _ => return,
+    };
+    let (true, Some(t3), Some(t4)) = (hit, t3, t4) else { return };
+    let mut taken = TAKEN.lock().unwrap_or_else(|e| e.into_inner());
+    if taken[kind].0 >= 6 || taken[kind].1.is_some_and(|t| t.elapsed().as_secs() < 4) {
+        return;
+    }
+    taken[kind] = (taken[kind].0 + 1, Some(Instant::now()));
+    let n = kind as u32 * 10 + taken[kind].0;
+    drop(taken);
+    let mut enc = cb.blit_command_encoder();
+    let mut copies = Vec::new();
+    for (i, t) in [(3, t3), (4, t4)] {
+        let Ok(copy) = t.new_like() else { continue };
+        for level in 0..t.descriptor().mipmap_level_count.max(1) {
+            enc.copy_from_texture(t, 0, level, [0, 0, 0], t.level_size(level), &copy, 0, level, [0, 0, 0]);
+        }
+        copies.push((i, copy));
+    }
+    enc.end_encoding();
+    GLASS_SNAPS.lock().unwrap_or_else(|e| e.into_inner()).push(Locked(GlassSnap { key: cmds.as_ptr() as usize, n, rect, copies }));
+}
+
+fn glass_snap_write(recorded: &[Recorded]) {
+    for r in recorded {
+        let Recorded::Render(pass, cmds) = r else { continue };
+        let snap = {
+            let mut s = GLASS_SNAPS.lock().unwrap_or_else(|e| e.into_inner());
+            s.iter().position(|s| s.0.key == cmds.as_ptr() as usize).map(|i| s.remove(i).0)
+        };
+        let Some(snap) = snap else { continue };
+        let Some(c) = pass.colors.iter().flatten().next() else { continue };
+        let t = &c.texture;
+        let d = t.descriptor();
+        let mut picture = Vec::new();
+        if let Some(b) = t.backing().filter(|b| !b.contents().is_null() && t.bytes_per_pixel() == 4) {
+            for y in 0..d.height {
+                let Some((start, end)) = t.rows_in_backing(y, y + 1) else { break };
+                let len = (d.width as u64 * 4).min(end - start) as usize;
+                picture.extend_from_slice(unsafe { std::slice::from_raw_parts(b.contents().add(start as usize), len) });
+            }
+        }
+        let base = format!("/tmp/relish-glass-{:02}", snap.n);
+        let mut told = format!("glass-snap: {:02} {:?} picture {}x{}", snap.n, snap.rect, d.width, d.height);
+        let _ = std::fs::write(format!("{base}-picture.raw"), &picture);
+        for (i, copy) in &snap.copies {
+            for level in 0..copy.descriptor().mipmap_level_count.max(1) {
+                let s = copy.level_size(level);
+                let row = s[0] * copy.bytes_per_pixel();
+                let mut bytes = vec![0u8; row as usize * s[1] as usize];
+                match copy.get_bytes(&mut bytes, row, row * s[1], Region { origin: [0, 0, 0], size: s }, level, 0) {
+                    Ok(()) => {
+                        let _ = std::fs::write(format!("{base}-tex{i}-l{level}.raw"), &bytes);
+                        told.push_str(&format!(" tex{i}-l{level} {}x{} f{}", s[0], s[1], copy.descriptor().pixel_format));
+                    }
+                    Err(e) => told.push_str(&format!(" tex{i}-l{level} {e}")),
+                }
+            }
+        }
+        for f in glass_fills(cmds).iter().take(1) {
+            let _ = std::fs::write(format!("{base}-params.bin"), &f.params);
+            told.push_str(&format!(" {:016x} pipe {}", f.hash, f.pipe));
+        }
+        note(&told);
+    }
+}
+
+/// 400: a finished command buffer that drew frosted fills into a surface: for each its uniforms (`CHANGED`: not what they were when
+/// the draw was made, so the GPU may have read others) and what the surface shows there now: the mean colour of 16x16 points
+/// and how much they differ from their neighbours (frosted: little).
+fn glass_after(recorded: &[Recorded]) {
+    if !runtime_flag("glass-log") {
+        return;
+    }
+    let mut line = String::new();
+    for r in recorded {
+        let Recorded::Render(pass, cmds) = r else { continue };
+        let was = GLASS_PARAMS.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|m| m.remove(&(cmds.as_ptr() as usize)));
+        let Some(was) = was else { continue };
+        let Some(c) = pass.colors.iter().flatten().next() else { continue };
+        let t = &c.texture;
+        for (i, f) in glass_fills(cmds).iter().enumerate().take(12) {
+            let same = was.get(i) == Some(&f.hash);
+            if f.rect[2] >= 200 && f.rect[3] >= 120 {
+                note(&format!("glass-draw: {:?} {:016x} pipe {} | {}", f.rect, f.hash, f.pipe, f.binds));
+            }
+            line.push_str(&format!(" | {:#x} {:?} {:016x}{}", t.id(), f.rect, was.get(i).copied().unwrap_or(0), if same { "" } else { " CHANGED" }));
+            let d = t.descriptor();
+            let Some(b) = t.backing().filter(|b| !b.contents().is_null() && t.bytes_per_pixel() == 4) else { continue };
+            let [x, y, w, h] = f.rect;
+            let (w, h) = (w.min(d.width.saturating_sub(x)), h.min(d.height.saturating_sub(y)));
+            if w < 16 || h < 16 {
+                continue;
+            }
+            let (mut sum, mut rough, mut n) = ([0u64; 3], 0u64, 0u64);
+            for j in 0..16 {
+                let row = y + (2 * j + 1) * h / 32;
+                let Some((start, end)) = t.rows_in_backing(row, row + 1) else { break };
+                let mut last: Option<[u8; 4]> = None;
+                for k in 0..16 {
+                    let at = start + (x + (2 * k + 1) * w / 32) as u64 * 4;
+                    if at + 4 > end {
+                        break;
+                    }
+                    let p = unsafe { std::ptr::read_unaligned(b.contents().add(at as usize) as *const [u8; 4]) };
+                    for q in 0..3 {
+                        sum[q] += p[q] as u64;
+                        if let Some(l) = last {
+                            rough += p[q].abs_diff(l[q]) as u64;
+                        }
+                    }
+                    last = Some(p);
+                    n += 1;
+                }
+            }
+            if n > 0 {
+                line.push_str(&format!(" bgr {} {} {} rough {}", sum[0] / n, sum[1] / n, sum[2] / n, rough / n));
+            }
+        }
+    }
+    if !line.is_empty() {
+        note(&format!("glass-end:{line}"));
+    }
+    glass_snap_write(recorded);
+}
+
+/// 400: what the client reads back from the GPU (Core Animation may choose the glass's look by the brightness behind it)
+fn glass_read_note(what: &str, t: &Texture, bytes: &[u8]) {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if !runtime_flag("glass-log") || N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 3000 {
+        return;
+    }
+    let d = t.descriptor();
+    note(&format!("glass-read: {what} {}x{} f{} {:02x?}", d.width, d.height, d.pixel_format, &bytes[..bytes.len().min(16)]));
+}
+
+/// glass_log's: what a pass is, for those that read its target (its first fragment function, its draws, its oldest input's age),
+/// and what its first two fill draws read.
+fn glass_reads(cmds: &[RenderCmd], targets: &[usize], wrote: &HashMap<usize, (u64, String)>, now: u64) -> (String, String) {
+    let mut bound: Vec<(u32, &Texture)> = Vec::new();
+    let (mut first, mut frag, mut draws, mut fills, mut oldest) = (String::new(), String::new(), 0u32, 0u32, 0u64);
+    let mut out = String::new();
+    for c in cmds {
+        match c {
+            RenderCmd::Bind(Bind::Texture(stage, t, i)) if *stage != 1 => {
+                bound.retain(|b| b.0 != *i);
+                bound.push((*i, t));
+            }
+            RenderCmd::Pipeline(p) => {
+                let n = render_name(p.id()).unwrap_or_default();
+                frag = n.rsplit(" / ").next().unwrap_or("").to_string();
+            }
+            RenderCmd::Draw(..) | RenderCmd::DrawIndexed(..) => {
+                draws += 1;
+                if draws == 1 {
+                    first = frag.chars().take(40).collect();
+                }
+                // a texture left bound from an earlier draw may not be read by this one: ages are of what is bound
+                for (_, t) in &bound {
+                    if let Some(w) = wrote.get(&t.memory_id()) {
+                        oldest = oldest.max(now - w.0);
+                    }
+                }
+                if frag.starts_with("glass_background") && fills < 2 {
+                    fills += 1;
+                    out.push_str(" | reads");
+                    bound.sort_by_key(|b| b.0);
+                    for (i, t) in &bound {
+                        let d = t.descriptor();
+                        let m = t.memory_id();
+                        let by = match wrote.get(&m) {
+                            _ if targets.contains(&m) => "the target itself".to_string(),
+                            Some(w) => format!("{} ago by {}", now - w.0, w.1),
+                            None => "never".to_string(),
+                        };
+                        out.push_str(&format!(" {i}:{:#x} {}x{} f{} ({by});", m, d.width, d.height, d.pixel_format));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (format!("{first}*{draws} in {oldest}"), out)
+}
+
 /// An ended encoder replayed onto the command buffer's gallium command buffer, its imported memory cache-flushed first
 /// (once per command buffer): eager_replay's work, on the client's thread or the replay thread.
 fn replay_early(
@@ -4947,6 +5577,7 @@ fn replay_early(
     recorded: Vec<Recorded>,
     known: Option<&Imported>,
 ) {
+    glass_log(&recorded);
     let walked;
     let imp = match known {
         Some(i) => i,
@@ -4962,6 +5593,12 @@ fn replay_early(
         .into_iter()
         .filter(|r| {
             let att = attachment_only.contains(r);
+            // 382: a plain no-copy buffer (no surface seed says whether the CPU wrote it) is cleaned again for each encoder that uses it.
+            // Cleaned once per command buffer, what the app wrote for a later encoder stayed in the CPU's caches: OpenGL adds to the same
+            // upload buffer all frame long. Up to 2 MB: a clean reads through every line.
+            if !att && r.1 <= 2 << 20 && !imp.seeds.iter().any(|s| s.0 == *r) {
+                return true;
+            }
             !(eager_flushed.contains(&(*r, false)) || (att && eager_flushed.contains(&(*r, true))))
         })
         .collect();
@@ -4969,7 +5606,10 @@ fn replay_early(
         flush_ranges_for_commit(&fresh, imp);
     }
     for r in fresh {
-        eager_flushed.push((r, attachment_only.contains(&r)));
+        let e = (r, attachment_only.contains(&r));
+        if !eager_flushed.contains(&e) {
+            eager_flushed.push(e);
+        }
     }
     if eager.is_none() {
         unsafe { crate::ffi::rg_set_force_sysmem(force_sysmem()) };
@@ -5191,6 +5831,9 @@ enum ReplayJob {
 
 /// Sends a job to the replay thread (called under the driver lock: the job's objects move, nothing is cloned).
 fn replay_send(job: ReplayJob) {
+    if matches!(job, ReplayJob::Commit { .. }) {
+        note_client_sched();
+    }
     if replayer().lock().unwrap_or_else(|e| e.into_inner()).send(Locked(job)).is_err() {
         note("the replay thread is gone");
     }
@@ -5237,7 +5880,9 @@ fn replayer() -> &'static Mutex<std::sync::mpsc::Sender<Locked<ReplayJob>>> {
                     }
                     rx.recv().ok()
                 };
+                let mut adopted = false;
                 while let Some(first) = next_job() {
+                    adopt_client_sched(&mut adopted);
                     let mut scheduled: Vec<Handler> = Vec::new();
                     let g = big();
                     HELD.with(|h| *h.borrow_mut() = Some(g));
@@ -5262,6 +5907,12 @@ fn replayer() -> &'static Mutex<std::sync::mpsc::Sender<Locked<ReplayJob>>> {
                     run_later();
                     for (f, ctx) in scheduled {
                         unsafe { f(ctx as *mut c_void) };
+                    }
+                    // 389: after the handlers: Core Animation waits for those, not for this
+                    if ENDED_N.load(std::sync::atomic::Ordering::Acquire) != 0 {
+                        let g = big();
+                        end_textures();
+                        drop(g);
                     }
                 }
             })
@@ -5363,7 +6014,13 @@ pub unsafe extern "C" fn nmb_encoder_set_buffer(e: *mut NmbEncoder, stage: u32, 
     entry_split(false, || {
         let enc = unsafe { obj_mut(e, "encoder") }?;
         let stage = stage_of(enc, stage)?;
-        let buf = unsafe { obj(b, "buffer") }?.buf.clone();
+        let Some(b) = (unsafe { b.as_ref() }) else {
+            // Metal takes nil: the slot is empty, and a shader that reads it all the same gets zeros. Refused until 372: the
+            // command buffer was dropped, and Photos, which binds nil in every frame but its first, stayed on that one
+            enc.slots.remove(&(stage, index));
+            return push_bind(enc, Bind::Bytes(stage, vec![0; 256], index));
+        };
+        let buf = b.buf.clone();
         enc.slots.insert((stage, index), buf.clone());
         push_bind(enc, Bind::Buffer(stage, buf, offset, index))
     })
@@ -5443,7 +6100,12 @@ pub unsafe extern "C" fn nmb_compute_set_pipeline(e: *mut NmbEncoder, p: *mut Nm
 #[no_mangle]
 pub unsafe extern "C" fn nmb_compute_set_threadgroup_memory(e: *mut NmbEncoder, length: u32, index: u32) -> bool {
     entry_split(false, || {
-        compute_cmds(e)?.push(ComputeCmd::Threadgroup(length, index));
+        // an index no threadgroup buffer has: setImageblockWidth:height:, which UniXNU's bridge has no call for
+        // (tools/nmbdispatch.py adds the method to its encoder)
+        compute_cmds(e)?.push(match index {
+            0xffff_ff1b => ComputeCmd::Imageblock(length & 0xffff, length >> 16),
+            _ => ComputeCmd::Threadgroup(length, index),
+        });
         Ok(true)
     })
 }
@@ -5597,6 +6259,47 @@ pub unsafe extern "C" fn nmb_render_set_depth_bias(e: *mut NmbEncoder, bias: f32
     })
 }
 
+/// Metal's private OpenGL state of a render encoder (iOS's OpenGL ES on Metal; the frontend finds this by name, UniXNU's bridge
+/// has no such entry): values [flags (RG_GL_*), alpha test function + 1 or 0, the target's rows are stored bottom up]. All of it
+/// each time; sent before the encoder's other state when the target is inverted.
+#[no_mangle]
+pub unsafe extern "C" fn nmb_gl_state(e: *mut NmbEncoder, values: *const u32, alpha_ref: f32) -> bool {
+    entry_split(false, || {
+        let v = unsafe { std::slice::from_raw_parts(values.as_ref().ok_or("state is null")?, 3) };
+        let EncKind::Render(p, cmds) = &mut unsafe { obj_mut(e, "encoder") }?.kind else {
+            return Err("not a render encoder".into());
+        };
+        let p = p.as_ref().ok_or("render encoder without its pass")?;
+        let size = p
+            .colors
+            .iter()
+            .flatten()
+            .next()
+            .map(|c| c.texture.level_size(c.level))
+            .or_else(|| p.depth.as_ref().map(|d| d.texture.level_size(d.level)))
+            .ok_or("a render pass without attachments")?;
+        let gl = crate::ffi::rg_gl { flags: v[0], alpha_func: v[1], alpha_ref, invert: if v[2] != 0 { size[1] as u32 } else { 0 } };
+        cmds.push(RenderCmd::Gl(gl, [size[0] as u32, size[1] as u32]));
+        Ok(true)
+    })
+}
+
+/// `setColorResolveTexture:slice:depthPlane:level:yInvert:atIndex:`: where an attachment of the pass resolves to, given while it
+/// is encoded (OpenGL's glResolveMultisampleFramebufferAPPLE and glBlitFramebuffer).
+#[no_mangle]
+pub unsafe extern "C" fn nmb_gl_resolve(e: *mut NmbEncoder, index: u32, t: *mut NmbTexture, slice: u32, level: u32, invert: bool) -> bool {
+    entry_split(false, || {
+        let t = unsafe { obj(t, "texture") }?.tex.clone();
+        let EncKind::Render(Some(p), _) = &mut unsafe { obj_mut(e, "encoder") }?.kind else {
+            return Err("not a render encoder".into());
+        };
+        let c = p.colors.get_mut(index as usize).and_then(|c| c.as_mut()).ok_or("no color attachment to resolve")?;
+        c.resolve = Some((t, level, slice));
+        c.resolve_flip = invert;
+        Ok(true)
+    })
+}
+
 /// The store actions: gallium always stores what a pass drew.
 #[no_mangle]
 pub unsafe extern "C" fn nmb_render_set_color_store_action(_e: *mut NmbEncoder, _action: u64, _index: u32) -> bool {
@@ -5620,6 +6323,8 @@ fn primitive(p: u64) -> Result<PrimitiveType> {
         2 => PrimitiveType::LineStrip,
         3 => PrimitiveType::Triangle,
         4 => PrimitiveType::TriangleStrip,
+        5 => PrimitiveType::LineLoop,
+        6 => PrimitiveType::TriangleFan,
         p => return Err(format!("primitive type {p}").into()),
     })
 }
@@ -6021,8 +6726,8 @@ pub unsafe extern "C" fn nmb_device_answer(d: *const NmbDevice, selector: *const
     })
 }
 
-/// A texture over an IOSurface plane: one-plane surfaces (and plane 0 without chroma) as a linear texture over the
-/// surface's no-copy buffer; YCbCr two-plane surfaces are not handled yet.
+/// A texture over an IOSurface plane: a plane in a format of its own (R8, RG8, ...) as a linear texture over the surface's
+/// no-copy buffer; both planes of a YCbCr surface in one of Metal's formats that sample as RGB: crate::YCbCr (372).
 #[no_mangle]
 pub unsafe extern "C" fn nmb_texture_new_on_surface(
     _d: *mut NmbDevice,
@@ -6030,23 +6735,53 @@ pub unsafe extern "C" fn nmb_texture_new_on_surface(
     desc: *const NmbTextureDescriptor,
     offset: u64,
     bytes_per_row: u64,
-    _pixel_format: u32,
+    pixel_format: u32,
     plane: u64,
     _width: u64,
     _height: u64,
     chroma_offset: u64,
-    _chroma_bytes_per_row: u64,
-    _ycbcr_matrix: u32,
-    _seed: *const c_void,
-    _seed_context: *const c_void,
+    chroma_bytes_per_row: u64,
+    ycbcr_matrix: u32,
+    seed: *const c_void,
+    seed_context: *const c_void,
 ) -> *mut NmbTexture {
     entry(std::ptr::null_mut(), || {
-        if chroma_offset != 0 {
-            return Err(format!("a YCbCr surface (plane {plane}, chroma at {chroma_offset}) is not supported yet").into());
-        }
         let raw_desc = unsafe { obj(desc, "descriptor") }?;
-        let desc = texture_desc(raw_desc)?;
+        let mut desc = texture_desc(raw_desc)?;
         let buf = &unsafe { obj(b, "buffer") }?.buf;
+        // MTLPixelFormatYCBCR8_420_2P (500), 422 (502), 444 (503), 10-bit 505-507; the same as sRGB at 520
+        let srgb = (520..=527).contains(&desc.pixel_format);
+        let family = if srgb { desc.pixel_format - 20 } else { desc.pixel_format };
+        if let 500 | 502 | 503 | 505 | 506 | 507 = family {
+            if plane != 0 || chroma_offset == 0 || desc.usage & !1 != 0 {
+                return Err(format!("a YCbCr texture (format {}, plane {plane}, usage {}) is not supported yet", desc.pixel_format, desc.usage).into());
+            }
+            // the surface's OSType ends in f (full range): 420f, 422f, 444f, xf20, xf22, xf44
+            let full = [0x34323066, 0x34323266, 0x34343466, 0x78663230, 0x78663232, 0x78663434].contains(&pixel_format);
+            let half = match family {
+                500 | 505 => (true, true),
+                502 | 506 => (true, false),
+                _ => (false, false),
+            };
+            if !seed.is_null() {
+                buf.set_seed_source(seed as usize, seed_context as usize);
+            }
+            desc.pixel_format = if srgb { 71 } else { 70 };
+            let source = crate::YCbCr::new(
+                buf.clone(),
+                (offset, bytes_per_row as u32),
+                (chroma_offset, chroma_bytes_per_row as u32),
+                family >= 505,
+                half,
+                full,
+                ycbcr_matrix,
+            );
+            let tex = Texture::new_ycbcr(&desc, source)?;
+            if debug() {
+                dlog!("texture {:#x}: YCbCr surface {pixel_format:#x} {}x{} (matrix {ycbcr_matrix}) as RGB", tex.id(), desc.width, desc.height);
+            }
+            return Ok(boxed(NmbTexture { tex: swizzled(tex, raw_desc) }));
+        }
         let tex = buf.new_texture(&desc, offset, bytes_per_row as u32)?;
         if debug() {
             dlog!("texture {:#x} on surface buffer {:p}+{offset} rows {bytes_per_row} plane {plane}: format {} {}x{} usage {}",
@@ -6775,7 +7510,7 @@ pub unsafe extern "C" fn nmb_shared_event_notify(
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_command_buffer_signal_event(c: *mut NmbCommandBuffer, e: *mut NmbEvent, value: u64) -> bool {
-    entry(false, || {
+    entry_split(false, || {
         let ev = unsafe { obj(e, "event") }?.0.clone();
         unsafe { obj_mut(c, "command buffer") }?.signals.push((ev, value));
         Ok(true)
@@ -6784,7 +7519,7 @@ pub unsafe extern "C" fn nmb_command_buffer_signal_event(c: *mut NmbCommandBuffe
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_command_buffer_wait_event(c: *mut NmbCommandBuffer, e: *mut NmbEvent, value: u64) -> bool {
-    entry(false, || {
+    entry_split(false, || {
         let ev = unsafe { obj(e, "event") }?.0.clone();
         unsafe { obj_mut(c, "command buffer") }?.waits.push((ev, value));
         Ok(true)
@@ -6860,15 +7595,40 @@ fn buffer_texture_copy(
 ) -> Result<bool> {
     let buf = unsafe { obj(b, "buffer") }?.buf.clone();
     let tex = unsafe { obj(t, "texture") }?.tex.clone();
+    if !to_texture {
+        glass_read_note("to a buffer", &tex, &[]);
+    }
     let (size, origin) = (three(size)?, three(origin)?);
     let format = tex.descriptor().pixel_format;
     let is3d = tex.descriptor().texture_type == TextureType::D3;
     let cmds = blit_cmds(e)?;
     let bpp = unsafe { crate::ffi::rg_format_bytes(format) } as u64;
-    // a compressed texture (ASTC, ETC2) has no linear image to copy through on the a6xx: refused, so it shows if a
-    // client needs it (iOS 27 uploads its ASTC textures with replaceRegion, 2026-12-13)
+    // a compressed texture (ASTC, ETC2) has no linear image to copy through on the a6xx: see CompressedCopy
     if crate::format_block(format) != (1, 1) {
-        return Err(format!("a buffer copy to or from a compressed texture (format {format}) is not supported yet").into());
+        for z in 0..size[2].max(1) {
+            let (slice, tz) = if is3d { (0, origin[2] + z) } else { (slice as u32 + z, 0) };
+            let region = Region { origin: [origin[0], origin[1], tz], size: [size[0], size[1], 1] };
+            let base = offset + z as u64 * bytes_per_image;
+            let row = u32::try_from(bytes_per_row).map_err(|_| "a copy's bytes per row is out of range")?;
+            let need = crate::compressed_bytes(&tex, &region, row);
+            if base.checked_add(need).is_none_or(|e| e > buf.length()) {
+                return Err(format!("a compressed copy of {need} bytes at {base} does not fit in a buffer of {}", buf.length()).into());
+            }
+            let taken = (to_texture && (buf.is_imported() || buf.is_mirror()))
+                .then(|| unsafe { std::slice::from_raw_parts(buf.contents().add(base as usize), need as usize) }.to_vec());
+            cmds.push(BlitCmd::Compressed(Box::new(CompressedCopy {
+                buf: buf.clone(),
+                taken,
+                offset: base,
+                bytes_per_row: row,
+                tex: tex.clone(),
+                slice,
+                level: level as u32,
+                region,
+                to_texture,
+            })));
+        }
+        return Ok(true);
     }
     for z in 0..size[2].max(1) {
         let base = offset + z as u64 * bytes_per_image;
@@ -7081,6 +7841,9 @@ pub unsafe extern "C" fn nmb_buffer_set_purgeable_state(_b: *const NmbBuffer, _s
 }
 
 /// makeAliasable: heap resources never share memory here (nmb_heap_new_*), so it is recorded and changes nothing.
+/// 399: buffers only, and until their release. Textures were in this list too, by address, and nothing was ever taken out: each
+/// later texture that got the address of an aliasable one was aliasable from birth (isAliasable tells the client its contents may be
+/// gone), and was parked instead of reused when released. The longer and busier a process, the more of them, until it ended.
 static ALIASABLE: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 fn mark_aliasable(p: usize) -> bool {
@@ -7097,12 +7860,15 @@ fn is_aliasable(p: usize) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_texture_make_aliasable(t: *const NmbTexture) -> bool {
-    unsafe { t.as_ref() }.is_some_and(|t| mark_aliasable(t.tex.id() as usize))
+    unsafe { t.as_ref() }.is_some_and(|t| {
+        t.tex.set_aliasable(true);
+        true
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_texture_is_aliasable(t: *const NmbTexture) -> bool {
-    unsafe { t.as_ref() }.is_some_and(|t| is_aliasable(t.tex.id() as usize))
+    unsafe { t.as_ref() }.is_some_and(|t| t.tex.aliasable())
 }
 
 #[no_mangle]
@@ -7136,7 +7902,7 @@ pub unsafe extern "C" fn nmb_render_set_line_width(_e: *mut NmbEncoder, _width: 
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_render_set_visibility_mode(e: *mut NmbEncoder, mode: u64, offset: u64) -> bool {
-    entry(false, || {
+    entry_split(false, || {
         if mode == 0 || VIS_N.load(std::sync::atomic::Ordering::Relaxed) == 0 {
             return Ok(true);
         }
@@ -7489,20 +8255,27 @@ enum HeapItem {
 pub struct NmbHeap {
     dev: Device,
     size: u64,
-    items: RefCell<Vec<HeapItem>>,
     /// MTLPurgeableState: 2 nonvolatile, 3 volatile, 4 empty
     purgeable: std::sync::atomic::AtomicU64,
     /// MTLHeapType (0 automatic, 1 placement, 2 sparse)
     ty: u64,
+    /// 389: under a lock of the heap's own instead of the driver's. Core Animation makes ~20 heap textures a frame on the
+    /// thread that draws; each waited for the replay thread to lend it the driver lock (0.5-1.0 s per 10 s).
+    lists: Mutex<Locked<HeapLists>>,
+}
+
+#[derive(Default)]
+struct HeapLists {
+    items: Vec<HeapItem>,
     /// Placement heaps: the texture made at each offset (its descriptor key, its size). Another texture asked for at the
     /// same offset with the same descriptor is the same memory on Apple's GPUs, so it gets the same texture, contents
     /// and all; one that overlaps it with another descriptor ends the old one's place (2026-12-13).
-    placed: RefCell<Vec<(u64, u64, HeapKey, Texture)>>,
+    placed: Vec<(u64, u64, HeapKey, Texture)>,
     /// Aliasable heap textures the client released (nmb_heap_cache_aliasable_texture), with their key and offset: a new
     /// texture of the same descriptor at the same place gets one back, contents and all, as the stock bridge does.
-    parked: RefCell<Vec<(HeapKey, u64, Texture)>>,
+    parked: Vec<(HeapKey, u64, Texture)>,
     /// every texture this heap made: its key and offset (what parking needs)
-    made: RefCell<HashMap<u64, (HeapKey, u64)>>,
+    made: HashMap<u64, (HeapKey, u64)>,
 }
 
 type HeapKey = [u64; 10];
@@ -7511,29 +8284,58 @@ fn heap_key(d: &NmbTextureDescriptor) -> HeapKey {
 }
 
 impl NmbHeap {
+    fn lists(&self) -> MutexGuard<'_, Locked<HeapLists>> {
+        self.lists.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn used(&self) -> u64 {
+        self.lists().0.used()
+    }
+}
+
+impl HeapLists {
     /// Keeps an allocation for the heap's accounting. The ones the client has released (only the heap still holds
     /// them) are let go first: kept until the next used() they piled up, Core Animation's transient textures at ~75 a
     /// second, until the GPU's memory ran out and freedreno crashed (WindowServer, 2026-12-11: 3806 live textures and
     /// 2.7 of the kernel's 3 GB GPU pool after 2 minutes).
-    fn keep(&self, item: HeapItem) {
+    fn keep(&mut self, item: HeapItem) {
         self.used();
-        self.items.borrow_mut().push(item);
+        self.items.push(item);
     }
 
-    fn used(&self) -> u64 {
-        // the heap's own references (items, and placed/parked) do not keep an allocation in use
-        let ours = |t: &Texture| -> usize {
-            1 + self.placed.borrow().iter().filter(|e| e.3.id() == t.id()).count()
-                + self.parked.borrow().iter().filter(|e| e.2.id() == t.id()).count()
-        };
-        let mut items = self.items.borrow_mut();
-        items.retain(|i| match i {
-            HeapItem::Buffer(b, _) => b.holders() > 1,
-            HeapItem::Texture(t, _) => t.holders() > ours(t),
-        });
-        items.iter().map(|i| match i {
-            HeapItem::Buffer(_, n) | HeapItem::Texture(_, n) => *n,
-        }).sum()
+    /// Textures only: called without the driver lock (389). A buffer the client released stays until buffers_let_go.
+    fn used(&mut self) -> u64 {
+        let mut total = 0;
+        let mut i = 0;
+        while i < self.items.len() {
+            let gone = match &self.items[i] {
+                HeapItem::Buffer(..) => false,
+                HeapItem::Texture(t, _) => {
+                    // the heap's own references (items, and placed/parked) do not keep an allocation in use
+                    let ours = 1
+                        + self.placed.iter().filter(|e| e.3.id() == t.id()).count()
+                        + self.parked.iter().filter(|e| e.2.id() == t.id()).count();
+                    t.holders() <= ours
+                }
+            };
+            if gone {
+                if let HeapItem::Texture(t, _) = self.items.remove(i) {
+                    give_up(t);
+                }
+                continue;
+            }
+            total += match &self.items[i] {
+                HeapItem::Buffer(b, n) => if b.holders() > 1 { *n } else { 0 },
+                // 399: an aliasable one leaves its place free, as Metal counts it
+                HeapItem::Texture(t, n) => if t.aliasable() { 0 } else { *n },
+            };
+            i += 1;
+        }
+        total
+    }
+
+    /// The buffers the client has released, under the driver lock.
+    fn buffers_let_go(&mut self) {
+        self.items.retain(|i| !matches!(i, HeapItem::Buffer(b, _) if b.holders() <= 1));
     }
 }
 
@@ -7568,12 +8370,9 @@ pub unsafe extern "C" fn nmb_heap_new(d: *mut NmbDevice, ty: u64, size: u64, _op
         Ok(boxed(NmbHeap {
             dev,
             size,
-            items: RefCell::new(Vec::new()),
             purgeable: std::sync::atomic::AtomicU64::new(2),
             ty,
-            placed: RefCell::new(Vec::new()),
-            parked: RefCell::new(Vec::new()),
-            made: RefCell::new(HashMap::new()),
+            lists: Mutex::new(Locked(HeapLists::default())),
         }))
     })
 }
@@ -7641,7 +8440,7 @@ fn entry_unlocked<T, F: FnOnce() -> Result<T>>(fail: T, f: F) -> T {
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_heap_used_size(h: *const NmbHeap) -> u64 {
-    entry(0, || Ok(unsafe { obj(h, "heap") }?.used()))
+    entry_unlocked(0, || Ok(unsafe { obj(h, "heap") }?.used()))
 }
 
 #[no_mangle]
@@ -7651,7 +8450,7 @@ pub unsafe extern "C" fn nmb_heap_allocated_size(h: *const NmbHeap) -> u64 {
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_heap_max_available_size(h: *const NmbHeap, alignment: u64) -> u64 {
-    entry(0, || {
+    entry_unlocked(0, || {
         let h = unsafe { obj(h, "heap") }?;
         let free = h.size.saturating_sub(h.used());
         Ok(if alignment > 1 { free / alignment * alignment } else { free })
@@ -7673,7 +8472,9 @@ pub unsafe extern "C" fn nmb_heap_new_buffer(h: *const NmbHeap, length: u64, _op
     entry(std::ptr::null_mut(), || {
         let h = unsafe { obj(h, "heap") }?;
         let buf = h.dev.new_buffer(length)?;
-        h.keep(HeapItem::Buffer(buf.clone(), align_up(length.max(1), 256)));
+        let mut lists = h.lists();
+        lists.0.buffers_let_go();
+        lists.0.keep(HeapItem::Buffer(buf.clone(), align_up(length.max(1), 256)));
         Ok(boxed(NmbBuffer { buf, dealloc: None }))
     })
 }
@@ -7688,25 +8489,23 @@ pub unsafe extern "C" fn nmb_heap_new_texture(
     if let Some(r) = unsafe { alias_reused.as_mut() } {
         *r = false;
     }
-    // 355: a texture neither parked, placed nor pooled is made in three steps: the lookups under the driver lock, the
-    // gallium resource without it (its BO a kernel BoAlloc when the BO cache has none, ~300 us: 400-700 a 10 s in
-    // backboardd, each one lent the lock by a replay in progress, which waited it out: replay_yield ~240 of the replay
-    // thread's ~1,600 samples, prof354), then the texture under the lock again.
-    // /var/local/relish-nmb-heap-locked-create: all of it under the lock, as before (a diagnostic)
-    let pending: std::cell::RefCell<Option<(TextureDescriptor, usize)>> = std::cell::RefCell::new(None);
-    let got = entry_polite(std::ptr::null_mut(), || {
+    // 355: the gallium resource is made without the driver lock (its BO is a kernel BoAlloc when the BO cache has none,
+    // ~300 us). 389: and the rest too: the heap's lists and the texture pool have locks of their own, a texture in
+    // relish is a counted object over the resource, and what ends here is left to a holder of the driver lock (give_up).
+    let got = entry_unlocked(std::ptr::null_mut(), || {
         let h = unsafe { obj(h, "heap") }?;
         let raw = unsafe { obj(d, "descriptor") }?;
         let key = heap_key(raw);
         // /var/local/relish-nmb-no-heap-alias: every heap texture new and empty, as before (a diagnostic)
         let alias = !runtime_flag("no-heap-alias");
         if alias {
+            let mut lists = h.lists();
+            let lists = &mut lists.0;
             // an aliasable texture parked at this place with this descriptor
-            let found = {
-                let mut parked = h.parked.borrow_mut();
-                parked.iter().position(|e| e.0 == key && e.1 == offset).map(|i| parked.remove(i).2)
-            };
-            if let Some(tex) = found {
+            if let Some(i) = lists.parked.iter().position(|e| e.0 == key && e.1 == offset) {
+                let tex = lists.parked.remove(i).2;
+                // 399: a new texture to the client: not aliasable until it says so again
+                tex.set_aliasable(false);
                 if let Some(r) = unsafe { alias_reused.as_mut() } {
                     *r = true;
                 }
@@ -7717,8 +8516,7 @@ pub unsafe extern "C" fn nmb_heap_new_texture(
             }
             // a placement heap's texture at this offset with this descriptor: the same memory
             if h.ty == 1 && offset != u64::MAX {
-                let same = h.placed.borrow().iter().find(|e| e.0 == offset && e.2 == key).map(|e| e.3.clone());
-                if let Some(tex) = same {
+                if let Some(tex) = lists.placed.iter().find(|e| e.0 == offset && e.2 == key).map(|e| e.3.clone()) {
                     if let Some(r) = unsafe { alias_reused.as_mut() } {
                         *r = true;
                     }
@@ -7730,31 +8528,17 @@ pub unsafe extern "C" fn nmb_heap_new_texture(
             }
         }
         let desc = texture_desc(raw)?;
-        if runtime_flag("heap-locked-create") {
-            let tex = h.dev.new_texture(&desc)?;
-            return heap_texture_keep(h, raw, offset, tex);
-        }
-        match h.dev.texture_pool_take(&desc)? {
-            Some(rt) => {
-                let tex = h.dev.texture_from_raw(&desc, rt)?;
-                heap_texture_keep(h, raw, offset, tex)
-            }
-            None => {
-                *pending.borrow_mut() = Some((desc, h.dev.raw_device()));
-                Ok(std::ptr::null_mut())
-            }
-        }
-    });
-    let Some((desc, dev)) = pending.into_inner() else {
-        return got;
-    };
-    let rt = unsafe { crate::create_raw_texture(dev, &desc) };
-    entry_polite(std::ptr::null_mut(), || {
-        let h = unsafe { obj(h, "heap") }?;
-        let raw = unsafe { obj(d, "descriptor") }?;
-        let tex = h.dev.texture_from_raw(&desc, rt)?;
+        // one with a swizzle is always new: setting it on a pooled one would end sampler views, the context's
+        let pooled = if swizzle_of(raw.swizzle).is_some() { None } else { h.dev.texture_pool_take(&desc)? };
+        let rt = match pooled {
+            Some(rt) => rt,
+            None => unsafe { crate::create_raw_texture(h.dev.raw_device(), &desc) },
+        };
+        let tex = swizzled(h.dev.texture_from_raw(&desc, rt)?, raw);
         heap_texture_keep(h, raw, offset, tex)
-    })
+    });
+    end_textures_soon();
+    got
 }
 
 /// a new heap texture: its placement, what the heap made and keeps (nmb_heap_new_texture)
@@ -7764,46 +8548,58 @@ fn heap_texture_keep(h: &NmbHeap, raw: &NmbTextureDescriptor, offset: u64, tex: 
     if debug() {
         dlog!("heap texture {:#x}: format {} {}x{} heap type {} offset {offset:#x}", tex.id(), raw.format, raw.width, raw.height, h.ty);
     }
+    let mut lists = h.lists();
+    let lists = &mut lists.0;
     if !runtime_flag("no-heap-alias") && h.ty == 1 && offset != u64::MAX {
-        let mut placed = h.placed.borrow_mut();
         // a new texture over [offset, offset + size) ends the places it overlaps
-        placed.retain(|e| e.0 + e.1 <= offset || offset + size <= e.0);
-        placed.push((offset, size, key, tex.clone()));
-    }
-    {
-        let mut made = h.made.borrow_mut();
-        if made.len() > 4096 {
-            made.clear();
+        let mut i = 0;
+        while i < lists.placed.len() {
+            let e = &lists.placed[i];
+            if e.0 + e.1 <= offset || offset + size <= e.0 {
+                i += 1;
+            } else {
+                give_up(lists.placed.remove(i).3);
+            }
         }
-        made.insert(tex.id(), (key, offset));
+        lists.placed.push((offset, size, key, tex.clone()));
     }
-    h.keep(HeapItem::Texture(tex.clone(), size));
-    Ok(boxed(NmbTexture { tex: swizzled(tex, raw) }))
+    if lists.made.len() > 4096 {
+        lists.made.clear();
+    }
+    lists.made.insert(tex.id(), (key, offset));
+    lists.keep(HeapItem::Texture(tex.clone(), size));
+    Ok(boxed(NmbTexture { tex }))
 }
 
 /// An aliasable heap texture the client released, parked: a new texture of the same descriptor at the same place gets
 /// it back with its contents (the stock bridge keeps the image the same way). Core Animation re-creates its transient
 /// layer textures (the behind-window blur among them) every frame and finds them filled; each one new and empty left
 /// window backgrounds unblurred and see-through (2026-12-13). At most 64 parked a heap; the oldest go first.
+/// 399: and at most 128 MB: an animation asks for another size every frame, and 64 of Liquid Glass's full-width textures are
+/// up to 1.9 GB (backboardd held 3.3 GB of buffers 17 s after a respring, 2026-12-28).
 #[no_mangle]
 pub unsafe extern "C" fn nmb_heap_cache_aliasable_texture(h: *const NmbHeap, t: *const NmbTexture, evicted: *mut u64) -> bool {
     if let Some(e) = unsafe { evicted.as_mut() } {
         *e = 0;
     }
-    entry_polite(false, || {
+    entry_unlocked(false, || {
         if runtime_flag("no-heap-alias") {
             return Ok(false);
         }
         let h = unsafe { obj(h, "heap") }?;
         let t = unsafe { obj(t, "texture") }?;
-        let Some(&(key, offset)) = h.made.borrow().get(&t.tex.id()) else { return Ok(false) };
-        let mut parked = h.parked.borrow_mut();
+        let mut lists = h.lists();
+        let lists = &mut lists.0;
+        let Some(&(key, offset)) = lists.made.get(&t.tex.id()) else { return Ok(false) };
         let mut out = 0;
-        while parked.len() >= 64 {
-            parked.remove(0);
+        let mut bytes = t.tex.bytes() + lists.parked.iter().map(|e| e.2.bytes()).sum::<u64>();
+        while !lists.parked.is_empty() && (lists.parked.len() >= 64 || bytes > 128 << 20) {
+            let old = lists.parked.remove(0).2;
+            bytes -= old.bytes();
+            give_up(old);
             out += 1;
         }
-        parked.push((key, offset, t.tex.clone()));
+        lists.parked.push((key, offset, t.tex.clone()));
         if let Some(e) = unsafe { evicted.as_mut() } {
             *e = out;
         }
@@ -8191,6 +8987,7 @@ fn capture_scan(recorded: &[Recorded]) -> Option<Capture> {
                         tg.retain(|(_, j)| j != i);
                         tg.push((*len, *i));
                     }
+                    ComputeCmd::Imageblock(..) => {}
                     ComputeCmd::Dispatch(n, per, threads) => {
                         let Some(id) = cur else { continue };
                         let Some((name, json)) = pipes.get(&id) else { continue };

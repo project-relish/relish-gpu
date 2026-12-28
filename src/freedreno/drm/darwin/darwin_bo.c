@@ -5,6 +5,7 @@
  */
 #include <errno.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 #include <mach/mach.h>
 
@@ -12,6 +13,7 @@
 
 #include <stdio.h>
 #include "util/os_time.h"
+#include "util/u_atomic.h"
 
 extern void relish_note_c(const char *line) __attribute__((weak));
 
@@ -67,12 +69,41 @@ darwin_bo_map(struct fd_bo *bo)
    return (void *)(uintptr_t)address;
 }
 
+/* 398: what this process holds of the system's memory (um_bo_new), the BO cache's idle buffers included: noted each time it
+ * passes another 128 MB, up or down (`ps` does not count these pages) */
+extern int64_t fd_bo_cached_bytes;   /* patch 0049 */
+static int64_t um_live_bytes;
+static uint32_t um_live_count;
+
+static void
+note_um(struct fd_device *dev)
+{
+   static int64_t last_step;
+   const int64_t bytes = p_atomic_read(&um_live_bytes), step = bytes >> 27, last = p_atomic_read(&last_step);
+   /* down: only by two steps, so a size around a step does not fill the log */
+   if (!relish_note_c || (step <= last && step + 1 >= last) || p_atomic_cmpxchg(&last_step, last, step) != last)
+      return;
+   char line[160];
+   snprintf(line, sizeof(line), "darwin: %lld MB of system memory in %u buffers, %lld MB of it idle in the cache; %u freed ones wait for the GPU",
+            (long long)(bytes >> 20), p_atomic_read(&um_live_count), (long long)(p_atomic_read(&fd_bo_cached_bytes) >> 20), to_darwin_device(dev)->nr_zombies);
+   relish_note_c(line);
+}
+
 /* The CPU view goes through IOKit, not mmap: undo it here so fd_bo_fini_common finds no map to munmap. */
 static void
 darwin_bo_unmap(struct fd_bo *bo)
 {
    struct darwin_bo *db = to_darwin_bo(bo);
    struct darwin_device *d = to_darwin_device(bo->dev);
+   if (db->um_bytes) {
+      /* the kernel holds the pages until BoFree (darwin_free_later), whatever the GPU still does with them */
+      vm_deallocate(mach_task_self(), db->um_address, db->um_bytes);
+      p_atomic_add(&um_live_bytes, -(int64_t)db->um_bytes);
+      p_atomic_dec(&um_live_count);
+      db->um_bytes = 0;
+      bo->map = NULL;
+      return;
+   }
    if (db->user_memory) {
       bo->map = NULL;        /* the caller's mapping, not ours */
       return;
@@ -168,10 +199,82 @@ note_refused(const char *what, uint32_t size, unsigned kr)
    relish_note_c(line);
 }
 
+/*
+ * 396, unified memory: a buffer from the system's own memory instead of the kernel's GPU pool (3 GB carved out of the RAM,
+ * full at 1125x2436 and larger on iOS, and in pieces: 13 MB the longest run with 314 MB free at 1320x2868). A memory object
+ * of ours, made write-combined while it has no pages, mapped once here and handed to the kernel as an import (BoImport
+ * wires the pages, zeroed, and BoMap maps them one by one: they need not be contiguous). No cacheable view of the pages is left,
+ * so it behaves like pool memory for the CPU and the GPU. The object's mode is set in a second call (MAP_MEM_ONLY): only that marks
+ * the pages to get their normal mode back when they are freed (vm_object_change_wimg_mode). Needs relish73 (the caches
+ * flushed when several pages change mode at once). NULL: not possible, nothing logged but the first time.
+ */
+static struct fd_bo *
+um_bo_new(struct fd_device *dev, uint32_t size)
+{
+   struct darwin_device *d = to_darwin_device(dev);
+   if (!(d->params.flags & NativeAdrenoParamsHostImport))
+      return NULL;
+   const vm_size_t bytes = ((vm_size_t)size + vm_page_size - 1) & ~((vm_size_t)vm_page_size - 1);
+   memory_object_size_t asked = bytes;
+   mach_port_t entry = MACH_PORT_NULL, none = MACH_PORT_NULL;
+   vm_address_t address = 0;
+   const char *what = "memory object";
+   kern_return_t kr = mach_make_memory_entry_64(mach_task_self(), &asked, 0,
+                                                MAP_MEM_NAMED_CREATE | VM_PROT_READ | VM_PROT_WRITE, &entry, MACH_PORT_NULL);
+   if (kr == KERN_SUCCESS && asked < bytes)
+      kr = KERN_NO_SPACE;
+   if (kr == KERN_SUCCESS) {
+      vm_prot_t mode = MAP_MEM_ONLY | VM_PROT_READ | VM_PROT_WRITE;
+      SET_MAP_MEM(MAP_MEM_WCOMB, mode);
+      asked = bytes;
+      what = "write-combined mode";
+      kr = mach_make_memory_entry_64(mach_task_self(), &asked, 0, mode, &none, entry);
+   }
+   if (kr == KERN_SUCCESS) {
+      what = "mapping";
+      kr = vm_map(mach_task_self(), &address, bytes, 0, VM_FLAGS_ANYWHERE, entry, 0, FALSE, VM_PROT_READ | VM_PROT_WRITE,
+                  VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_NONE);
+   }
+   if (entry != MACH_PORT_NULL)
+      mach_port_deallocate(mach_task_self(), entry);
+   struct fd_bo *bo = NULL;
+   if (kr == KERN_SUCCESS) {
+      what = "import";
+      bo = darwin_bo_from_user_memory(dev, (void *)(uintptr_t)address, size);
+      if (!bo)
+         vm_deallocate(mach_task_self(), address, bytes);
+   }
+   static bool told[2];
+   if (!told[bo != NULL] && relish_note_c) {
+      told[bo != NULL] = true;
+      char line[160];
+      if (bo)
+         snprintf(line, sizeof(line), "darwin: buffers from system memory%s", d->um ? "" : " (the GPU pool is full)");
+      else
+         snprintf(line, sizeof(line), "darwin: no buffer of %u KB from system memory: %s (0x%x)", size >> 10, what, kr);
+      relish_note_c(line);
+   }
+   if (!bo)
+      return NULL;
+   struct darwin_bo *db = to_darwin_bo(bo);
+   db->user_memory = false;
+   db->um_address = address;
+   db->um_bytes = (uint32_t)bytes;
+   p_atomic_add(&um_live_bytes, (int64_t)bytes);
+   p_atomic_inc(&um_live_count);
+   note_um(dev);
+   return bo;
+}
+
 struct fd_bo *
 darwin_bo_new(struct fd_device *dev, uint32_t size, uint32_t flags)
 {
    size = align(size, 4096);
+   if (to_darwin_device(dev)->um) {
+      struct fd_bo *um = um_bo_new(dev, size);
+      if (um)
+         return um;
+   }
    darwin_reap(dev, false);
    uint64_t iova = alloc_iova(dev, size);
    if (!iova) {
@@ -188,6 +291,21 @@ darwin_bo_new(struct fd_device *dev, uint32_t size, uint32_t flags)
    kern_return_t kr = darwin_call(dev, NativeAdrenoMethodBoAlloc, &alloc, sizeof(alloc), &reply, sizeof(reply));
    if (kr != KERN_SUCCESS) {
       /* the pool or the slots may be held by deferred frees: wait for them and try once more */
+      darwin_reap(dev, true);
+      kr = darwin_call(dev, NativeAdrenoMethodBoAlloc, &alloc, sizeof(alloc), &reply, sizeof(reply));
+   }
+   if (kr != KERN_SUCCESS && !to_darwin_device(dev)->um) {
+      struct fd_bo *um = um_bo_new(dev, size);
+      if (um) {
+         darwin_free_iova(dev, iova, size);
+         return um;
+      }
+   }
+   /* 395: freedreno does not check its small state buffers and crashes on a refused one (backboardd in
+    * fd6_build_bindless_state, FitnessWidget, 2026-12-27, the pool empty for a moment in a respring). Up to a second for
+    * others to give memory back; textures, which relish refuses cleanly, are larger and do not wait. */
+   for (unsigned i = 0; i < 50 && kr == 0xe00002bd && size <= (1u << 20); i++) {
+      usleep(20000);
       darwin_reap(dev, true);
       kr = darwin_call(dev, NativeAdrenoMethodBoAlloc, &alloc, sizeof(alloc), &reply, sizeof(reply));
    }

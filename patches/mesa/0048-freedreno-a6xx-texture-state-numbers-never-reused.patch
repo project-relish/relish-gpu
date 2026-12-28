@@ -1,0 +1,162 @@
+relish-gpu: the key of the a6xx texture states (which descriptors a draw loads) used 16-bit numbers from an allocator
+without a lock that gives a number again at once and starts at 0 ("nothing bound" in the key). Two live views with one
+number: a draw gets the other view's texture, until the process ends. Numbers are 32-bit now and count up. A bound view
+whose texture's memory was exchanged since is brought up to date before the key is made, and a cached state that is of
+another texture is made again (an assert before, left out of release builds); both are noted in relish-metal's log.
+X-Relish-Cache-Id: same
+
+diff -ru a/src/gallium/drivers/freedreno/a6xx/fd6_texture.cc b/src/gallium/drivers/freedreno/a6xx/fd6_texture.cc
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_texture.cc	2026-12-28 12:24:05.520001112 +0000
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_texture.cc	2026-12-28 12:24:05.531001112 +0000
+@@ -25,6 +25,38 @@
+ 
+ static void fd6_texture_state_destroy(struct fd6_texture_state *state);
+ 
++/* relish-gpu (0048): the numbers of samplers and sampler views, the key of the texture states. They came from
++ * util_idalloc, which has no lock (a view can end on another thread than the one that makes them), gives numbers again
++ * at once, and starts at 0, which in the key is "nothing bound". Two live views with one number share a texture state:
++ * a draw reads the other's texture, and as each frees "its" number the pair passes on to later views until the process
++ * ends. Counted up instead, never again within 4 billion. */
++static uint32_t
++next_tex_seqno(void)
++{
++   static uint32_t last;
++   uint32_t n;
++   do {
++      n = p_atomic_inc_return(&last);
++   } while (!n);
++   return n;
++}
++
++extern "C" void relish_note_c(const char *line) __attribute__((weak));
++
++/* relish-gpu (0048): what was put right, the 1st, 2nd, 4th, 8th ... time */
++static void
++note_tex_repair(unsigned kind)
++{
++   static const char *const what[] = {"a bound texture had moved since it was bound", "a cached state was of another texture"};
++   static uint32_t n[2];
++   const uint32_t v = p_atomic_inc_return(&n[kind]);
++   if ((v & (v - 1)) || !relish_note_c)
++      return;
++   char line[120];
++   snprintf(line, sizeof(line), "texture state put right: %s (%u times)", what[kind], v);
++   relish_note_c(line);
++}
++
+ static void
+ remove_tex_entry(struct fd6_context *fd6_ctx, struct hash_entry *entry)
+ {
+@@ -262,7 +294,7 @@
+       return NULL;
+ 
+    so->base = *cso;
+-   so->seqno = util_idalloc_alloc(&fd6_context(ctx)->tex_ids);
++   so->seqno = next_tex_seqno();
+ 
+    if (cso->min_mip_filter == PIPE_TEX_MIPFILTER_LINEAR)
+       miplinear = true;
+@@ -408,8 +440,6 @@
+ 
+    fd_screen_unlock(ctx->screen);
+ 
+-   util_idalloc_free(&fd6_ctx->tex_ids, samp->seqno);
+-
+    free(hwcso);
+ }
+ 
+@@ -417,14 +447,13 @@
+ fd6_sampler_view_create(struct pipe_context *pctx, struct pipe_resource *prsc,
+                         const struct pipe_sampler_view *cso)
+ {
+-   struct fd6_context *fd6_ctx = fd6_context(fd_context(pctx));
+    struct fd6_pipe_sampler_view *so = CALLOC_STRUCT(fd6_pipe_sampler_view);
+ 
+    if (!so)
+       return NULL;
+ 
+    so->base = *cso;
+-   so->seqno = util_idalloc_alloc(&fd6_ctx->tex_ids);
++   so->seqno = next_tex_seqno();
+    pipe_reference(NULL, &prsc->reference);
+    so->base.texture = prsc;
+    so->base.reference.count = 1;
+@@ -607,8 +636,6 @@
+ 
+    pipe_resource_reference(&view->base.texture, NULL);
+ 
+-   util_idalloc_free(&fd6_context(ctx)->tex_ids, view->seqno);
+-
+    free(view);
+ }
+ 
+@@ -825,6 +852,13 @@
+       struct fd6_pipe_sampler_view *view =
+          fd6_pipe_sampler_view(tex->textures[i]);
+ 
++      /* relish-gpu (0048): the texture's memory was exchanged (a shadow copy, uncompressed) after it was bound:
++       * fd6_rebind_resource looks for the new number and finds nothing, and the draw read the old memory */
++      if (unlikely(view->rsc_seqno != fd_resource(view->base.texture)->seqno)) {
++         note_tex_repair(0);
++         fd6_sampler_view_update<CHIP>(ctx, view);
++      }
++
+       key.view_seqno[i] = view->seqno;
+    }
+ 
+@@ -848,13 +882,18 @@
+ 
+    if (entry) {
+       state = (struct fd6_texture_state *)entry->data;
++      bool same = true;
+       for (unsigned i = 0; i < tex->num_textures; i++) {
+          uint16_t seqno = tex->textures[i] ?
+                fd_resource(tex->textures[i]->texture)->seqno : 0;
+ 
+-         assert(state->view_rsc_seqno[i] == seqno);
++         same &= state->view_rsc_seqno[i] == seqno;
+       }
+-      goto out_unlock;
++      if (likely(same))
++         goto out_unlock;
++      /* relish-gpu (0048): only an assert before, which a release build leaves out */
++      note_tex_repair(1);
++      remove_tex_entry(fd6_ctx, entry);
+    }
+ 
+    /* relish-gpu: the cache is walked whole by every sampler-view invalidate (each view made or destroyed compares all
+diff -ru a/src/gallium/drivers/freedreno/a6xx/fd6_texture.h b/src/gallium/drivers/freedreno/a6xx/fd6_texture.h
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_texture.h	2026-12-28 12:24:05.520001112 +0000
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_texture.h	2026-12-28 12:24:05.530001112 +0000
+@@ -48,7 +48,7 @@
+ struct fd6_sampler_stateobj {
+    struct pipe_sampler_state base;
+    uint32_t descriptor[4];
+-   uint16_t seqno;
++   uint32_t seqno;
+ };
+ 
+ static inline struct fd6_sampler_stateobj *
+@@ -59,7 +59,7 @@
+ 
+ struct fd6_pipe_sampler_view {
+    struct pipe_sampler_view base;
+-   uint16_t seqno;
++   uint32_t seqno;
+ 
+    /* TEX_CONST descriptor */
+    uint32_t descriptor[FDL6_TEX_CONST_DWORDS];
+@@ -90,9 +90,10 @@
+  */
+ 
+ struct fd6_texture_key {
+-   uint16_t view_seqno[PIPE_MAX_SAMPLERS];
+-   uint16_t samp_seqno[PIPE_MAX_SAMPLERS];
+-   uint8_t type;
++   /* relish-gpu (0048): numbers never used twice (fd6_texture.cc next_tex_seqno); 0: nothing bound */
++   uint32_t view_seqno[PIPE_MAX_SAMPLERS];
++   uint32_t samp_seqno[PIPE_MAX_SAMPLERS];
++   uint32_t type;
+ };
+ 
+ struct fd6_texture_state {

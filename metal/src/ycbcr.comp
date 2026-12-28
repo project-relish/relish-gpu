@@ -1,0 +1,41 @@
+#version 450
+// relish 373: a two-plane YCbCr surface (420f, xf20, ...) to RGBA8, the same integers as ycbcr_to_rgba (lib.rs).
+// glslangValidator -V --target-env vulkan1.0 ycbcr.comp -o ycbcr.spv
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, std430) readonly buffer Surface { uint word[]; };
+layout(set = 0, binding = 1, rgba8) writeonly uniform image2D rgb;
+layout(push_constant) uniform Params {
+	uint width, height;
+	uint luma, luma_row;            // bytes
+	uint chroma, chroma_row;
+	uint shift;                     // log2 of a sample's bytes: its last byte is the value
+	uint half_x, half_y;            // 1: chroma columns, rows are halved
+	int y0, ky, r_cr, g_cb, g_cr, b_cb;
+} p;
+
+ivec2 chroma_at(uint x, uint row)
+{
+	uint at = row + (x << (p.shift + 1u)), top = (1u << p.shift) - 1u;
+	uint a = at + top, b = a + (1u << p.shift);
+
+	return ivec2(int(word[a >> 2] >> ((a & 3u) * 8u) & 255u), int(word[b >> 2] >> ((b & 3u) * 8u) & 255u)) - 128;
+}
+
+void main()
+{
+	uvec2 at = gl_GlobalInvocationID.xy;
+
+	if (at.x >= p.width || at.y >= p.height)
+		return;
+	uint l = p.luma + at.y * p.luma_row + (at.x << p.shift) + (1u << p.shift) - 1u;
+	int y = int(word[l >> 2] >> ((l & 3u) * 8u) & 255u);
+	uint row = p.chroma + (at.y >> p.half_y) * p.chroma_row, cx = at.x >> p.half_x;
+	ivec2 c = chroma_at(cx, row);
+
+	if (p.half_x != 0u && (at.x & 1u) != 0u && cx + 1u < (p.width + 1u) >> 1)
+		c = (c + chroma_at(cx + 1u, row)) >> 1;
+	int v = (y - p.y0) * p.ky + 32768;
+	ivec3 o = ivec3(v + c.y * p.r_cr, v - c.x * p.g_cb - c.y * p.g_cr, v + c.x * p.b_cb) >> 16;
+
+	imageStore(rgb, ivec2(at), vec4(vec3(clamp(o, 0, 255)) / 255.0, 1.0));
+}

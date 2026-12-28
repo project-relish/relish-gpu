@@ -1,0 +1,27 @@
+relish-gpu: a compute shader whose NIR says 64 as its widest subgroup (relish's Metal kernels with SIMD-group functions)
+runs 64 threads wide.
+X-Relish-Cache-Id: same
+
+--- a/src/gallium/drivers/freedreno/ir3/ir3_gallium.c
++++ b/src/gallium/drivers/freedreno/ir3/ir3_gallium.c
+@@ -238,7 +238,7 @@
+       real_wavesize = IR3_SINGLE_ONLY;
+    }
+ 
+-   const struct ir3_shader_options ir3_options = {
++   struct ir3_shader_options ir3_options = {
+       /* TODO: force to single on a6xx with legacy ballot extension that uses
+        * 64-bit masks
+        */
+@@ -260,6 +260,11 @@
+       nir = tgsi_to_nir(cso->prog, pctx->screen, false);
+    }
+ 
++   /* relish-gpu (0046): a Metal kernel with SIMD-group functions was told 64 (threadExecutionWidth); 128 would run past the
++    * arrays it sizes by that */
++   if (nir->info.max_subgroup_size == 64)
++      ir3_options.api_wavesize = ir3_options.real_wavesize = IR3_SINGLE_ONLY;
++
+    if (ctx->screen->gen >= 6)
+       ir3_nir_lower_io_to_bindless(nir);
+ 

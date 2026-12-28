@@ -510,8 +510,15 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
               !strcmp(op, "fast_powr") || !strcmp(op, "powr")) {
       /* powr is pow with x >= 0 promised, which is what nir_fpow computes */
       r = nir_fpow(&c->b, a[0], a[1]);
-   } else if (!strcmp(op, "fast_fmod") || !strcmp(op, "fmod") ||
-              !strcmp(op, "fast_mod") || !strcmp(op, "mod")) {
+   } else if (!strcmp(op, "mod")) {
+      /* relish: only OpenGL's shader compiler writes air.mod (iOS's OpenGL ES on Metal): GLSL's mod, x - y * floor(x / y),
+       * whose result has the divisor's sign, where Metal's fmod keeps the dividend's
+       */
+      r = nir_fsub(&c->b, a[0], nir_fmul(&c->b, a[1], nir_ffloor(&c->b, nir_fdiv(&c->b, a[0], a[1]))));
+   } else if (!strcmp(op, "projective_coordinates")) {
+      /* relish: OpenGL's texture2DProj: the vector divided by its last component */
+      r = nir_fdiv(&c->b, a[0], nir_channel(&c->b, a[0], a[0]->num_components - 1));
+   } else if (!strcmp(op, "fast_fmod") || !strcmp(op, "fmod") || !strcmp(op, "fast_mod")) {
       /* One lowering for the fast form as well as the plain one. Metal's
        * fast-math does license a lower-precision fmod and does license
        * ignoring the sign of a zero -- 131 of the corpus's 139 fmod
@@ -588,6 +595,14 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       else
          r = lo ? nir_umin(&c->b, nir_umin(&c->b, a[0], a[1]), a[2])
                 : nir_umax(&c->b, nir_umax(&c->b, a[0], a[1]), a[2]);
+   } else if (!strcmp(op, "fast_fmedian3") || !strcmp(op, "fmedian3") || !strcmp(op, "median3")) {
+      /* (relish 394) the middle one of three */
+      if (is_float)
+         r = nir_fmax(&c->b, nir_fmin(&c->b, a[0], a[1]), nir_fmin(&c->b, nir_fmax(&c->b, a[0], a[1]), a[2]));
+      else if (is_signed)
+         r = nir_imax(&c->b, nir_imin(&c->b, a[0], a[1]), nir_imin(&c->b, nir_imax(&c->b, a[0], a[1]), a[2]));
+      else
+         r = nir_umax(&c->b, nir_umin(&c->b, a[0], a[1]), nir_umin(&c->b, nir_umax(&c->b, a[0], a[1]), a[2]));
    } else if (!strcmp(op, "fast_clamp") || !strcmp(op, "clamp")) {
       if (is_float)
          r = nir_fmin(&c->b, nir_fmax(&c->b, a[0], a[1]), a[2]);
@@ -652,7 +667,8 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
    } else if (!strcmp(op, "any")) {
       r = nir_bany(&c->b, a[0]);
    } else if (!strcmp(op, "simd_sum") || !strcmp(op, "simd_min") ||
-              !strcmp(op, "simd_max") || !strcmp(op, "simd_prefix_exclusive_sum")) {
+              !strcmp(op, "simd_max") || !strcmp(op, "simd_prefix_exclusive_sum") ||
+              !strcmp(op, "simd_prefix_inclusive_sum")) {
       /* A REDUCTION OVER THE SIMD GROUP, given to every lane. NIR's reduce with
        * cluster_size 0 is that, and ir3 has it (nir_intrinsic_reduce in
        * ir3_compiler_nir.c, emit_intrinsic_reduce) and splits a vector into
@@ -689,6 +705,8 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
                   "shader was compiled for", op);
       r = !strcmp(op, "simd_prefix_exclusive_sum")
              ? nir_exclusive_scan(&c->b, a[0], .reduction_op = rop)
+          : !strcmp(op, "simd_prefix_inclusive_sum")
+             ? nir_inclusive_scan(&c->b, a[0], .reduction_op = rop)
              : nir_reduce(&c->b, a[0], .reduction_op = rop);
    } else if (!strcmp(op, "normalize_function_constant_predicate")) {
       /* Metal's compiler stores the predicates that say whether a dependent
@@ -1075,9 +1093,7 @@ barrier_op(struct air_ctx *c, const struct air_inst *in, bool simdgroup)
    /* Flag 8 is mem_threadgroup_imageblock, and the header's name for it is why
     * it gets threadgroup memory rather than the old catch-all fallback: an
     * explicit imageblock is per-threadgroup storage and Apple calls it that.
-    * It still cannot reach this function -- an imageblock input is refused at
-    * the interface -- so this is a mode for a case that does not arrive, which
-    * is better than a default that answers for it silently.
+    * That is where relish keeps it (392).
     */
    if (flags & 8)
       modes |= nir_var_mem_shared;
@@ -1765,6 +1781,31 @@ llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
       air_set(c, &in->base, air_val_ssa(c, nir_fabs(&c->b, a)));
       return true;
    }
+   /* relish 391: the integer ones newer compilers fold a compare and a select into (MPS's kernels) */
+   {
+      static const struct { const char *name; nir_op op; } ints[] = {
+         { "llvm.maxnum.", nir_op_fmax }, { "llvm.minnum.", nir_op_fmin },
+         { "llvm.umax.", nir_op_umax }, { "llvm.umin.", nir_op_umin }, { "llvm.smax.", nir_op_imax },
+         { "llvm.smin.", nir_op_imin }, { "llvm.usub.sat.", nir_op_usub_sat }, { "llvm.uadd.sat.", nir_op_uadd_sat },
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(ints); i++) {
+         if (strncmp(name, ints[i].name, strlen(ints[i].name)))
+            continue;
+         nir_def *a = air_get_ssa(c, in->operands[1]);
+         nir_def *b = air_get_ssa(c, in->operands[2]);
+         if (!a || !b)
+            return false;
+         air_set(c, &in->base, air_val_ssa(c, nir_build_alu2(&c->b, ints[i].op, a, b)));
+         return true;
+      }
+      if (!strncmp(name, "llvm.abs.", 9)) {
+         nir_def *a = air_get_ssa(c, in->operands[1]);
+         if (!a)
+            return false;
+         air_set(c, &in->base, air_val_ssa(c, nir_iabs(&c->b, a)));
+         return true;
+      }
+   }
    if (!strcmp(name, "llvm.trap"))
       return air_error(c, "intrinsic: llvm.trap");
    return air_error(c, "intrinsic: %s", name);
@@ -1980,6 +2021,28 @@ tex_dest_type(struct air_ctx *c, const struct air_type *ret, const struct air_na
    return nir_type_uint | bits;
 }
 
+/* the handles a chosen pointer can be, and which of them it is */
+static nir_def *
+flatten_choice(struct air_ctx *c, const struct air_val *v, enum air_ptr_class want, struct air_choice *ch, bool *is_image)
+{
+   if (v && v->kind == AIR_VAL_PTR_SELECT) {
+      nir_def *a = flatten_choice(c, v->elems[0], want, ch, is_image);
+      nir_def *b = a ? flatten_choice(c, v->elems[1], want, ch, is_image) : NULL;
+      return b ? nir_bcsel(&c->b, v->def, a, b) : NULL;
+   }
+   if (!v || v->kind != AIR_VAL_PTR || v->ptr.class != want || v->ptr.binding >= AIR_CHOICE ||
+       (ch->num && v->ptr.is_image != *is_image))
+      return NULL;
+   *is_image = v->ptr.is_image;
+   for (unsigned i = 0; i < ch->num; i++)
+      if (ch->binding[i] == v->ptr.binding)
+         return nir_imm_int(&c->b, i);
+   if (ch->num == AIR_MAX_CHOICE)
+      return NULL;
+   ch->binding[ch->num] = v->ptr.binding;
+   return nir_imm_int(&c->b, ch->num++);
+}
+
 /* The pointer a texture or sampler argument carries. */
 static bool
 tex_handle(struct air_ctx *c, const struct air_inst *in, unsigned operand,
@@ -1988,11 +2051,45 @@ tex_handle(struct air_ctx *c, const struct air_inst *in, unsigned operand,
    struct air_val *v = air_get(c, in->operands[operand]);
    if (!v)
       return false;
+   if (v->kind == AIR_VAL_PTR_SELECT) {
+      struct air_choice ch = { 0 };
+      bool is_image = false;
+      ch.index = flatten_choice(c, v, want, &ch, &is_image);
+      if (!ch.index)
+         return air_error(c, "intrinsic: argument %u is a choice this cannot make between %ss", operand - 1,
+                          want == AIR_PTR_TEXTURE ? "texture" : "sampler");
+      *out = (struct air_ptr) { .class = want, .binding = ch.binding[0], .is_image = is_image };
+      if (ch.num == 1)
+         return true;
+      c->choices = reralloc(c->mem_ctx, c->choices, struct air_choice, c->num_choices + 1);
+      c->choices[c->num_choices] = ch;
+      out->binding = AIR_CHOICE + c->num_choices++;
+      return true;
+   }
    if (v->kind != AIR_VAL_PTR || v->ptr.class != want)
       return air_error(c, "intrinsic: argument %u is not a %s", operand - 1,
                        want == AIR_PTR_TEXTURE ? "texture" : "sampler");
    *out = v->ptr;
    return true;
+}
+
+/* an image intrinsic's index: for a choice, AIR_CHOICE + its number with the one chosen added on (16 bits further up) */
+static nir_def *
+image_index(struct air_ctx *c, unsigned binding)
+{
+   if (binding < AIR_CHOICE)
+      return nir_imm_int(&c->b, binding);
+   return nir_iadd(&c->b, nir_ishl_imm(&c->b, c->choices[binding - AIR_CHOICE].index, 16), nir_imm_int(&c->b, binding));
+}
+
+/* a choice's index goes along as the instruction's texture or sampler offset (added once it is in place: its sources are linked then) */
+static void
+tex_choices(struct air_ctx *c, nir_tex_instr *t)
+{
+   if (t->texture_index >= AIR_CHOICE)
+      nir_tex_instr_add_src(t, nir_tex_src_texture_offset, c->choices[t->texture_index - AIR_CHOICE].index);
+   if (t->sampler_index >= AIR_CHOICE)
+      nir_tex_instr_add_src(t, nir_tex_src_sampler_offset, c->choices[t->sampler_index - AIR_CHOICE].index);
 }
 
 /* a constant i1/i32 argument, which these intrinsics use as flags */
@@ -2033,7 +2130,7 @@ query_texture(struct air_ctx *c, const struct air_ptr *tex, const struct air_tex
               nir_texop op, nir_def *lod, unsigned comps)
 {
    if (tex->is_image) {
-      nir_def *index = nir_imm_int(&c->b, tex->binding);
+      nir_def *index = image_index(c, tex->binding);
       switch (op) {
       case nir_texop_txs: {
          /* an image size has as many components as the image has dimensions;
@@ -2071,6 +2168,7 @@ query_texture(struct air_ctx *c, const struct air_ptr *tex, const struct air_tex
       comps = nir_tex_instr_dest_size(q);
    nir_def_init(&q->instr, &q->def, comps, 32);
    nir_builder_instr_insert(&c->b, &q->instr);
+   tex_choices(c, q);
    return &q->def;
 }
 
@@ -2236,6 +2334,19 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
       struct air_val *t = air_get(c, in->operands[1]);
       if (!t)
          return false;
+      if (t->kind == AIR_VAL_PTR_SELECT) { /* (relish 393) of one chosen at run time: as the choice goes */
+         struct air_choice ch = { 0 };
+         bool is_image;
+         ch.index = flatten_choice(c, t, AIR_PTR_TEXTURE, &ch, &is_image);
+         if (!ch.index)
+            return air_error(c, "intrinsic: air.%s of a choice this cannot make", n->part[0]);
+         nir_def *null = nir_imm_false(&c->b);
+         for (unsigned i = 0; i < ch.num; i++)
+            if (c->null_texture_index >= 0 && ch.binding[i] == (unsigned)c->null_texture_index)
+               null = nir_ieq_imm(&c->b, ch.index, i);
+         air_set(c, &in->base, air_val_ssa(c, null));
+         return true;
+      }
       if (t->kind != AIR_VAL_PTR || t->ptr.class != AIR_PTR_TEXTURE)
          return air_error(c, "intrinsic: air.%s of something this frontend did not "
                              "resolve to a texture", n->part[0]);
@@ -2381,7 +2492,7 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
       if (!tex.is_image)
          return air_error(c, "intrinsic: air.%s to a texture the interface says is not "
                              "written", n->part[0]);
-      nir_image_store(&c->b, nir_imm_int(&c->b, tex.binding),
+      nir_image_store(&c->b, image_index(c, tex.binding),
                       nir_pad_vector(&c->b, nir_u2u32(&c->b, coord), 4),
                       nir_imm_int(&c->b, 0), nir_pad_vector(&c->b, value, 4),
                       nir_imm_int(&c->b, 0),
@@ -2423,7 +2534,7 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
       uint64_t extra;
       if (!tex_flag(c, in, arg, &extra))
          return false;
-      nir_def *res = nir_image_load(&c->b, 4, dest_bits, nir_imm_int(&c->b, tex.binding),
+      nir_def *res = nir_image_load(&c->b, 4, dest_bits, image_index(c, tex.binding),
                                     nir_pad_vector(&c->b, nir_u2u32(&c->b, coord), 4),
                                     nir_imm_int(&c->b, t.is_ms ? extra : 0),
                                     nir_imm_int(&c->b, t.is_ms ? 0 : extra),
@@ -2645,6 +2756,7 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
    unsigned nir_comps = nir_tex_instr_dest_size(tex_instr);
    nir_def_init(&tex_instr->instr, &tex_instr->def, nir_comps, dest_bits);
    nir_builder_instr_insert(&c->b, &tex_instr->instr);
+   tex_choices(c, tex_instr);
 
    nir_def *res = &tex_instr->def;
    unsigned want = air_nir_components(value_type);
@@ -2654,6 +2766,89 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
       return air_error(c, "intrinsic: air.%s gives %u components, the shader wants %u",
                        n->part[0], nir_comps, want);
    set_tex_result(c, in, res);
+   return true;
+}
+
+/* -- explicit imageblocks (relish 392; lower_imageblock_writes in air_to_nir.c does the copies) ------------- */
+
+/* air.imageblock_data(ushort2 pixel, uint sample, ushort color) -> the pixel's struct
+ * air.get_imageblock_width / _height()
+ * air.write_imageblock_slice_to_texture_2d[_array].*(texture, slice, bool has a region, ushort2 its origin, ushort2 its size,
+ *    destination[, layer], level, bool, access): the slice is a member of the block's first pixel */
+static bool
+imageblock_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n)
+{
+   nir_builder *b = &c->b;
+   const char *op = n->part[0];
+   if (!c->ib_stride)
+      return air_error(c, "intrinsic: air.%s without an imageblock", op);
+   if (!strncmp(op, "get_imageblock_", 15)) {
+      const bool w = !strcmp(op + 15, "width");
+      if (!w && strcmp(op + 15, "height"))
+         return air_error(c, "intrinsic: air.%s", op);
+      nir_def *d = nir_channel(b, nir_load_ray_launch_size(b), !w);
+      air_set(c, &in->base, air_val_ssa(c, nir_u2uN(b, d, air_nir_bit_size(c, in->base.type))));
+      return true;
+   }
+   if (!strcmp(op, "imageblock_data")) {
+      uint64_t sample, color;
+      nir_def *xy = air_get_ssa(c, in->operands[1]);
+      if (!xy || !tex_flag(c, in, 2, &sample) || !tex_flag(c, in, 3, &color))
+         return false;
+      if (sample || color)
+         return air_error(c, "intrinsic: air.imageblock_data of a sample or a color");
+      xy = nir_u2u32(b, xy);
+      nir_def *block = nir_load_ray_launch_size(b);
+      nir_def *pixel = nir_iadd(b, nir_imul(b, nir_channel(b, xy, 1), nir_channel(b, block, 0)), nir_channel(b, xy, 0));
+      nir_def *off = nir_iadd(b, nir_channel(b, block, 2), nir_imul_imm(b, pixel, c->ib_stride));
+      air_set(c, &in->base, air_val_ptr(c, (struct air_ptr) { .class = AIR_PTR_SHARED, .offset = off }));
+      return true;
+   }
+   const bool is_array = !strcmp(op, "write_imageblock_slice_to_texture_2d_array");
+   if (!is_array && strcmp(op, "write_imageblock_slice_to_texture_2d"))
+      return air_error(c, "intrinsic: air.%s", op);
+   if (c->b.impl != nir_shader_get_entrypoint(c->nir))
+      return air_error(c, "intrinsic: air.%s in a function of its own", op);
+   if (c->num_ib_writes == ARRAY_SIZE(c->ib_writes))
+      return air_error(c, "intrinsic: more than %u copies of an imageblock", (unsigned)ARRAY_SIZE(c->ib_writes));
+   if (in->num_operands != 10u + is_array)
+      return air_error(c, "intrinsic: air.%s with %u arguments", op, in->num_operands - 1);
+   struct air_ptr tex;
+   uint64_t region, level, flag;
+   if (!tex_handle(c, in, 1, AIR_PTR_TEXTURE, &tex) || !tex_flag(c, in, 3, &region) ||
+       !tex_flag(c, in, 7 + is_array, &level) || !tex_flag(c, in, 8 + is_array, &flag))
+      return false;
+   struct air_val *slice = air_get(c, in->operands[2]);
+   nir_def *origin = air_get_ssa(c, in->operands[4]), *to = air_get_ssa(c, in->operands[6]);
+   nir_def *size = region ? air_get_ssa(c, in->operands[5]) : nir_imm_ivec2(b, 0, 0);
+   nir_def *layer = is_array ? air_get_ssa(c, in->operands[7]) : nir_imm_int(b, 0);
+   if (!slice || !origin || !to || !size || !layer)
+      return false;
+   if (level || flag || !all_zero(origin))
+      return air_error(c, "intrinsic: air.%s to a mip level or from inside the block", op);
+   if (slice->kind != AIR_VAL_PTR || slice->ptr.class != AIR_PTR_SHARED || !tex.is_image)
+      return air_error(c, "intrinsic: air.%s of something else than a slice to a written texture", op);
+
+   if (tex.binding >= AIR_CHOICE)
+      return air_error(c, "intrinsic: air.%s to a texture chosen at run time", op);
+   struct air_ib_write *w = &c->ib_writes[c->num_ib_writes];
+   *w = (struct air_ib_write) { .image = tex.binding, .comps = 1, .is_array = is_array, .sized = region };
+   const char *t = n->part[n->num - 1];
+   if (*t == 'v')
+      w->comps = strtoul(t + 1, (char **)&t, 10);
+   w->bits = strtoul(t + 1, NULL, 10);
+   if ((*t != 'f' && *t != 'i') || (w->bits != 16 && w->bits != 32) || w->comps < 1 || w->comps > 4)
+      return air_error(c, "intrinsic: air.%s of %s", op, n->part[n->num - 1]);
+   w->type = (*t == 'f' ? nir_type_float : nir_type_uint) | w->bits;
+   w->did = nir_local_variable_create(b->impl, glsl_uint_type(), "ib_did");
+   w->at = nir_local_variable_create(b->impl, glsl_vector_type(GLSL_TYPE_UINT, 4), "ib_at");
+   w->size = nir_local_variable_create(b->impl, glsl_vector_type(GLSL_TYPE_UINT, 2), "ib_size");
+   to = nir_u2u32(b, to);
+   nir_store_var(b, w->at, nir_vec4(b, nir_channel(b, to, 0), nir_channel(b, to, 1), nir_u2u32(b, layer),
+                                    slice->ptr.offset ? nir_u2u32(b, slice->ptr.offset) : nir_imm_int(b, 0)), 0xf);
+   nir_store_var(b, w->size, nir_u2u32(b, size), 0x3);
+   nir_store_var(b, w->did, nir_imm_int(b, 1), 1);
+   c->num_ib_writes++;
    return true;
 }
 
@@ -2723,6 +2918,37 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
       air_set(c, &in->base, air_val_ptr(c, p));
       return true;
    }
+   if (strstr(op, "imageblock"))
+      return imageblock_op(c, in, &n);
+   /* (relish 392) the kernel attributes that Metal has as functions too ([[threads_per_threadgroup]] is get_local_size) */
+   if (!strncmp(op, "get_", 4) && c->nir->info.stage == MESA_SHADER_COMPUTE) {
+      uint64_t d = 0;
+      nir_def *v = NULL;
+      if (in->num_operands == 2) {
+         v = !strcmp(op, "get_local_size")    ? nir_load_workgroup_size(&c->b)
+             : !strcmp(op, "get_local_id")    ? nir_load_local_invocation_id(&c->b)
+             : !strcmp(op, "get_group_id")    ? nir_load_workgroup_id(&c->b)
+             : !strcmp(op, "get_num_groups")  ? nir_load_num_workgroups(&c->b)
+             : !strcmp(op, "get_global_id")   ? nir_load_global_invocation_id(&c->b, 32)
+             : !strcmp(op, "get_global_size") ? nir_load_global_size(&c->b, 32)
+                                              : NULL;
+         if (v && !tex_flag(c, in, 1, &d))
+            return false;
+         v = v && d < 3 ? nir_channel(&c->b, v, d) : NULL;
+      } else if (!strcmp(op, "get_simdgroup_size")) {
+         v = nir_load_subgroup_size(&c->b);
+      } else if (!strcmp(op, "get_simdgroup_index_in_threadgroup")) {
+         v = nir_load_subgroup_id(&c->b);
+      } else if (!strcmp(op, "get_thread_index_in_simdgroup")) {
+         v = nir_load_subgroup_invocation(&c->b);
+      } else if (!strcmp(op, "get_simdgroups_per_threadgroup")) {
+         v = nir_load_num_subgroups(&c->b);
+      }
+      if (v) {
+         air_set(c, &in->base, air_val_ssa(c, nir_u2uN(&c->b, v, air_nir_bit_size(c, in->base.type))));
+         return true;
+      }
+   }
    if (strstr(op, "texture") || strstr(op, "_depth_") || !strncmp(op, "sample", 6) ||
        !strncmp(op, "gather", 6) || !strncmp(op, "read_", 5) || !strncmp(op, "write_", 6) ||
        strstr(op, "_lod_"))
@@ -2780,6 +3006,35 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
       }
    }
 
+   /* (relish 392) pack_float_to_unorm10a2 and unpack_unorm10a2_to_float, which the camera's 10-bit buffers go through:
+    * red in the low ten bits, alpha in the top two, rounded to nearest as the others are */
+   if ((!strcmp(op, "pack") || !strcmp(op, "unpack")) && n.num >= 3 && !strcmp(n.part[1], "unorm") &&
+       !strcmp(n.part[2], "rgb10a2") && in->num_operands > 1) {
+      static const unsigned width[4] = { 10, 10, 10, 2 };
+      nir_def *v = air_get_ssa(c, in->operands[1]);
+      if (!v)
+         return false;
+      nir_def *r;
+      if (!strcmp(op, "pack")) {
+         if (v->num_components != 4)
+            return air_error(c, "intrinsic: %s", name);
+         v = nir_f2f32(&c->b, v);
+         r = nir_imm_int(&c->b, 0);
+         for (unsigned i = 0; i < 4; i++) {
+            nir_def *f = nir_fmul_imm(&c->b, nir_fsat(&c->b, nir_channel(&c->b, v, i)), (1u << width[i]) - 1);
+            r = nir_ior(&c->b, r, nir_ishl_imm(&c->b, nir_f2u32(&c->b, nir_fround_even(&c->b, f)), 10 * i));
+         }
+         r = nir_u2uN(&c->b, r, air_nir_bit_size(c, in->base.type));
+      } else {
+         nir_def *f[4];
+         for (unsigned i = 0; i < 4; i++)
+            f[i] = nir_fmul_imm(&c->b, nir_u2f32(&c->b, nir_ubitfield_extract_imm(&c->b, nir_u2u32(&c->b, v), 10 * i, width[i])),
+                                1.0 / ((1u << width[i]) - 1));
+         r = nir_f2fN(&c->b, nir_vec(&c->b, f, 4), air_nir_bit_size(c, in->base.type));
+      }
+      air_set(c, &in->base, air_val_ssa(c, r));
+      return true;
+   }
    if (!strcmp(op, "pack"))
       return air_error(c, "intrinsic: %s -- of Apple's pack family only "
                           "unorm.rgb565 is translated, because only it occurs; "

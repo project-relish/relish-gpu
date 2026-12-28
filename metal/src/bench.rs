@@ -525,6 +525,7 @@ fn selftest(dev: &Device, lib: &Library) -> Result<bool> {
             clear_depth: 1.0,
             stencil_load_action: LoadAction::DontCare,
             clear_stencil: 0,
+            stencil: None,
         }),
     };
     let mut enc = cb.render_command_encoder(&zpass)?;

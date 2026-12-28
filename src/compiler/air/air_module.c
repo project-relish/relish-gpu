@@ -112,6 +112,7 @@ enum {
    FUNC_CODE_DECLAREBLOCKS = 1,
    FUNC_CODE_INST_BINOP = 2,
    FUNC_CODE_INST_CAST = 3,
+   FUNC_CODE_INST_GEP_OLD = 4,           /* [pointer, indices]: the source type is the pointer's */
    FUNC_CODE_INST_SELECT = 5,
    FUNC_CODE_INST_EXTRACTELT = 6,
    FUNC_CODE_INST_INSERTELT = 7,
@@ -124,10 +125,12 @@ enum {
    FUNC_CODE_INST_PHI = 16,
    FUNC_CODE_INST_ALLOCA = 19,
    FUNC_CODE_INST_LOAD = 20,
+   FUNC_CODE_INST_STORE_OLD = 24,        /* [pointer, value, align, vol]: the value's type is the pointer's */
    FUNC_CODE_INST_EXTRACTVAL = 26,
    FUNC_CODE_INST_INSERTVAL = 27,
    FUNC_CODE_INST_CMP2 = 28,
    FUNC_CODE_INST_VSELECT = 29,
+   FUNC_CODE_INST_INBOUNDS_GEP_OLD = 30,
    FUNC_CODE_DEBUG_LOC_AGAIN = 33,
    FUNC_CODE_INST_CALL = 34,
    FUNC_CODE_DEBUG_LOC = 35,
@@ -1011,7 +1014,40 @@ read_metadata_block(struct reader *r)
       case METADATA_INDEX:
       case METADATA_GLOBAL_DECL_ATTACHMENT:
          break; /* for lazy loading and global attachments; nothing AIR needs */
-      case METADATA_OLD_NODE:
+      case METADATA_OLD_NODE: {
+         /* LLVM 3.x's node: (type, value) pairs, the value a metadata number when the type is metadata, else a value of
+          * that type, or nothing for void (LLVM's MetadataLoader still reads them). The converter behind iOS's OpenGL ES
+          * writes its [[...]] tables this way (relish 384). */
+         if (e.num_ops % 2)
+            return fail(r, "METADATA_OLD_NODE of %u operands", e.num_ops);
+         const unsigned n = e.num_ops / 2;
+         if (!(md = new_md(r, AIR_MD_NODE)))
+            return false;
+         md->ops = rzalloc_array(r->m, struct air_md *, MAX2(n, 1));
+         md->pending = rzalloc_array(r->m, unsigned, MAX2(n, 1));
+         if (!md->ops || !md->pending) {
+            md->pending = NULL;
+            return fail(r, "no memory for a metadata node of %u operands", n);
+         }
+         md->num_ops = n;
+         for (unsigned i = 0; i < n; i++) {
+            const struct air_type *t = type_by_id(r, e.ops[2 * i]);
+            if (!t)
+               return fail(r, "METADATA_OLD_NODE operand of an unknown type");
+            if (t->kind == AIR_TYPE_METADATA) {
+               md->pending[i] = e.ops[2 * i + 1] + 1;
+            } else if (t->kind != AIR_TYPE_VOID) {
+               struct air_md *val = rzalloc(r->m, struct air_md); /* no number of its own */
+               if (!val)
+                  return fail(r, "no memory for a metadata value");
+               val->kind = AIR_MD_VALUE;
+               val->value_type = t;
+               val->value_id = e.ops[2 * i + 1];
+               md->ops[i] = val;
+            }
+         }
+         break;
+      }
       case METADATA_OLD_FN_NODE:
       case METADATA_ARG_LIST:
          return fail(r, "unsupported metadata record %u", e.id);
@@ -1055,6 +1091,13 @@ resolve_md_values(struct reader *r, unsigned first)
       if (md->kind == AIR_MD_VALUE && !md->value)
          if (!(md->value = value_by_id(r, md->value_id)))
             return false;
+      /* an old node's values have no number, so no place in the list: found through the node (relish 384) */
+      if (md->kind == AIR_MD_NODE)
+         for (unsigned k = 0; k < md->num_ops; k++) {
+            struct air_md *v = md->ops[k];
+            if (v && v->kind == AIR_MD_VALUE && !v->value && !(v->value = value_by_id(r, v->value_id)))
+               return false;
+         }
    }
    return true;
 }
@@ -1433,17 +1476,25 @@ read_instruction(struct reader *r, const struct air_bs_entry *e, struct air_bloc
          in->flags = take(&rc);
       break;
    }
+   /* LLVM 3.x's forms, which the converter behind iOS's OpenGL ES writes (relish 384) */
+   case FUNC_CODE_INST_GEP_OLD:
+   case FUNC_CODE_INST_INBOUNDS_GEP_OLD:
    case FUNC_CODE_INST_GEP: {
-      bool inbounds = take(&rc) & 1;
-      const struct air_type *src = type_by_id(r, take(&rc));
+      const bool old = e->id != FUNC_CODE_INST_GEP;
+      bool inbounds = old ? e->id == FUNC_CODE_INST_INBOUNDS_GEP_OLD : take(&rc) & 1;
+      const struct air_type *src = old ? NULL : type_by_id(r, take(&rc));
       unsigned ids[64], n = 0;
       while (more(&rc) && n < ARRAY_SIZE(ids))
          ids[n++] = take_value_type(r, &rc);
-      if (!src || n == 0 || more(&rc))
+      if ((!src && !old) || n == 0 || more(&rc))
          return fail(r, "GEP of %u operands", n);
       const struct air_type *pt = type_of_id(r, ids[0]);
       if (!pt)
          return false;
+      if (old)
+         src = pt->kind == AIR_TYPE_POINTER ? pt->elem : NULL;
+      if (!src)
+         return fail(r, "GEP from a pointer of unknown type");
       in = new_inst(r, AIR_OP_GEP, NULL, n);
       if (!in)
          return false;
@@ -1716,9 +1767,10 @@ read_instruction(struct reader *r, const struct air_bs_entry *e, struct air_bloc
       in->is_volatile = take(&rc);
       break;
    }
+   case FUNC_CODE_INST_STORE_OLD:
    case FUNC_CODE_INST_STORE: {
       a = take_value_type(r, &rc); /* the pointer */
-      b = take_value_type(r, &rc); /* the value */
+      b = e->id == FUNC_CODE_INST_STORE ? take_value_type(r, &rc) : take_value(r, &rc); /* the value */
       in = new_inst(r, AIR_OP_STORE, NULL, 2);
       if (!in)
          return false;
