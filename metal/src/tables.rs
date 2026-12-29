@@ -56,9 +56,10 @@ impl SamplerDescriptor {
     pub fn new() -> SamplerDescriptor {
         SamplerDescriptor::default()
     }
-    /// Whether every value is one Metal has.
+    /// Whether every value is one Metal has. Filters: nearest, linear and bicubic (2, not in the public headers: RenderBox asks for it for
+    /// app icons and aborts without a sampler; refused from 403 to 425, and iconservicesagent crashed at every icon).
     pub fn is_valid(&self) -> bool {
-        self.min_filter <= 1 && self.mag_filter <= 1 && self.mip_filter <= 2 && self.address.iter().all(|a| *a <= 5) && self.border_color <= 2 && self.compare_function <= 7
+        self.min_filter <= 2 && self.mag_filter <= 2 && self.mip_filter <= 2 && self.address.iter().all(|a| *a <= 5) && self.border_color <= 2 && self.compare_function <= 7
     }
 }
 
@@ -87,8 +88,9 @@ pub fn sampler(d: &SamplerDescriptor, compare: bool) -> Sampler {
     let address = d.address.map(|a| ADDRESS[a.min(5) as usize]);
     let zero = d.address.contains(&4);
     Sampler {
-        mag_filter: d.mag_filter as i32,
-        min_filter: d.min_filter as i32,
+        // bicubic as linear: the Adreno 640 has no such filter
+        mag_filter: d.mag_filter.min(1) as i32,
+        min_filter: d.min_filter.min(1) as i32,
         // not mipmapped: the first level by a nearest filter, up to a level of detail of 0.25, which it still rounds to: with 0 the
         // texture would never count as minified, and min_filter never be used
         mipmap_mode: (d.mip_filter == 2) as i32,

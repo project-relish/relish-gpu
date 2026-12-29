@@ -71,6 +71,13 @@ typedef struct rg_tess_draw {
    uint64_t factors_at, patches_at, points_at;
 } rg_tess_draw;
 void rg_set_tess(rg_device *dev, const rg_tess_draw *d);
+#ifdef RELISH_OFFLINE
+/* for the offline test (plugin_smoke.mm, fuzz), NULL otherwise: called before each draw. rg_bound says what a stage (0 vertex, 1 fragment) really
+ * gets: constant buffer slot n's first byte (its address, and the CPU's view of it), and a texture slot's resource */
+extern void (*rg_draw_hook)(rg_device *dev);
+uint64_t rg_bound(rg_device *dev, unsigned stage, unsigned cbuf, const void **cpu);
+const void *rg_bound_texture(rg_device *dev, unsigned stage, unsigned slot);
+#endif
 typedef struct rg_air_stage_in {
    const uint8_t *bc;
    size_t size;

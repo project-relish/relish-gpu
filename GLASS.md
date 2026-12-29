@@ -29,3 +29,6 @@ No fix was made: with 1 and 2 the fix is in different programs.
 ## 2026-12-28, night: the shaders are cleared
 The recorded glass_background, glass_foreground and blur functions, with the constants iOS made them with, give the same colors as on this Mac's GPU for the same inputs (tools/offline/pixels; README, above 416). One variant (sdf_re) is off by 2/255 in one of four
 sets. So the missing tint is not made by our compiler's front half. What is left: what the shaders are given (uniforms, the textures and their contents, which variant is asked for), blending and the target's format, and ir3's last step.
+
+**Also cleared, the same night:** the vertex functions (69 recorded ones, same numbers as Metal's), and the binding of buffers, offsets, setBytes and textures up to freedreno's state (tools/offline/fuzz.sh, 282,000 random draws; suspect 2 above). 422's
+clamping is in uber_fragment but in none of the glass functions, so it is not expected to change the tint. Left: suspects 1 and 3 to 5, and freedreno's own command writing. The log of a wrong fill (`glass-log.sh`) decides between them.

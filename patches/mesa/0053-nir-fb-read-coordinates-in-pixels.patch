@@ -1,0 +1,18 @@
+From: relish-gpu
+Subject: nir: a framebuffer fetch reads its own pixel again (0052 read far outside the target)
+
+diff -ru a/src/compiler/nir/nir_lower_fb_read.c b/src/compiler/nir/nir_lower_fb_read.c
+--- a/src/compiler/nir/nir_lower_fb_read.c
++++ b/src/compiler/nir/nir_lower_fb_read.c
+@@ -57,8 +57,9 @@
+    b->cursor = nir_before_instr(&intr->instr);
+ 
+ #if RELISH_FBREAD
+-   /* relish 419: the register holds the position in sixteenths of a pixel, as whole numbers */
+-   nir_def *fragcoord = nir_ushr_imm(b, nir_load_frag_coord_unscaled_ir3(b), 4);
++   /* relish 425: in pixels. 419 shifted load_frag_coord_unscaled_ir3 by 4, but ir3's get_frag_coord gives that as a float in pixels as well:
++    * the read went far outside the target and gave 0 (black behind everything that blends in its shader) */
++   nir_def *fragcoord = nir_f2i32(b, nir_build_frag_coord(b, 2));
+ #else
+    nir_def *fragcoord = nir_build_frag_coord(b, 2);
+ #endif

@@ -602,9 +602,25 @@ rg_set_ssbo(rg_device *dev, uint32_t index, rg_buffer *buf, uint64_t offset, uin
       dev->ctx->set_shader_buffers(dev->ctx, st, index, 1, &sb, writable ? 1 : 0);
 }
 
+#ifdef RELISH_OFFLINE
+/* RELISH_FAULT="cbuf 500": every 500th such call is lost, to see that the fuzz test notices (cbuf, bytes, texture) */
+static bool
+rg_fault(const char *what)
+{
+   static unsigned n;
+   const char *f = getenv("RELISH_FAULT");
+   const size_t l = strlen(what);
+   return f && !strncmp(f, what, l) && f[l] == ' ' && ++n % (unsigned)MAX2(atoi(f + l), 1) == 0;
+}
+#else
+#define rg_fault(what) false
+#endif
+
 void
 rg_set_cbuf(rg_device *dev, uint32_t index, rg_buffer *buf, uint64_t offset, uint64_t size)
 {
+   if (rg_fault("cbuf"))
+      return;
    struct pipe_constant_buffer cb = {.buffer = buf ? buf->res : NULL, .buffer_offset = (unsigned)offset,
                                      .buffer_size = (unsigned)size};
    FOREACH_STAGE (dev, st, si)
@@ -614,6 +630,8 @@ rg_set_cbuf(rg_device *dev, uint32_t index, rg_buffer *buf, uint64_t offset, uin
 void
 rg_set_cbuf_bytes(rg_device *dev, uint32_t index, const void *bytes, uint32_t size)
 {
+   if (rg_fault("bytes"))
+      return;
    uint32_t padded = align(MAX2(size, 16), 16);
    if (index >= RG_MAX_CBUF || padded > RG_CBUF_BYTES) {
       /* past the inline blocks (a binding plan's range can be the shader's whole declared block, above 4 KB): from the
@@ -1273,6 +1291,8 @@ rg_texture_resource(rg_texture *tex)
 void
 rg_set_texture(rg_device *dev, uint32_t index, rg_texture *tex, int32_t level)
 {
+   if (rg_fault("texture"))
+      return;
    /* diagnostic (/var/local/relish-nmb-alias-sample-flush): pending work submitted before a texture over a buffer is
     * sampled, in case an earlier pass wrote its BO through another gallium resource (Codex review 2026-12-13, #1) */
    if (tex && tex->over_buffer && rg_alias_sample_flush)
@@ -2228,10 +2248,40 @@ rg_index_restart(rg_device *dev, struct pipe_draw_info *info, uint32_t mode, uin
    }
 }
 
+#ifdef RELISH_OFFLINE
+void (*rg_draw_hook)(rg_device *dev);
+
+uint64_t
+rg_bound(rg_device *dev, unsigned stage, unsigned cbuf, const void **cpu)
+{
+   const struct pipe_constant_buffer *cb = &fd_context(dev->ctx)->constbuf[rg_stages[stage]].cb[cbuf];
+   if (!cb->buffer)
+      return 0;
+   struct fd_bo *bo = fd_resource(cb->buffer)->bo;
+   *cpu = (const char *)fd_bo_map(bo) + cb->buffer_offset;
+   return fd_bo_get_iova(bo) + cb->buffer_offset;
+}
+
+const void *
+rg_bound_texture(rg_device *dev, unsigned stage, unsigned slot)
+{
+   struct fd_context *ctx = fd_context(dev->ctx);
+   fd_context_access_begin(ctx);
+   const struct pipe_sampler_view *v = ctx->tex[rg_stages[stage]].textures[slot];
+   const void *texture = v ? v->texture : NULL;
+   fd_context_access_end(ctx);
+   return texture;
+}
+#endif
+
 void
 rg_draw(rg_device *dev, uint32_t mode, uint32_t first_vertex, uint32_t vertex_count, uint32_t instance_count,
         uint32_t base_instance)
 {
+#ifdef RELISH_OFFLINE
+   if (rg_draw_hook)
+      rg_draw_hook(dev);
+#endif
    if (mode >= ARRAY_SIZE(rg_prims) || !vertex_count || !instance_count)
       return;
    struct pipe_draw_info info = {0};
@@ -2273,6 +2323,10 @@ void
 rg_draw_indexed(rg_device *dev, uint32_t mode, rg_buffer *indices, uint32_t index_size, uint32_t first_index,
                 uint32_t index_count, int32_t base_vertex, uint32_t instance_count, uint32_t base_instance)
 {
+#ifdef RELISH_OFFLINE
+   if (rg_draw_hook)
+      rg_draw_hook(dev);
+#endif
    if (mode >= ARRAY_SIZE(rg_prims) || !index_count || !instance_count || (index_size != 2 && index_size != 4))
       return;
    struct pipe_draw_info info = {0};

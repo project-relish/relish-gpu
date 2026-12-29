@@ -225,6 +225,10 @@ struct air_ctx {
     */
    nir_deref_instr **ret_fields;
    unsigned num_ret_fields;
+   /* (428) the pointers inside a returned struct, indexed as ret_fields: where they point is known while translating, so they need no
+    * parameter. fn_ret_ptrs keeps them for the callers: nir_function -> struct air_val *[num_ret_fields]. */
+   struct air_val **ret_ptrs;
+   struct hash_table *fn_ret_ptrs;
 
    /* What each module global resolves to, decided once (plan_globals) and
     * turned into a value in whichever function needs it (materialise_globals).
@@ -270,6 +274,9 @@ struct air_ctx {
       struct air_val *val;
       const struct air_type *type;      /* what a whole load of it yields */
       const struct air_value *init;     /* a read-only global's initialiser, or NULL */
+      /* (430) its numbers are in scratch, from this byte on, laid out as the type; only its pointers are in val */
+      bool has_numbers;
+      unsigned numbers;
    } *slots;
    unsigned num_slots;
 
@@ -419,6 +426,7 @@ nir_def *air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_ty
                       unsigned align);
 bool air_store_ptr(struct air_ctx *c, struct air_ptr ptr, nir_def *value, unsigned align);
 struct air_ptr air_ptr_add(struct air_ctx *c, struct air_ptr ptr, nir_def *bytes);
+int air_copy_handles(struct air_ctx *c, const struct air_val *dst, const struct air_val *src, uint64_t bytes);
 
 /* air.* and llvm.* calls; the result is set on the instruction by the callee */
 bool air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *name);

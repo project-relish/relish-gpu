@@ -890,8 +890,20 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
          r = nir_f2fN(&c->b, x, bits);
       else if (dst_float)
          r = src_signed ? nir_i2fN(&c->b, x, bits) : nir_u2fN(&c->b, x, bits);
-      else if (src_float)
-         r = n->part[1][0] == 's' ? nir_f2iN(&c->b, x, bits) : nir_f2uN(&c->b, x, bits);
+      else if (src_float) {
+         const bool s = n->part[1][0] == 's';
+#if RELISH_CLAMP
+         /* Metal takes the nearest number there is; ir3 goes through 16 bits and cuts the rest off, and 300 became 44 (measured against
+          * Metal: tools/offline/tests convert_small). 32 bits: the hardware's conversion does it. A half cannot hold the 16-bit limits. */
+         if (bits == 8 || bits == 16) {
+            if (bits == 16 && x->bit_size == 16)
+               x = nir_f2f32(&c->b, x);
+            x = nir_fmax(&c->b, x, nir_imm_floatN_t(&c->b, s ? -(double)(1u << (bits - 1)) : 0.0, x->bit_size));
+            x = nir_fmin(&c->b, x, nir_imm_floatN_t(&c->b, (double)((1u << (s ? bits - 1 : bits)) - 1), x->bit_size));
+         }
+#endif
+         r = s ? nir_f2iN(&c->b, x, bits) : nir_f2uN(&c->b, x, bits);
+      }
       else
          r = src_signed ? nir_i2iN(&c->b, x, bits) : nir_u2uN(&c->b, x, bits);
    } else {
@@ -1076,7 +1088,11 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
    }
 
    nir_atomic_op aop;
+   bool minus = false;
    if (!strcmp(op, "add")) aop = nir_atomic_op_iadd;
+#if RELISH_SMALL
+   else if (!strcmp(op, "sub")) aop = nir_atomic_op_iadd, minus = true;
+#endif
    else if (!strcmp(op, "min")) aop = is_signed ? nir_atomic_op_imin : nir_atomic_op_umin;
    else if (!strcmp(op, "max")) aop = is_signed ? nir_atomic_op_imax : nir_atomic_op_umax;
    else if (!strcmp(op, "and")) aop = nir_atomic_op_iand;
@@ -1088,6 +1104,8 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
    nir_def *v = air_get_ssa(c, in->operands[2]);
    if (!v)
       return false;
+   if (minus)
+      v = nir_ineg(&c->b, v);
    nir_def *r;
    if (shared) {
       r = nir_shared_atomic(&c->b, v->bit_size, off, v, .atomic_op = aop);
@@ -1706,6 +1724,9 @@ llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
       uint64_t bytes;
       if (!air_const_uint(in->operands[3], &bytes))
          return air_error(c, "intrinsic: memcpy of a run-time length");
+      const int handles = air_copy_handles(c, dst, src, bytes);
+      if (handles)
+         return handles > 0;
       /* in 4-byte pieces, which is what every memcpy in the corpus is a
        * multiple of (they copy float vectors out of constant buffers)
        */
@@ -1837,6 +1858,39 @@ llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
          return true;
       }
    }
+#if RELISH_SMALL
+   if (!strncmp(name, "llvm.bswap.", 11)) {
+      nir_def *x = air_get_ssa(c, in->operands[1]), *r = NULL;
+      if (!x)
+         return false;
+      if (x->bit_size != 16 && x->bit_size != 32)
+         return air_error(c, "intrinsic: %s", name);
+      for (unsigned at = 0; at < x->bit_size; at += 8) {
+         nir_def *byte = nir_iand_imm(&c->b, nir_ushr_imm(&c->b, x, at), 0xff);
+         byte = nir_ishl_imm(&c->b, byte, x->bit_size - 8 - at);
+         r = r ? nir_ior(&c->b, r, byte) : byte;
+      }
+      air_set(c, &in->base, air_val_ssa(c, r));
+      return true;
+   }
+   /* fshl(a, b, n): the upper half of a:b shifted left by n; fshr: the lower half, shifted right. n counts modulo the width */
+   if (!strncmp(name, "llvm.fshl.", 10) || !strncmp(name, "llvm.fshr.", 10)) {
+      nir_def *a = air_get_ssa(c, in->operands[1]), *b = a ? air_get_ssa(c, in->operands[2]) : NULL, *n = b ? air_get_ssa(c, in->operands[3]) : NULL;
+      if (!n)
+         return false;
+      const unsigned w = a->bit_size;
+      if (w != 16 && w != 32)
+         return air_error(c, "intrinsic: %s", name);
+      n = nir_iand_imm(&c->b, nir_u2u32(&c->b, n), w - 1);
+      nir_def *rest = nir_isub(&c->b, nir_imm_int(&c->b, w - 1), n), *r; /* (in two steps: a shift by the whole width is none) */
+      if (name[8] == 'l')
+         r = nir_ior(&c->b, nir_ishl(&c->b, a, n), nir_ushr(&c->b, nir_ushr_imm(&c->b, b, 1), rest));
+      else
+         r = nir_ior(&c->b, nir_ushr(&c->b, b, n), nir_ishl(&c->b, nir_ishl_imm(&c->b, a, 1), rest));
+      air_set(c, &in->base, air_val_ssa(c, r));
+      return true;
+   }
+#endif
    if (!strcmp(name, "llvm.trap"))
       return air_error(c, "intrinsic: llvm.trap");
    return air_error(c, "intrinsic: %s", name);

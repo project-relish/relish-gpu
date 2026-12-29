@@ -2,7 +2,7 @@
 #   RELISH_OFF="ARGBUF TGBUFS" TARGET=ios27 sh build-m4.sh      the driver without these two
 # Sourced by build-m4.sh, build-m2.sh and build-offline.sh. C: relish_flags.h (RELISH_NAME is 0 or 1), written beside the AIR frontend's
 # sources in the Mesa tree, part of the shader cache's identity. Rust: metal/src/flags.rs (option_env RELISH_OFF_NAME).
-RELISH_FLAGS="ARGBUF TGBUFS INDIRECT SHADERS CHEAP INTERP GLASSMEMO MERGE RETIRE MORE TESS SPARE TIGHT FBREAD SLOTS GAPS"
+RELISH_FLAGS="ARGBUF TGBUFS INDIRECT SHADERS CHEAP INTERP GLASSMEMO MERGE RETIRE MORE TESS SPARE TIGHT FBREAD SLOTS GAPS CLAMP SMALL NESTED"
 #   ARGBUF   406: argument buffers: the shaders' members are bound from what the buffer holds when the draw is recorded
 #   TGBUFS   407: more than one threadgroup buffer a kernel
 #   INDIRECT 408: dispatches whose size the GPU reads (dispatchThreadgroupsWithIndirectBuffer:)
@@ -19,6 +19,9 @@ RELISH_FLAGS="ARGBUF TGBUFS INDIRECT SHADERS CHEAP INTERP GLASSMEMO MERGE RETIRE
 #   FBREAD   419: a shader that reads the target does it with fewer instructions (patches/mesa/0052)
 #   SLOTS    420: what is bound in a pass kept in short lists, not in trees and hash tables
 #   GAPS     421: a kernel that reads single texels of a cube, [[primitive_id]] in a fragment function
+#   CLAMP    422: a float too large (or below zero) for an 8 or 16 bit integer becomes the nearest one, as in Metal; it wrapped around
+#   NESTED   424: a function of the shader that returns a struct with arrays or structs in it: those members came back undefined
+#   SMALL    423: atomic subtraction, llvm.bswap, llvm.fshl and fshr
 for f in $RELISH_OFF; do
 	case " $RELISH_FLAGS " in *" $f "*) ;; *) echo "RELISH_OFF: no flag $f (there are: $RELISH_FLAGS)"; exit 1 ;; esac
 done

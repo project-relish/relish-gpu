@@ -45,6 +45,7 @@ ssh $H guac "set -e; E=/System/Library/Extensions; \
 	[ -f /var/local/relish-metal.log ] || install -o 0 -g 0 -m 0666 /dev/null /var/local/relish-metal.log; \
 	for g in backboardd SpringBoard; do [ -f /var/local/relish-metal-guard-\$g ] || install -o 0 -g 0 -m 0666 /dev/null /var/local/relish-metal-guard-\$g; done; \
 	ls -la \$E/NativeAdrenoMetal.bundle; head -5 \$E/NativeAdrenoMetal.bundle/gpu-build.json; \
+	rm -f /var/local/relish-driver.tag; \
 	echo previous bundle: /var/local/NativeAdrenoMetal.bundle.before-relish-$stamp"
 # the precompile, every install (337): a build whose shader cache ids changed recompiled every shader at its first draw
 # in backboardd, under the driver lock (nmb_encoder_end up to 976 ms, compiles336.txt); with the caches warm this takes
