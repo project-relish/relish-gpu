@@ -1,0 +1,59 @@
+From: relish-gpu
+Subject: freedreno/a6xx: a program's interpolation state for point sprites made once, not for every draw
+X-Relish-Cache-Id: same
+
+diff -ru a/src/gallium/drivers/freedreno/a6xx/fd6_program.cc b/src/gallium/drivers/freedreno/a6xx/fd6_program.cc
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_program.cc	2026-12-28 18:12:50
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_program.cc	2026-12-28 18:12:50
+@@ -9,6 +9,7 @@
+ 
+ #include <initializer_list>
+ 
++#include "compiler/air/relish_flags.h"
+ #include "pipe/p_state.h"
+ #include "util/bitset.h"
+ #include "util/format/u_format.h"
+@@ -1406,6 +1407,21 @@
+       /* fastpath: */
+       return fd_ringbuffer_ref(state->interp_stateobj);
+    } else {
++#if RELISH_INTERP
++      if (!emit->rasterflat) {
++         const uint32_t key = emit->sprite_coord_enable << 1 | !!emit->sprite_coord_mode;
++         if (!state->interp_sprite_stateobj || state->interp_sprite_key != key) {
++            /* (the draws that used the old one hold it) */
++            if (state->interp_sprite_stateobj)
++               fd_ringbuffer_del(state->interp_sprite_stateobj);
++            fd_crb made(emit->ctx->pipe, 16);
++            emit_interp_state<CHIP>(made, state, false, emit->sprite_coord_mode, emit->sprite_coord_enable);
++            state->interp_sprite_stateobj = made;
++            state->interp_sprite_key = key;
++         }
++         return fd_ringbuffer_ref(state->interp_sprite_stateobj);
++      }
++#endif
+       fd_crb crb(emit->ctx->batch->submit, 16);
+ 
+       emit_interp_state<CHIP>(crb, state, emit->rasterflat,
+@@ -1716,6 +1732,8 @@
+    fd_ringbuffer_del(so->binning_stateobj);
+    fd_ringbuffer_del(so->config_stateobj);
+    fd_ringbuffer_del(so->interp_stateobj);
++   if (so->interp_sprite_stateobj)
++      fd_ringbuffer_del(so->interp_sprite_stateobj);
+    if (so->streamout_stateobj)
+       fd_ringbuffer_del(so->streamout_stateobj);
+    free(so);
+diff -ru a/src/gallium/drivers/freedreno/a6xx/fd6_program.h b/src/gallium/drivers/freedreno/a6xx/fd6_program.h
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_program.h	2026-12-28 18:12:50
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_program.h	2026-12-28 18:12:50
+@@ -30,6 +30,9 @@
+    const struct ir3_shader_variant *fs;
+    struct fd_ringbuffer *config_stateobj;
+    struct fd_ringbuffer *interp_stateobj;
++   /* relish 411: the same for the last point sprite setting it was drawn with (relish sets one for every draw) */
++   mutable struct fd_ringbuffer *interp_sprite_stateobj;
++   mutable uint32_t interp_sprite_key;
+    struct fd_ringbuffer *binning_stateobj;
+    struct fd_ringbuffer *streamout_stateobj;
+    struct fd_ringbuffer *stateobj;

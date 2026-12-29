@@ -13,6 +13,7 @@
 #define NIR_AIR_H
 
 #include <stdbool.h>
+#include "util/bitset.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -337,6 +338,8 @@ struct air_shader_info {
    unsigned num_resources;
    struct air_resource *resources;
    unsigned num_varyings;     /* vertex outputs or fragment inputs */
+   unsigned patch;            /* (relish 416) a post-tessellation vertex function: 1 of triangles, 2 of quads (MTLPatchType) */
+   unsigned patch_points;     /* its control points, 0 when it does not say */
    struct air_varying *varyings;
 
    /* The `[[stage_in]]` members of a vertex function, in the order AIR lists
@@ -406,11 +409,17 @@ struct air_shader_info {
     */
    bool has_threadgroup_arg;
    unsigned threadgroup_arg_base;
+   /* (relish 407) with more than one, a bit for each Metal index: they lie one after the other from threadgroup_arg_base on, by rising
+    * index. Where any but the first begins depends on lengths only the dispatch has: the shader asks with get_ssbo_size of buffer
+    * AIR_THREADGROUP_AT + index, which the runtime replaces */
+   unsigned threadgroup_args;
+#define AIR_THREADGROUP_AT 0x10000
    /* (relish 392) bytes a pixel of the kernel's explicit imageblock, 0 none. The runtime puts it in threadgroup memory
     * past everything else, and answers for load_ray_launch_size with (its width, its height, its offset) and for
     * load_ray_launch_id with (width, height, 0) of the part of it that the threads of this group cover. Neither has
     * another meaning in a Metal kernel. */
    unsigned imageblock_stride;
+   const char *reflection; /* (relish 403) with air_to_nir_options.reflect */
 };
 
 /* The word, field by field. A runtime that holds only `sampler_state` can call
@@ -523,7 +532,56 @@ unsigned air_stitch_functions_of(void *mem_ctx, const struct air_stitch_graph *g
                                  struct air_stitch_function **out,
                                  char *error, size_t esize);
 
+/* (relish 402) A [[visible]] function the pipeline links with this one (MTLLinkedFunctions): a call of NAME.MTL_VISIBLE_FN_REF
+ * is a call of it. `name` is the function's own or its specializedName; the constants are its own, as supplied. */
+struct air_linked_function {
+   const char *name;
+   const void *bitcode;
+   size_t size;
+   const struct air_constant_value *constants;
+   unsigned num_constants;
+};
+
+/* (relish 402) A comparison of buffer pointers needs their addresses, which this frontend's shaders have no use for otherwise: a
+ * get_ssbo_size of Metal's buffer index, constant or device, stands for 32 bits of the bound address (offset included), 0 when
+ * nothing is bound. No Metal function asks a buffer's size, so it has no other meaning here; the runtime replaces it. */
+struct air_uses {
+   BITSET_DECLARE(buffers, 128);
+   BITSET_DECLARE(textures, 128);
+   BITSET_DECLARE(samplers, 128);
+};
+
+/* (relish 416) How a post-tessellation vertex function's [[stage_in]] is fetched: the shader reads the vertex buffers itself (the hardware's
+ * fetch runs once a patch here), so what an MTLVertexDescriptor and the pipeline say of them is part of the shader. */
+struct air_patch_fetch { /* (AIR_TEX_FACES below) */
+   struct {
+      bool there;
+      uint8_t format, buffer, step;  /* MTLVertexFormat, the [[buffer(n)]] table's index, MTLVertexStepFunction */
+      uint32_t offset, stride, rate;
+   } attr[31];
+   unsigned index_size;              /* of the control point indices: 0 (none), 2 or 4 bytes */
+   unsigned spacing;                 /* enum gl_tess_spacing */
+   bool ccw;
+};
+/* what the control shader hands on for a patch, a uvec4 at VARYING_SLOT_PATCH0: [[patch_id]], [[instance_id]], the base instance, 0.
+ * The control point indices are storage buffer 31, and constant buffer 31 stands for this block of the draw's: */
+#define AIR_PATCH_SLOT 31
+/* (relish 421) nir_tex_instr.backend_flags of a texel read from a cube: it is an array of six here, and the runtime binds it as one */
+#define AIR_TEX_FACES 0x52470001u
+struct air_patch_params {
+   uint32_t factors, points, patches; /* where each buffer begins past the 64-aligned offset it is bound at */
+   uint32_t instance_stride;
+   float scale;
+   uint32_t control_points;           /* drawPatches:'s number of them */
+   uint32_t patch_indices;            /* not 0: there are any */
+   uint32_t pad;
+};
+
 struct air_to_nir_options {
+   const struct air_patch_fetch *patch; /* NULL: attributes as tight float4 (only to see whether a function translates) */
+   const struct air_linked_function *linked;
+   unsigned num_linked;
+
    const struct air_constant_value *constants;
    unsigned num_constants;
    /* (relish 388) `constants` has the supplied ones only: one it lacks was not supplied (no air_module_function_constants
@@ -570,6 +628,12 @@ struct air_to_nir_options {
     */
    bool interface_only;
 
+   /* (relish 403) Read nothing but the entry point's arguments, for a pipeline's `reflection:`: air_shader_info.reflection is a
+    * JSON list of them (air_reflect.h), specialized with the constants, and the NIR returned is empty. */
+   bool reflect;
+   /* what the function still reads or writes by Metal index once its constants have left code out; NULL: what its metadata says */
+   const struct air_uses *uses;
+
    /* (redfin hm-int4) false: an output whose air.function_constant predicate
     * the supplied constants make false is not written, and llvm.used lists do
     * not keep a global from folding (umi 05f7477). true: every output written
@@ -596,6 +660,13 @@ nir_shader *air_to_nir(void *mem_ctx, const void *bitcode, size_t size,
                        const struct air_to_nir_options *options,
                        const nir_shader_compiler_options *nir_options,
                        struct air_shader_info *info, const char **error);
+
+/* (relish 403) What a bare module (not in a .metallib, whose tags say it) holds: lines of
+ *    entry STAGE NAME                    STAGE as a .metallib's TYPE: 0 vertex, 1 fragment, 2 kernel, 4 visible
+ *    constant TYPE INDEX REQUIRED NAME   TYPE an MTLDataType
+ *    attribute TYPE INDEX ACTIVE NAME
+ * NULL with *error set when it cannot be read. */
+char *air_module_describe(void *mem_ctx, const void *bitcode, size_t size, const char **error);
 
 /* The function constants the module declares, with .bits zero: a caller
  * fills in the values it will specialize with. Returns how many there are.

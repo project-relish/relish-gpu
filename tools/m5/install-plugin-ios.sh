@@ -5,18 +5,18 @@
 # /var/local/NativeAdrenoMetal.bundle.before-relish-<time> (moved, not deleted: running processes keep what they mapped).
 # The ones before it are deleted (2026-12-24: 53 MB an install, they had filled the root).
 # Processes that create a Metal device from now on load the new one; backboardd keeps its own until a reboot.
-# Also makes /var/local/relish-metal-clients if missing (empty: every process stays on the stock metal2vulkan + Turnip
-# path until it names processes, "*" for all), the shared shader cache, /var/local/relish-metal.log and the crash-guard
-# counters for backboardd and SpringBoard (a "?NAME" client entry: tools/nmbdispatch.py).
+# Also makes the shared shader cache, /var/local/relish-metal.log and the crash guard's counters for backboardd and SpringBoard
+# (tools/m5/relish_plugin.c). Every process uses relish-metal since 405; /var/local/relish-metal-clients is read by older bundles only.
 #   sh tools/m5/install-plugin-ios.sh [PHONE_IP]      (the guac SSH alias: iOS, root)
 set -e
 here=$(cd "$(dirname "$0")/../.." && pwd)
-B=$here/out/m5-plugin-ios27/NativeAdrenoMetal.bundle
+# BUNDLE=FOLDER/NativeAdrenoMetal.bundle: another one than the last built (a step kept under ../build/native)
+B=${BUNDLE:-$here/out/m5-plugin-ios27/NativeAdrenoMetal.bundle}
 [ -f "$B/NativeAdrenoMetal" ] && [ -f "$B/librelish_nmb.dylib" ] ||
 	{ echo "install-plugin-ios.sh: no $B (run TARGET=ios27 sh build-m5-plugin.sh)"; exit 1; }
 # a bundle older than the driver library it should hold: build-m5-plugin.sh stopped and left the last build's bundle there
 # (2026-12-26: 388 went onto the phone as 389)
-[ "$here/out/ios27/librelish_nmb.dylib" -nt "$B/librelish_nmb.dylib" ] &&
+[ -z "${BUNDLE:-}" ] && [ "$here/out/ios27/librelish_nmb.dylib" -nt "$B/librelish_nmb.dylib" ] &&
 	{ echo "install-plugin-ios.sh: NOT installed: $B is older than out/ios27/librelish_nmb.dylib (build-m5-plugin.sh did not finish; see what it printed)"; exit 1; }
 codesign --verify --strict "$B"
 IP=${1:-${PHONE_IP:-}}
@@ -33,11 +33,11 @@ ssh $H guac "set -e; E=/System/Library/Extensions; \
 	tar -C \$E -xf /tmp/relish-plugin.tar; rm /tmp/relish-plugin.tar; \
 	chown -R 0:0 \$E/NativeAdrenoMetal.bundle; \
 	find \$E/NativeAdrenoMetal.bundle -type d -exec chmod 0755 {} \\; ; find \$E/NativeAdrenoMetal.bundle -type f -exec chmod 0644 {} \\; ; \
-	chmod 0755 \$E/NativeAdrenoMetal.bundle/NativeAdrenoMetal \$E/NativeAdrenoMetal.bundle/libvulkan_freedreno.dylib \$E/NativeAdrenoMetal.bundle/librelish_nmb.dylib; \
+	chmod 0755 \$E/NativeAdrenoMetal.bundle/NativeAdrenoMetal \$E/NativeAdrenoMetal.bundle/*.dylib; \
 	[ -f \$E/NativeAdrenoMetal.bundle/relish-air-warm ] && chmod 0755 \$E/NativeAdrenoMetal.bundle/relish-air-warm; \
 	[ -f \$E/NativeAdrenoMetal.publish ] || install -o 0 -g 0 -m 0644 /dev/null \$E/NativeAdrenoMetal.publish; \
-	mkdir -p /var/local; [ -f /var/local/relish-metal-clients ] || install -o 0 -g 0 -m 0644 /dev/null /var/local/relish-metal-clients; \
-	install -d -o 0 -g 0 -m 1777 /var/local/relish-shader-cache /var/local/relish-shader-cache/m2v /var/local/relish-shader-cache/nir /var/local/relish-shader-cache/air-recipes /var/local/relish-shader-cache/air-recipes/bc; C=/var/local/relish-shader-cache/mesa_shader_cache; \
+	mkdir -p /var/local; \
+	install -d -o 0 -g 0 -m 1777 /var/local/relish-shader-cache /var/local/relish-shader-cache/nir /var/local/relish-shader-cache/air-recipes /var/local/relish-shader-cache/air-recipes/bc; C=/var/local/relish-shader-cache/mesa_shader_cache; \
 	mkdir -p \$C; chmod 1777 \$C; [ -f \$C/index ] || : > \$C/index; chmod 0666 \$C/index; \
 	G=/var/local/relish-nmb-gmem-for; grep -qx MercuryPosterExtension \$G 2>/dev/null || echo MercuryPosterExtension >> \$G; chmod 0644 \$G; \
 	R=/var/local/relish-nmb-replay-thread-for; grep -qx backboardd \$R 2>/dev/null || echo backboardd >> \$R; chmod 0644 \$R; \
@@ -45,7 +45,6 @@ ssh $H guac "set -e; E=/System/Library/Extensions; \
 	[ -f /var/local/relish-metal.log ] || install -o 0 -g 0 -m 0666 /dev/null /var/local/relish-metal.log; \
 	for g in backboardd SpringBoard; do [ -f /var/local/relish-metal-guard-\$g ] || install -o 0 -g 0 -m 0666 /dev/null /var/local/relish-metal-guard-\$g; done; \
 	ls -la \$E/NativeAdrenoMetal.bundle; head -5 \$E/NativeAdrenoMetal.bundle/gpu-build.json; \
-	echo clients: \$(cat /var/local/relish-metal-clients | tr '\\n' ' '); \
 	echo previous bundle: /var/local/NativeAdrenoMetal.bundle.before-relish-$stamp"
 # the precompile, every install (337): a build whose shader cache ids changed recompiled every shader at its first draw
 # in backboardd, under the driver lock (nmb_encoder_end up to 976 ms, compiles336.txt); with the caches warm this takes

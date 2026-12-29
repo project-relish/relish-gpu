@@ -10,6 +10,8 @@
  * anything the table does not state.
  */
 
+#include "relish_flags.h"
+#include "nir_format_convert.h"
 #include "air_private.h"
 
 #include <stdarg.h>
@@ -715,6 +717,14 @@ air_get(struct air_ctx *c, const struct air_value *v)
       }
       if (val)
          air_set(c, v, val);
+      return val;
+   }
+   if (v->kind == AIR_VALUE_FUNCTION && v->name) {
+      /* (relish 402) a function as a value (RenderBox hands its sample_custom the linked custom_fn): resolved while translating, as
+       * every pointer here; a call through it is a call of it (AIR_OP_CALL) */
+      struct air_val *val = air_val_ptr(c, (struct air_ptr) { .class = AIR_PTR_FUNCTION });
+      val->function = v;
+      val->function_module = c->m;
       return val;
    }
    air_error(c, "instruction: a %s value used before it is defined%s%s",
@@ -1490,6 +1500,9 @@ enum air_sysval {
    AIR_SV_THREADS_PER_TG, AIR_SV_TGS_PER_GRID, AIR_SV_THREAD_INDEX_TG,
    AIR_SV_THREADS_PER_GRID, AIR_SV_DISPATCH_THREADS_PER_TG, AIR_SV_SIMD_LANE, AIR_SV_SIMD_INDEX, AIR_SV_SIMD_WIDTH,
    AIR_SV_SIMDS_PER_TG,
+   AIR_SV_QUAD_LANE, AIR_SV_QUAD_INDEX, AIR_SV_QUADS_PER_TG, /* (relish 402) */
+   AIR_SV_AMPLIFICATION_ID, AIR_SV_AMPLIFICATION_COUNT, AIR_SV_VIEWPORT, AIR_SV_LAYER, /* (relish 409) */
+   AIR_SV_PATCH_ID, AIR_SV_POSITION_IN_PATCH, /* (relish 416) */
 };
 
 static const struct { const char *key; enum air_sysval sv; } sysvals[] = {
@@ -1517,12 +1530,165 @@ static const struct { const char *key; enum air_sysval sv; } sysvals[] = {
     * CS_MiniClusterCompaction take it as an input) */
    { "air.thread_execution_width", AIR_SV_SIMD_WIDTH },
    { "air.simdgroups_per_threadgroup", AIR_SV_SIMDS_PER_TG },
+   { "air.thread_index_in_quadgroup", AIR_SV_QUAD_LANE },
+   { "air.quadgroup_index_in_threadgroup", AIR_SV_QUAD_INDEX },
+   { "air.quadgroups_per_threadgroup", AIR_SV_QUADS_PER_TG },
+#if RELISH_SHADERS
+   { "air.amplification_id", AIR_SV_AMPLIFICATION_ID },
+   { "air.amplification_count", AIR_SV_AMPLIFICATION_COUNT },
+#endif
+#if RELISH_TESS
+   { "air.patch_id", AIR_SV_PATCH_ID },
+   { "air.position_in_patch", AIR_SV_POSITION_IN_PATCH },
+#endif
 };
+
+/* (relish 416) one of the numbers the control shader hands on (struct air_patch_fetch) */
+static nir_def *
+patch_number(struct air_ctx *c, unsigned which)
+{
+   if (!c->patch_var) {
+      c->patch_var = nir_variable_create(c->nir, nir_var_shader_in, glsl_uvec4_type(), "relish_patch");
+      c->patch_var->data.location = VARYING_SLOT_PATCH0;
+      c->patch_var->data.patch = true;
+      c->patch_var->data.interpolation = INTERP_MODE_FLAT;
+      c->patch_var->data.driver_location = c->nir->num_inputs++;
+   }
+   return nir_channel(&c->b, nir_load_var(&c->b, c->patch_var), which);
+}
+
+static nir_def *
+patch_param(struct air_ctx *c, unsigned offset)
+{
+   return nir_load_ubo(&c->b, 1, 32, nir_imm_int(&c->b, AIR_PATCH_SLOT), nir_imm_int(&c->b, offset), .align_mul = 4, .range = ~0);
+}
+
+enum patch_kind { PF_UINT, PF_INT, PF_UNORM, PF_SNORM, PF_FLOAT };
+
+/* an MTLVertexFormat's elements; false: a packed one, or none */
+static bool
+patch_format(unsigned f, unsigned *comps, unsigned *bits, enum patch_kind *kind)
+{
+   static const struct { uint8_t bits; enum patch_kind kind; } threes[] = {
+      {8, PF_UINT}, {8, PF_INT}, {8, PF_UNORM}, {8, PF_SNORM}, {16, PF_UINT}, {16, PF_INT}, {16, PF_UNORM}, {16, PF_SNORM}, {16, PF_FLOAT},
+   }, singles[] = {
+      {8, PF_UINT}, {8, PF_INT}, {8, PF_UNORM}, {8, PF_SNORM}, {16, PF_UINT}, {16, PF_INT}, {16, PF_UNORM}, {16, PF_SNORM}, {16, PF_FLOAT},
+   };
+   if (f >= 1 && f <= 27)
+      *comps = 2 + (f - 1) % 3, *bits = threes[(f - 1) / 3].bits, *kind = threes[(f - 1) / 3].kind;
+   else if (f >= 28 && f <= 39)
+      *comps = 1 + (f - 28) % 4, *bits = 32, *kind = f < 32 ? PF_FLOAT : f < 36 ? PF_INT : PF_UINT;
+   else if (f >= 45 && f <= 53)
+      *comps = 1, *bits = singles[f - 45].bits, *kind = singles[f - 45].kind;
+   else
+      return false;
+   return true;
+}
+
+/* attribute `node` (air.location_index N) of control point `cp` (NULL: of the patch), as type t; NULL with the error set */
+static nir_def *
+patch_attribute(struct air_ctx *c, const struct air_md *node, nir_def *cp, const struct air_type *t)
+{
+   nir_builder *b = &c->b;
+   const unsigned want = air_nir_components(t), want_bits = air_nir_bit_size(c, t);
+   const bool flt = air_type_is_float(air_type_scalar(t));
+   uint64_t n = 0;
+   if (md_key(node, "air.arg_unused") >= 0)
+      return nir_imm_zero(b, want, want_bits);
+   if (!md_key_int(node, "air.location_index", &n) || n > 30 || !ret_member_is_number(t) || want > 4) {
+      air_error(c, "interface: a patch's attribute %u of a kind not known", (unsigned)n);
+      return NULL;
+   }
+   const struct air_patch_fetch *pf = c->options ? c->options->patch : NULL;
+   unsigned format = flt ? 31 : 39, buffer = n, step = cp ? 4 : 3, offset = 0, stride = 16, rate = 1;
+   if (pf) {
+      if (!pf->attr[n].there) {
+         /* (one behind a function constant that is off: the descriptor need not have it) */
+         if (md_key(node, "air.function_constant") >= 0)
+            return nir_imm_zero(b, want, want_bits);
+         air_error(c, "interface: a patch's attribute %u, which the vertex descriptor does not have", (unsigned)n);
+         return NULL;
+      }
+      format = pf->attr[n].format, buffer = pf->attr[n].buffer, step = pf->attr[n].step;
+      offset = pf->attr[n].offset, stride = pf->attr[n].stride, rate = pf->attr[n].rate;
+   }
+   /* Which element: measured on Apple's GPU (an M1 Pro): the patch's number is [[patch_id]], looked up in the patch index buffer when there is
+    * one; control point i of it is number id * points + i, which the control point indices then map; an instance counts from the base. */
+   nir_def *index;
+   if (step == 0 || (step == 2 && !rate)) {
+      index = nir_imm_int(b, 0);
+   } else if (step == 2) {
+      nir_def *base = patch_number(c, 2);
+      index = nir_iadd(b, base, nir_udiv_imm(b, nir_isub(b, patch_number(c, 1), base), rate));
+   } else if (step == 3 || !cp) {
+      index = patch_number(c, 0);
+   } else {
+      nir_def *points = c->info->patch_points ? nir_imm_int(b, c->info->patch_points)
+                                              : patch_param(c, offsetof(struct air_patch_params, control_points));
+      index = nir_iadd(b, nir_imul(b, patch_number(c, 0), points), cp);
+      if (pf && pf->index_size) {
+         nir_def *at = nir_iadd(b, nir_imul_imm(b, index, pf->index_size), patch_param(c, offsetof(struct air_patch_params, points)));
+         index = nir_u2u32(b, nir_load_ssbo(b, 1, pf->index_size * 8, nir_imm_int(b, AIR_PATCH_SLOT), at, .align_mul = pf->index_size));
+      }
+   }
+   nir_def *at = nir_iadd_imm(b, nir_imul_imm(b, index, stride), offset), *buf = nir_imm_int(b, buffer), *v;
+   unsigned comps, bits;
+   enum patch_kind kind;
+   if (patch_format(format, &comps, &bits, &kind)) {
+      nir_def *raw = nir_load_ssbo(b, comps, bits, buf, at, .align_mul = bits / 8);
+      const unsigned all[4] = {bits, bits, bits, bits};
+      v = kind == PF_FLOAT ? nir_f2f32(b, raw) : kind == PF_UINT || kind == PF_UNORM ? nir_u2u32(b, raw) : nir_i2i32(b, raw);
+      if (kind == PF_UNORM)
+         v = nir_format_unorm_to_float(b, v, all);
+      else if (kind == PF_SNORM)
+         v = nir_format_snorm_to_float(b, v, all);
+   } else {
+      nir_def *raw = nir_load_ssbo(b, 1, 32, buf, at, .align_mul = 4);
+      const unsigned tens[4] = {10, 10, 10, 2}, eights[4] = {8, 8, 8, 8}, swap[4] = {2, 1, 0, 3};
+      kind = PF_FLOAT;
+      switch (format) {
+      case 40: v = nir_format_snorm_to_float(b, nir_format_unpack_sint(b, raw, tens, 4), tens); break;
+      case 41: v = nir_format_unorm_to_float(b, nir_format_unpack_uint(b, raw, tens, 4), tens); break;
+      case 42: v = nir_swizzle(b, nir_format_unorm_to_float(b, nir_format_unpack_uint(b, raw, eights, 4), eights), swap, 4); break;
+      case 54: v = nir_format_unpack_11f11f10f(b, raw); break;
+      case 55: v = nir_format_unpack_r9g9b9e5(b, raw); break;
+      default: air_error(c, "interface: a patch's attribute %u in vertex format %u", (unsigned)n, format); return NULL;
+      }
+   }
+   const bool whole = kind == PF_UINT || kind == PF_INT;
+   if (!flt && !whole) {
+      air_error(c, "interface: a patch's attribute %u, integers fetched as vertex format %u", (unsigned)n, format);
+      return NULL;
+   }
+   if (flt && whole)
+      v = kind == PF_INT ? nir_i2f32(b, v) : nir_u2f32(b, v);
+   nir_def *el[4];
+   for (unsigned i = 0; i < want; i++)
+      el[i] = i < v->num_components ? nir_channel(b, v, i) : flt ? nir_imm_float(b, i == 3) : nir_imm_int(b, i == 3);
+   v = nir_vec(b, el, want);
+   return want_bits == 32 ? v : flt ? nir_f2fN(b, v, want_bits) : nir_u2uN(b, v, want_bits);
+}
 
 static nir_def *
 load_sysval(struct air_ctx *c, enum air_sysval sv)
 {
+   if (c->nir->info.stage == MESA_SHADER_TESS_EVAL) {
+      switch (sv) {
+      case AIR_SV_PATCH_ID: return patch_number(c, 0);
+      case AIR_SV_INSTANCE_ID: return patch_number(c, 1);
+      case AIR_SV_BASE_INSTANCE: return patch_number(c, 2);
+      case AIR_SV_POSITION_IN_PATCH: return nir_load_tess_coord(&c->b);
+      default: break;
+      }
+   }
    switch (sv) {
+   /* (relish 409) this device draws every vertex once (supportsVertexAmplificationCount: answers yes to 1 alone) */
+   case AIR_SV_AMPLIFICATION_ID: return nir_imm_int(&c->b, 0);
+   case AIR_SV_AMPLIFICATION_COUNT: return nir_imm_int(&c->b, 1);
+   case AIR_SV_VIEWPORT:
+   case AIR_SV_LAYER: break; /* (fragment inputs: translate_input) */
+   case AIR_SV_PATCH_ID:
+   case AIR_SV_POSITION_IN_PATCH: break; /* (above) */
    case AIR_SV_VERTEX_ID: return nir_load_vertex_id(&c->b);
    /* Metal's instance id counts from the base instance, GL's does not */
    case AIR_SV_INSTANCE_ID:
@@ -1552,6 +1718,16 @@ load_sysval(struct air_ctx *c, enum air_sysval sv)
     * to a constant whenever the workgroup size is one (ir3_nir.c).
     */
    case AIR_SV_SIMDS_PER_TG: return nir_load_num_subgroups(&c->b);
+   /* a quad-group is four consecutive lanes of a SIMD-group, as quad_shuffle and quad_broadcast take it */
+   case AIR_SV_QUAD_LANE: return nir_iand_imm(&c->b, nir_load_subgroup_invocation(&c->b), 3);
+   case AIR_SV_QUAD_INDEX:
+      return nir_ushr_imm(&c->b, nir_iadd(&c->b, nir_imul(&c->b, nir_load_subgroup_id(&c->b), nir_load_subgroup_size(&c->b)),
+                                          nir_load_subgroup_invocation(&c->b)), 2);
+   case AIR_SV_QUADS_PER_TG: {
+      nir_def *s = nir_load_workgroup_size(&c->b);
+      nir_def *n = nir_imul(&c->b, nir_imul(&c->b, nir_channel(&c->b, s, 0), nir_channel(&c->b, s, 1)), nir_channel(&c->b, s, 2));
+      return nir_ushr_imm(&c->b, nir_iadd_imm(&c->b, n, 3), 2);
+   }
    }
    return NULL;
 }
@@ -1991,6 +2167,45 @@ descriptor_kind_key(const struct air_md *desc)
    return NULL;
 }
 
+#if RELISH_ARGBUF
+/* (relish 406) the handle at the bottom of a member's type: through metal::array and arrays of it, down to a buffer's pointer or the
+ * metal:: wrapper of a texture or sampler; *count: how many there are */
+static const struct air_type *
+argbuf_leaf(const struct air_type *t, unsigned *count)
+{
+   *count = 1;
+   for (;;) {
+      if (t->kind == AIR_TYPE_ARRAY) {
+         *count *= (unsigned)t->count;
+         t = t->elem;
+      } else if (t->kind == AIR_TYPE_STRUCT && t->num_members == 1 &&
+                 (t->members[0]->kind == AIR_TYPE_ARRAY || t->members[0]->kind == AIR_TYPE_STRUCT)) {
+         t = t->members[0];
+      } else {
+         return t;
+      }
+   }
+}
+
+/* the struct's member at a byte offset: Apple's compiler puts padding between them as members of its own ([4 x i8]), so the metadata's
+ * count and the type's do not agree; ~0u: none begins there */
+static unsigned
+argbuf_member_at(struct air_ctx *c, const struct air_type *st, uint64_t off)
+{
+   for (unsigned i = 0; i < st->num_members; i++)
+      if (air_struct_member_offset(c->m, st, i) == off && air_type_alloc_size(c->m, st->members[i]))
+         return i;
+   return ~0u;
+}
+
+static void
+argbuf_add(struct air_ctx *c, struct air_argbuf *ab, struct air_argbuf_member m)
+{
+   ab->members = reralloc(c->mem_ctx, ab->members, struct air_argbuf_member, ab->num_members + 1);
+   ab->members[ab->num_members++] = m;
+}
+#endif
+
 /* `air.struct_type_info` of an argument buffer, into a member table.
  *
  * The shape, read off Apple's own output: five fixed fields -- byte offset,
@@ -2011,11 +2226,20 @@ descriptor_kind_key(const struct air_md *desc)
  */
 static bool
 argbuf_members(struct air_ctx *c, const struct air_md *sti, const struct air_type *st,
-               struct air_argbuf *ab)
+               struct air_argbuf *ab, uint64_t base, uint64_t first_id)
 {
    unsigned n = 0;
    for (unsigned i = 0; i < sti->num_ops; n++) {
       uint64_t off = 0, msize = 0, flag = 0;
+#if RELISH_ARGBUF
+      /* (relish 406) a member that is a struct says so before its five fields */
+      const char *before = md_str(sti, i);
+      const bool is_struct = before && !strcmp(before, "air.struct_type_info");
+      const struct air_md *inner = is_struct && i + 1 < sti->num_ops && sti->ops[i + 1] && sti->ops[i + 1]->kind == AIR_MD_NODE
+                                      ? sti->ops[i + 1] : NULL;
+      if (is_struct)
+         i += 2;
+#endif
       const char *mtype = md_str(sti, i + 3), *mname = md_str(sti, i + 4);
       if (!md_int(sti, i, &off) || !md_int(sti, i + 1, &msize) ||
           !md_int(sti, i + 2, &flag) || !mtype || !mname) {
@@ -2031,6 +2255,20 @@ argbuf_members(struct air_ctx *c, const struct air_md *sti, const struct air_typ
       if (key && !strcmp(key, "air.indirect_argument") && i + 6 < sti->num_ops &&
           sti->ops[i + 6] && sti->ops[i + 6]->kind == AIR_MD_NODE)
          desc = sti->ops[i + 6];
+#if RELISH_ARGBUF
+      /* a struct among the members: its own members, each with its place and index, counted from its first */
+      uint64_t inner_id = 0;
+      if (!desc && inner && key && !strcmp(key, "air.indirect_argument") && md_int(sti, i + 6, &inner_id)) {
+         const unsigned at = argbuf_member_at(c, st, off);
+         const struct air_type *it = at == ~0u ? NULL : st->members[at];
+         if (!it || it->kind != AIR_TYPE_STRUCT)
+            return air_error(c, "interface: member %s of the argument buffer %s is an array of structs", mname, ab->name ? ab->name : "unnamed");
+         if (!argbuf_members(c, inner, it, ab, base + off, first_id + inner_id))
+            return false;
+         i += 7;
+         continue;
+      }
+#endif
       if (!desc)
          return air_error(c, "interface: member %s of the argument buffer %s is followed "
                              "by %s and not by an air.indirect_argument descriptor",
@@ -2041,6 +2279,17 @@ argbuf_members(struct air_ctx *c, const struct air_md *sti, const struct air_typ
        * of its own, reached through a pointer LOADED out of this one and then
        * walked -- which is the general pointer model and not this one.
        */
+#if RELISH_ARGBUF
+      if (md_key(desc, "air.indirect_constant") >= 0) {
+         const unsigned in = argbuf_member_at(c, st, off);
+         if (in == ~0u)
+            return air_error(c, "interface: member %s of the argument buffer %s is not where the module's struct type has it", mname,
+                             ab->name ? ab->name : "unnamed");
+         argbuf_add(c, ab, (struct air_argbuf_member) { .offset = base + off, .size = air_type_alloc_size(c->m, st->members[in]), .data = true,
+                                                        .index = ~0u, .name = mname, .type_name = mtype, .node = desc });
+         continue;
+      }
+#endif
       if (md_key(desc, "air.indirect_buffer") >= 0)
          return air_error(c, "interface: member %s of the argument buffer %s is itself an "
                              "argument buffer", mname, ab->name ? ab->name : "unnamed");
@@ -2069,18 +2318,23 @@ argbuf_members(struct air_ctx *c, const struct air_md *sti, const struct air_typ
        * 4's 82 048 members spans exactly one index, so this is a guard on a
        * shape not yet seen rather than a gap with modules behind it.
        */
-      if (md_int(desc, mli + 2, &mspan) && mspan != 1)
+      if (md_int(desc, mli + 2, &mspan) && mspan != 1 && !RELISH_ARGBUF)
          return air_error(c, "interface: member %s of the argument buffer %s spans %u "
                              "descriptor indices", mname,
                           ab->name ? ab->name : "unnamed", (unsigned)mspan);
 
       /* against the module's own struct type */
-      if (n >= st->num_members)
+#if RELISH_ARGBUF
+      const unsigned in = argbuf_member_at(c, st, off);
+#else
+      const unsigned in = n;
+#endif
+      if (in >= st->num_members)
          return air_error(c, "interface: the argument buffer %s declares more members "
                              "than the %u its struct type has",
                           ab->name ? ab->name : "unnamed", st->num_members);
-      const struct air_type *mt = st->members[n];
-      uint64_t tyoff = air_struct_member_offset(c->m, st, n);
+      const struct air_type *mt = st->members[in];
+      uint64_t tyoff = air_struct_member_offset(c->m, st, in);
       uint64_t tysize = air_type_alloc_size(c->m, mt);
       if (tyoff != off || tysize != msize)
          return air_error(c, "interface: member %s of the argument buffer %s is %u bytes "
@@ -2089,6 +2343,15 @@ argbuf_members(struct air_ctx *c, const struct air_md *sti, const struct air_typ
                           (unsigned)msize, (unsigned)off, (unsigned)tysize,
                           (unsigned)tyoff);
 
+#if RELISH_ARGBUF
+      /* (relish 406) an array of handles: each is a member of its own, eight bytes further. Which one a shader takes has to be known
+       * here (argbuf_load), as for every other handle */
+      unsigned elems = 1;
+      mt = argbuf_leaf(mt, &elems);
+      if (!elems || elems > 128 || msize != 8ull * elems)
+         return air_error(c, "interface: member %s of the argument buffer %s is %u handles in %u bytes", mname,
+                          ab->name ? ab->name : "unnamed", elems, (unsigned)msize);
+#endif
       enum air_resource_kind rk;
       unsigned addrspace;
       bool read = md_key(desc, "air.read") >= 0 || md_key(desc, "air.read_write") >= 0 ||
@@ -2129,6 +2392,14 @@ argbuf_members(struct air_ctx *c, const struct air_md *sti, const struct air_typ
                          : write ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE;
       }
 
+#if RELISH_ARGBUF
+      for (unsigned e = 0; e < elems; e++)
+         argbuf_add(c, ab, (struct air_argbuf_member) {
+            .offset = base + off + 8 * e, .size = 8, .kind = rk, .metal_id = (unsigned)(first_id + mid) + e, .index = ~0u,
+            .addrspace = addrspace, .read = read, .write = write,
+            .name = mname, .type_name = mtype, .node = desc,
+         });
+#else
       ab->members = reralloc(c->mem_ctx, ab->members, struct air_argbuf_member, n + 1);
       ab->members[n] = (struct air_argbuf_member) {
          .offset = off, .kind = rk, .metal_id = (unsigned)mid, .index = ~0u,
@@ -2136,9 +2407,10 @@ argbuf_members(struct air_ctx *c, const struct air_md *sti, const struct air_typ
          .name = mname, .type_name = mtype, .node = desc,
       };
       ab->num_members = n + 1;
+#endif
    }
 
-   if (n != st->num_members)
+   if (n != st->num_members && !RELISH_ARGBUF)
       return air_error(c, "interface: the argument buffer %s declares %u members and its "
                           "struct type has %u", ab->name ? ab->name : "unnamed", n,
                        st->num_members);
@@ -2205,12 +2477,23 @@ translate_argument_buffer(struct air_ctx *c, const struct air_md *node, unsigned
       .metal_index = (unsigned)set_index, .size = (unsigned)size, .param = param,
       .name = name, .type_name = tn,
    };
-   if (!argbuf_members(c, sti, st, ab))
+   if (!argbuf_members(c, sti, st, ab, 0, 0))
       return false;
    /* eight bytes per member is what MTLArgumentEncoder writes and what the
     * runtime's encodedLength has to answer; a set whose declared size is not
     * that is a layout this frontend has not seen */
+#if RELISH_ARGBUF
+   /* (relish 406) with numbers in it, the layout is the struct's own, which every member was checked against */
+   uint64_t space = c->fn->args[param].type->kind == AIR_TYPE_POINTER ? c->fn->args[param].type->addrspace : 0;
+   md_key_int(node, "air.address_space", &space);
+   ab->device = space == 1;
+   if (!size) /* (device memory: its size is not said, the type's is) */
+      md_key_int(node, "air.arg_type_size", &size);
+   ab->size = (unsigned)size;
+   if (size != air_type_alloc_size(c->m, st))
+#else
    if (size != 8ull * ab->num_members)
+#endif
       return air_error(c, "interface: the argument buffer %s is %u bytes with %u members, "
                           "and this frontend knows the eight-bytes-per-member layout "
                           "only", name ? name : "unnamed", (unsigned)size,
@@ -2266,10 +2549,19 @@ allocate_argbuf_indices(struct air_ctx *c)
       }
    }
 
+#if RELISH_ARGBUF
+   /* (the sets are buffers themselves, at their own indices) */
+   for (unsigned s = 0; s < c->num_argbufs; s++)
+      next_buffer = MAX2(next_buffer, c->argbufs[s].metal_index + 1);
+#endif
    for (unsigned s = 0; s < c->num_argbufs; s++) {
       struct air_argbuf *ab = &c->argbufs[s];
       for (unsigned k = 0; k < ab->num_members; k++) {
          struct air_argbuf_member *m = &ab->members[k];
+#if RELISH_ARGBUF
+         if (m->data)
+            continue;
+#endif
          switch (m->kind) {
          case AIR_RESOURCE_CONSTANT_BUFFER:
          case AIR_RESOURCE_DEVICE_BUFFER:
@@ -2305,11 +2597,26 @@ allocate_argbuf_indices(struct air_ctx *c)
  * it and no second path to keep right.
  */
 static struct air_val *
-argbuf_load(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type)
+argbuf_load(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type, unsigned align)
 {
    const struct air_argbuf *ab = &c->argbufs[ptr.binding];
    const char *abname = ab->name ? ab->name : "unnamed";
 
+#if RELISH_ARGBUF
+   /* (relish 406) a number: read from the buffer itself, at whatever offset */
+   if (type->kind != AIR_TYPE_POINTER) {
+      bool data = false;
+      for (unsigned i = 0; i < ab->num_members; i++)
+         data |= ab->members[i].data;
+      if (data) {
+         struct air_ptr p = ptr;
+         p.class = ab->device ? AIR_PTR_SSBO : AIR_PTR_UBO;
+         p.binding = ab->metal_index;
+         nir_def *v = air_load_ptr(c, p, type, align);
+         return v ? air_val_ssa(c, v) : NULL;
+      }
+   }
+#endif
    uint64_t off = 0;
    if (ptr.offset) {
       if (!nir_src_is_const(nir_src_for_ssa(ptr.offset))) {
@@ -2543,9 +2850,15 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
           * a second would start where the first's runtime length ends, which
           * only the runtime knows, and is refused.
           */
+#if RELISH_TGBUFS
+         if (index >= ARRAY_SIZE(c->tg_params) || c->tg_params[index])
+            return air_error(c, "interface: a threadgroup buffer at index %u", (unsigned)index);
+         c->tg_params[index] = param + 1;
+#else
          if (index != 0)
             return air_error(c, "interface: a second threadgroup buffer (index %u)",
                              (unsigned)index);
+#endif
          c->tg_param_plus1 = param + 1;
          break;
       default:
@@ -2751,6 +3064,27 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       return color_input(c, node, param, t, n);
    }
 
+#if RELISH_TESS
+   /* (relish 416) a patch's control points: something only its own function takes (patch_control_point); an attribute of the patch itself */
+   if (md_key(node, "air.patch_control_point_input") >= 0 && c->nir->info.stage == MESA_SHADER_TESS_EVAL) {
+      for (unsigned i = 0; i < node->num_ops; i++) {
+         const struct air_md *k = node->ops[i];
+         if (k && k->kind == AIR_MD_NODE && md_key(k, "air.patch_control_point_function") == 0 && k->num_ops > 1 && k->ops[1] &&
+             k->ops[1]->kind == AIR_MD_VALUE)
+            c->patch_fn = k->ops[1]->value->name;
+      }
+      c->patch_node = node;
+      c->params[param] = air_val_ptr(c, (struct air_ptr) { .class = AIR_PTR_NONE });
+      return true;
+   }
+   if (md_key(node, "air.patch_input") >= 0 && c->nir->info.stage == MESA_SHADER_TESS_EVAL) {
+      nir_def *v = patch_attribute(c, node, NULL, t);
+      if (!v)
+         return false;
+      c->params[param] = air_val_ssa(c, v);
+      return true;
+   }
+#endif
    if (md_key(node, "air.fragment_input") >= 0 || md_key(node, "air.vertex_input") >= 0 ||
        md_key(node, "air.stage_in") >= 0) {
       /* A vertex attribute and an interpolated varying are two different things
@@ -2788,6 +3122,32 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       c->params[param] = air_val_ssa(c, loaded);
       return true;
    }
+
+#if RELISH_SHADERS
+   /* (relish 409) the viewport or layer a triangle was sent to, in a fragment function: what the vertex function wrote, flat */
+   const bool viewport = md_key(node, "air.viewport_array_index") >= 0;
+   if ((viewport || md_key(node, "air.render_target_array_index") >= 0) && c->nir->info.stage == MESA_SHADER_FRAGMENT &&
+       md_key(node, "air.arg_unused") < 0) {
+      nir_variable *var = nir_variable_create(c->nir, nir_var_shader_in, glsl_int_type(), viewport ? "viewport" : "layer");
+      var->data.location = viewport ? VARYING_SLOT_VIEWPORT : VARYING_SLOT_LAYER;
+      var->data.interpolation = INTERP_MODE_FLAT;
+      var->data.driver_location = c->nir->num_inputs++;
+      c->params[param] = air_val_ssa(c, fit(c, nir_load_var(&c->b, var), t));
+      return true;
+   }
+#endif
+
+#if RELISH_GAPS
+   /* (relish 421) the triangle's number in its draw: the hardware hands it over like a flat varying */
+   if (md_key(node, "air.primitive_id") >= 0 && c->nir->info.stage == MESA_SHADER_FRAGMENT && md_key(node, "air.arg_unused") < 0) {
+      nir_variable *var = nir_variable_create(c->nir, nir_var_shader_in, glsl_int_type(), "primitive_id");
+      var->data.location = VARYING_SLOT_PRIMITIVE_ID;
+      var->data.interpolation = INTERP_MODE_FLAT;
+      var->data.driver_location = c->nir->num_inputs++;
+      c->params[param] = air_val_ssa(c, fit(c, nir_load_var(&c->b, var), t));
+      return true;
+   }
+#endif
 
    /* the one thing left that is not an error: an argument nothing reads */
    if (md_key(node, "air.arg_unused") >= 0) {
@@ -2882,6 +3242,29 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
     * asked for, and nothing in this tree can check a vertex clip distance
     * numerically.
     */
+#if RELISH_SHADERS
+   /* (relish 409) `float d [[clip_distance]] [n]`: vectors of four, as the compiler behind takes them */
+   if (location == VARYING_SLOT_CLIP_DIST0) {
+      const unsigned n = t->kind == AIR_TYPE_ARRAY ? (unsigned)t->count : 1;
+      const struct air_type *et = t->kind == AIR_TYPE_ARRAY ? t->elem : t;
+      if (!n || n > 8 || et->kind == AIR_TYPE_ARRAY || et->kind == AIR_TYPE_STRUCT || et->kind == AIR_TYPE_VECTOR)
+         return air_error(c, "interface: %u clip distances", n);
+      nir_variable *v[2] = {0};
+      for (unsigned i = 0; i < (n > 4 ? 2 : 1); i++) {
+         v[i] = nir_variable_create(c->nir, nir_var_shader_out, glsl_vec4_type(), "clip_distance");
+         v[i]->data.location = VARYING_SLOT_CLIP_DIST0 + i;
+         v[i]->data.driver_location = c->nir->num_outputs++;
+      }
+      c->outputs[field].location = location;
+      c->outputs[field].var = v[0];
+      c->outputs[field].more = v[1];
+      c->outputs[field].clip = n;
+      const struct air_md *cfc = md_key_node(node, "air.function_constant");
+      c->outputs[field].predicate = cfc && cfc->num_ops && cfc->ops[0] ? cfc->ops[0]->value : NULL;
+      c->nir->info.clip_distance_array_size = n;
+      return true;
+   }
+#endif
    if (t->kind == AIR_TYPE_ARRAY || t->kind == AIR_TYPE_STRUCT) {
       const char *tn = md_key_str(node, "air.arg_type_name");
       if (t->kind == AIR_TYPE_ARRAY)
@@ -3251,9 +3634,66 @@ translate_cast(struct air_ctx *c, const struct air_inst *in)
    return true;
 }
 
+/* (relish 402) A pointer's address, for comparing it: 32 bits of it, which is what the runtime gives of a buffer's (nir_air.h,
+ * get_ssbo_size). false: one that has none to give. */
+static bool
+ptr_address(struct air_ctx *c, const struct air_ptr *p, nir_def **out)
+{
+   nir_def *off = p->offset ? nir_u2u32(&c->b, p->offset) : nir_imm_int(&c->b, 0);
+   if (p->class == AIR_PTR_NONE)
+      *out = nir_imm_int(&c->b, 0);
+   else if (p->class == AIR_PTR_UBO || p->class == AIR_PTR_SSBO)
+      *out = nir_iadd(&c->b, nir_get_ssbo_size(&c->b, 32, nir_imm_int(&c->b, p->binding)), off);
+   else
+      return false;
+   return true;
+}
+
+/* (relish 402) x == y for pointers (MPS: `if (buffer != nullptr)`, and whether two arguments are one buffer); NULL: refused */
+static nir_def *
+ptr_equal(struct air_ctx *c, const struct air_val *x, const struct air_val *y)
+{
+   for (int k = 0; k < 2; k++) {
+      const struct air_val *s = k ? y : x, *o = k ? x : y;
+      if (s->kind != AIR_VAL_PTR_SELECT)
+         continue;
+      nir_def *a = ptr_equal(c, s->elems[0], o), *b = a ? ptr_equal(c, s->elems[1], o) : NULL;
+      return b ? nir_bcsel(&c->b, s->def, a, b) : NULL;
+   }
+   if (x->kind != AIR_VAL_PTR || y->kind != AIR_VAL_PTR) {
+      air_error(c, "instruction: a comparison of pointers one of which is not resolved");
+      return NULL;
+   }
+   const struct air_ptr *a = &x->ptr, *b = &y->ptr;
+   const bool memory = a->class == AIR_PTR_UBO || a->class == AIR_PTR_SSBO;
+   nir_def *xa, *ya;
+   if (memory ? ptr_address(c, a, &xa) && ptr_address(c, b, &ya) : ptr_address(c, b, &ya) && ptr_address(c, a, &xa))
+      return nir_ieq(&c->b, xa, ya);
+   if (a->class == AIR_PTR_TEXTURE || b->class == AIR_PTR_TEXTURE || a->class == AIR_PTR_SAMPLER || b->class == AIR_PTR_SAMPLER ||
+       a->class == AIR_PTR_ARGBUF || b->class == AIR_PTR_ARGBUF) {
+      air_error(c, "instruction: a comparison of pointers to textures, samplers or argument buffers");
+      return NULL;
+   }
+   /* the shader's own memory: never null, never a buffer, and one object is not another */
+   if (!same_ptr(a, b) && a->class == b->class && a->class != AIR_PTR_SLOT && a->class != AIR_PTR_FUNCTION && a->binding == b->binding)
+      return nir_ieq(&c->b, a->offset ? nir_u2u32(&c->b, a->offset) : nir_imm_int(&c->b, 0),
+                     b->offset ? nir_u2u32(&c->b, b->offset) : nir_imm_int(&c->b, 0));
+   return nir_imm_bool(&c->b, same_ptr(a, b));
+}
+
 static bool
 translate_cmp(struct air_ctx *c, const struct air_inst *in)
 {
+   if (in->operands[0]->type && in->operands[0]->type->kind == AIR_TYPE_POINTER) {
+      if (in->sub != AIR_ICMP_EQ && in->sub != AIR_ICMP_NE)
+         return air_error(c, "instruction: an ordering of pointers");
+      const struct air_val *a = air_get(c, in->operands[0]), *b = a ? air_get(c, in->operands[1]) : NULL;
+      nir_def *eq = b ? ptr_equal(c, a, b) : NULL;
+      if (!eq)
+         return false;
+      air_set(c, &in->base, air_val_ssa(c, in->sub == AIR_ICMP_EQ ? eq : nir_inot(&c->b, eq)));
+      return true;
+   }
    nir_def *x = air_get_ssa(c, in->operands[0]);
    nir_def *y = air_get_ssa(c, in->operands[1]);
    if (!x || !y)
@@ -3817,7 +4257,7 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
        * becomes a pointer and not an instruction.
        */
       if (p->ptr.class == AIR_PTR_ARGBUF) {
-         struct air_val *res = argbuf_load(c, p->ptr, in->base.type);
+         struct air_val *res = argbuf_load(c, p->ptr, in->base.type, in->align);
          if (!res)
             return false;
          air_set(c, &in->base, res);
@@ -3910,8 +4350,17 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
    }
    case AIR_OP_CALL: {
       const struct air_value *callee = in->operands[0];
-      if (callee->kind != AIR_VALUE_FUNCTION || !callee->name)
-         return air_error(c, "instruction: a call through a pointer");
+      if (callee->kind != AIR_VALUE_FUNCTION) {
+         struct hash_entry *e = _mesa_hash_table_search(c->values, callee);
+         const struct air_val *v = e ? e->data : NULL;
+         if (!v || v->kind != AIR_VAL_PTR || v->ptr.class != AIR_PTR_FUNCTION)
+            return air_error(c, "instruction: a call through a pointer that is not known here");
+         if (v->function_module != c->m)
+            return air_error(c, "instruction: a call through a pointer to another module's function %s", v->function->name);
+         return air_translate_call(c, in, v->function->name);
+      }
+      if (!callee->name)
+         return air_error(c, "instruction: a call of a function without a name");
       return air_translate_call(c, in, callee->name);
    }
    case AIR_OP_RET:
@@ -3993,6 +4442,25 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
       for (unsigned i = 0; i < v->num_elems; i++) {
          if (!c->outputs[i].var)
             return air_error(c, "interface: field %u of the result has no output", i);
+#if RELISH_SHADERS
+         if (c->outputs[i].clip && v->elems[i]) {
+            struct air_global_plan *off = foldable_global_plan(c, c->outputs[i].predicate);
+            if (off && off->known && off->bits == 0) {
+               c->nir->info.clip_distance_array_size = 0; /* (an output this pipeline does not have) */
+               continue;
+            }
+            nir_def *d[8];
+            for (unsigned k = 0; k < 8; k++) {
+               const struct air_val *e = v->elems[i]->kind == AIR_VAL_AGG ? (k < v->elems[i]->num_elems ? v->elems[i]->elems[k] : NULL)
+                                                                          : (k ? NULL : v->elems[i]);
+               d[k] = e && e->kind == AIR_VAL_SSA ? nir_f2f32(&c->b, e->def) : nir_imm_float(&c->b, 0);
+            }
+            nir_store_var(&c->b, c->outputs[i].var, nir_vec(&c->b, d, 4), 0xf);
+            if (c->outputs[i].more)
+               nir_store_var(&c->b, c->outputs[i].more, nir_vec(&c->b, d + 4, 4), 0xf);
+            continue;
+         }
+#endif
          if (!v->elems[i] || v->elems[i]->kind != AIR_VAL_SSA)
             continue; /* a field left undef is a target nothing writes */
          /* (redfin hm-int4, from umi 05f7477, MIT) An output under an
@@ -4876,6 +5344,50 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
    return ok ? fn : NULL;
 }
 
+/* (relish 402) the linked function a call of `NAME.MTL_VISIBLE_FN_REF` means; NULL: none of that name is linked */
+static const struct air_linked *
+linked_function(const struct air_ctx *c, const char *name)
+{
+   static const char ref[] = ".MTL_VISIBLE_FN_REF";
+   const size_t nlen = strlen(name), rlen = sizeof(ref) - 1;
+   if (nlen <= rlen || strcmp(name + nlen - rlen, ref))
+      return NULL;
+   for (unsigned i = 0; i < c->num_linked; i++)
+      if (strlen(c->linked[i].name) == nlen - rlen && !strncmp(c->linked[i].name, name, nlen - rlen))
+         return &c->linked[i];
+   return NULL;
+}
+
+/* (relish 416) CP.MTL_CONTROL_POINT_FN(i32 i, ptr): control point i's members, in the order the interface lists them */
+static bool
+patch_control_point(struct air_ctx *c, const struct air_inst *in, const struct air_type *rt)
+{
+   nir_def *cp = in->num_operands > 1 ? air_get_ssa(c, in->operands[1]) : NULL;
+   const struct air_type *types[AIR_MAX_ARG_LEAVES];
+   nir_def *leaves[AIR_MAX_ARG_LEAVES];
+   unsigned n = 0, k = 0, taken = 0;
+   if (!cp || !rt || !type_leaves(c, rt, types, &n))
+      return false;
+   cp = nir_u2u32(&c->b, cp);
+   for (unsigned i = 0; i < c->patch_node->num_ops; i++) {
+      const struct air_md *m = c->patch_node->ops[i];
+      if (!m || m->kind != AIR_MD_NODE || md_key(m, "air.location_index") < 0)
+         continue;
+      if (k == n)
+         return air_error(c, "interface: a control point of %u members, more listed", n);
+      leaves[k] = patch_attribute(c, m, cp, types[k]);
+      if (!leaves[k++])
+         return false;
+   }
+   if (k != n)
+      return air_error(c, "interface: a control point of %u members, %u listed", n, k);
+   struct air_val *v = val_from_leaves(c, rt, leaves, &taken);
+   if (!v)
+      return false;
+   air_set(c, &in->base, v);
+   return true;
+}
+
 /* A call of a function this module defines. The callee is translated as a
  * nir_function (above) and the call becomes a nir_call, which
  * nir_inline_functions folds in after the whole shader is translated.
@@ -4900,6 +5412,14 @@ air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *nam
    if (!f)
       return air_error(c, "intrinsic: a call of %s, which is not a function of this "
                           "module", name);
+
+   if (c->patch_fn && !strcmp(name, c->patch_fn))
+      return patch_control_point(c, in, f->fn_type->elem);
+
+   /* (relish 402) a function the pipeline links: its body is in a module of its own */
+   const struct air_linked *linked = f->is_declaration ? linked_function(c, name) : NULL;
+   if (linked)
+      f = linked->f;
 
    /* (relish 387) RenderBox calls `custom_blend.MTL_VISIBLE_FN_REF`, a [[visible]] function the pipeline links with
     * linkedFunctions. A pipeline that links none is valid only when its constants leave the call out, which for some
@@ -4941,7 +5461,18 @@ air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *nam
          return false;
    }
 
+   const struct air_module *saved_m = c->m;
+   struct air_global_plan *saved_plan = c->global_plan;
+   const struct air_to_nir_options *saved_options = c->options;
+   if (linked) {
+      c->m = linked->m;
+      c->global_plan = linked->plan;
+      c->options = linked->options;
+   }
    nir_function *fn = translate_callee(c, f, argv, is_param);
+   c->m = saved_m;
+   c->global_plan = saved_plan;
+   c->options = saved_options;
    if (!fn)
       return false;   /* translate_callee has said why */
 
@@ -5395,6 +5926,70 @@ stitch_prepare(struct air_ctx *c, struct stitch_fn *sf, const char *name,
    return !c->error[0];
 }
 
+/* (relish 402) Reads and plans the linked functions the module names, and those that they name, before the entry point's body:
+ * a static initializer of such a module has to run before any call of it. As stitch_prepare does for a graph's. */
+static bool
+link_prepare(struct air_ctx *c, const struct air_module *m)
+{
+   static const char ref[] = ".MTL_VISIBLE_FN_REF";
+   for (unsigned i = 0; i < c->options->num_linked; i++) {
+      const struct air_linked_function *l = &c->options->linked[i];
+      bool named = false, have = false;
+      const size_t len = l->name ? strlen(l->name) : 0;
+      for (unsigned k = 0; k < m->num_functions && len && !named; k++) {
+         const char *fn = m->functions[k]->base.name;
+         named = m->functions[k]->is_declaration && fn && !strncmp(fn, l->name, len) && !strcmp(fn + len, ref);
+      }
+      for (unsigned k = 0; k < c->num_linked; k++)
+         have |= !strcmp(c->linked[k].name, l->name ? l->name : "");
+      if (!named || have)
+         continue;
+
+      const char *why = NULL;
+      struct air_module *lm = air_module_read(c->mem_ctx, l->bitcode, l->size, &why);
+      if (!lm)
+         return air_error(c, "linked: %s: reader: %s", l->name, why ? why : "?");
+      const struct air_md *entry = NULL;
+      const struct air_function *f = visible_function_of(lm, &entry);
+      if (!f)
+         return air_error(c, "linked: %s is not an air.visible function of its module", l->name);
+      struct air_to_nir_options *o = rzalloc(c->mem_ctx, struct air_to_nir_options);
+      *o = *c->options;
+      o->constants = l->constants;
+      o->num_constants = l->num_constants;
+      o->constants_as_supplied = true;
+
+      const struct air_module *saved_m = c->m;
+      struct air_global_plan *saved_plan = c->global_plan;
+      const struct air_to_nir_options *saved_options = c->options;
+      /* what the entry point's own initialisers made known stays known; this module's are read from memory */
+      uint8_t *known_state = c->known_state, *known_bytes = c->known_bytes;
+      const unsigned known_size = c->known_size;
+      c->m = lm;
+      c->options = o;
+      plan_globals(c);
+      struct air_global_plan *plan = c->global_plan;
+      c->known_state = known_state;
+      c->known_bytes = known_bytes;
+      c->known_size = known_size;
+      if (!c->error[0])
+         materialise_globals(c);
+      if (!c->error[0])
+         run_static_initializers(c);
+      c->m = saved_m;
+      c->global_plan = saved_plan;
+      c->options = saved_options;
+      if (c->error[0])
+         return false;
+
+      c->linked = reralloc(c->mem_ctx, c->linked, struct air_linked, c->num_linked + 1);
+      c->linked[c->num_linked++] = (struct air_linked) { .name = l->name, .f = f, .m = lm, .plan = plan, .options = o };
+      if (!link_prepare(c, lm))
+         return false;
+   }
+   return true;
+}
+
 /* The air.visible_input node list of a function, which arg_md searches. */
 static const struct air_md *
 stitch_inputs_md(const struct stitch_fn *sf)
@@ -5788,11 +6383,15 @@ resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *li
       if (undef_operand(in->operands[k]))
          continue;
       struct hash_entry *e = _mesa_hash_table_search(c->values, in->operands[k]);
-      if (!e) {
+      /* (relish 402) a constant expression (a cast or a member of a global: colorCubeFragment2D's sampler) is made when it is first
+       * asked for: that it is not there yet says nothing about a loop */
+      struct air_val *v = e ? e->data : air_value_as_constant(in->operands[k]) ? air_get(c, in->operands[k]) : NULL;
+      if (c->error[0])
+         return false;
+      if (!v) {
          carried = true;   /* over a loop edge: stored, and checked, when the edge is */
          continue;
       }
-      struct air_val *v = e->data;
       if (!val_is_pointerish(v))
          return air_error(c, "instruction: a phi of pointers one of whose operands is not a resolved pointer");
       if (!first)
@@ -7247,6 +7846,7 @@ keep_info(void *mem_ctx, struct air_shader_info *info)
          info->notes[i] = ralloc_strdup(mem_ctx, info->notes[i]);
    }
    info->entry_point = ralloc_strdup(mem_ctx, info->entry_point);
+   info->reflection = ralloc_strdup(mem_ctx, info->reflection);
 }
 
 /* (relish 393) the choice an instruction's texture (image, or with `sampler` the sampler) is; NULL: none */
@@ -7515,6 +8115,56 @@ lower_imageblock_writes(struct air_ctx *c)
    return true;
 }
 
+#include "air_reflect.h"
+
+char *
+air_module_describe(void *mem_ctx, const void *bitcode, size_t size, const char **error)
+{
+   void *ctx = ralloc_context(mem_ctx);
+   const char *why = NULL;
+   struct air_module *m = air_module_read(ctx, bitcode, size, &why);
+   const struct air_md *entry = NULL;
+   const int stage = m ? module_stage(m, &entry) : -2;
+   if (stage == -2 || !entry->num_ops || !entry->ops[0] || entry->ops[0]->kind != AIR_MD_VALUE || !entry->ops[0]->value->name) {
+      *error = ralloc_asprintf(mem_ctx, "%s", !m ? why ? why : "not AIR" : "no entry point");
+      ralloc_free(ctx);
+      return NULL;
+   }
+   char *s = ralloc_asprintf(mem_ctx, "entry %d %s\n", stage == MESA_SHADER_VERTEX ? 0 : stage == MESA_SHADER_FRAGMENT ? 1 :
+                             stage == MESA_SHADER_COMPUTE ? 2 : 4, entry->ops[0]->value->name);
+   for (unsigned i = 3; i < entry->num_ops; i++) { /* (relish 416) MTLPatchType, control points */
+      const struct air_md *p = entry->ops[i];
+      const char *kind = p && p->kind == AIR_MD_NODE && md_key(p, "air.patch") >= 0 ? md_key_str(p, "air.patch") : NULL;
+      uint64_t points = 0;
+      if (!kind)
+         continue;
+      md_key_int(p, "air.patch_control_point", &points);
+      ralloc_asprintf_append(&s, "patch %u %u\n", !strcmp(kind, "quad") ? 2 : 1, points <= 32 ? (unsigned)points : 0);
+   }
+   for (unsigned i = 0; i < m->num_named_md; i++) {
+      if (strcmp(m->named_md[i].name, "air.function_constants"))
+         continue;
+      for (unsigned k = 0; k < m->named_md[i].num_ops; k++) {
+         /* !{ptr, "type", "name", index, required} */
+         const struct air_md *n = m->named_md[i].ops[k];
+         uint64_t index, required = 1;
+         if (!n || n->num_ops < 4 || !md_str(n, 1) || !md_str(n, 2) || !md_int(n, 3, &index))
+            continue;
+         md_int(n, 4, &required);
+         ralloc_asprintf_append(&s, "constant %u %u %u %s\n", rj_data_type(md_str(n, 1)), (unsigned)index, (unsigned)required, md_str(n, 2));
+      }
+   }
+   const struct air_md *in = stage == MESA_SHADER_VERTEX && entry->num_ops > 2 ? entry->ops[2] : NULL;
+   for (unsigned i = 0; in && i < in->num_ops; i++) {
+      uint64_t index;
+      if (in->ops[i] && md_key(in->ops[i], "air.vertex_input") >= 0 && md_key_int(in->ops[i], "air.location_index", &index))
+         ralloc_asprintf_append(&s, "attribute %u %u %u %s\n", rj_data_type(md_key_str(in->ops[i], "air.arg_type_name")), (unsigned)index,
+                                md_key(in->ops[i], "air.arg_unused") < 0, md_key_str(in->ops[i], "air.arg_name"));
+   }
+   ralloc_free(ctx);
+   return s;
+}
+
 nir_shader *
 air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_point,
            const struct air_to_nir_options *options,
@@ -7603,6 +8253,26 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
    }
    c.fn = fn;
 
+#if RELISH_TESS
+   /* (relish 416) !{!"air.patch", !"triangle", !"air.patch_control_point", i32 3} after the inputs: a domain shader */
+   for (unsigned i = 3; stage == MESA_SHADER_VERTEX && i < entry->num_ops; i++) {
+      const struct air_md *p = entry->ops[i];
+      const char *kind = p && p->kind == AIR_MD_NODE && md_key(p, "air.patch") >= 0 ? md_key_str(p, "air.patch") : NULL;
+      uint64_t points = 0;
+      if (!kind)
+         continue;
+      c.info->patch = !strcmp(kind, "quad") ? 2 : 1;
+      if (md_key_int(p, "air.patch_control_point", &points) && points <= 32)
+         c.info->patch_points = points;
+   }
+   if (c.info->patch) {
+      c.nir = nir_shader_create(mem_ctx, MESA_SHADER_TESS_EVAL, nir_options);
+      c.nir->info.tess._primitive_mode = c.info->patch == 2 ? TESS_PRIMITIVE_QUADS : TESS_PRIMITIVE_TRIANGLES;
+      c.nir->info.tess.tcs_vertices_out = 1;
+      c.nir->info.tess.spacing = options && options->patch ? options->patch->spacing : TESS_SPACING_EQUAL;
+      c.nir->info.tess.ccw = options && options->patch && options->patch->ccw;
+   } else
+#endif
    c.nir = nir_shader_create(mem_ctx, stage, nir_options);
    c.nir->info.name = ralloc_strdup(c.nir, fn->base.name ? fn->base.name : "air");
    c.nir->info.internal = false;
@@ -7636,6 +8306,18 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
                          rt->kind == AIR_TYPE_VOID ? 0 : 1;
    c.num_outputs = num_fields;
    c.outputs = rzalloc_array(ctx, __typeof__(*c.outputs), MAX2(num_fields, 1));
+
+   if (options && options->reflect) {
+      plan_globals(&c);
+      if (!c.error[0])
+         materialise_globals(&c);
+      if (!c.error[0])
+         run_static_initializers(&c);
+      if (!c.error[0])
+         c.info->reflection = air_reflect_arguments(&c, entry->num_ops > 2 ? entry->ops[2] : NULL);
+      c.info->num_resources = 0;
+      goto interface_read;
+   }
 
    unsigned next_out_varying = 0, next_in_varying = 0;
    if (out_node && out_node->num_ops != num_fields && num_fields) {
@@ -7690,8 +8372,23 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
       c.shared_size = ALIGN_POT(c.shared_size, 16);
       c.info->has_threadgroup_arg = true;
       c.info->threadgroup_arg_base = c.shared_size;
+#if RELISH_TGBUFS
+      bool first = true;
+      for (unsigned i = 0; i < ARRAY_SIZE(c.tg_params); i++) {
+         if (!c.tg_params[i])
+            continue;
+         c.info->threadgroup_args |= 1u << i;
+         struct air_ptr *tp = &c.params[c.tg_params[i] - 1]->ptr;
+         if (!first)
+            tp->offset = nir_get_ssbo_size(&c.b, 32, nir_imm_int(&c.b, AIR_THREADGROUP_AT + i));
+         else if (c.shared_size)
+            tp->offset = nir_imm_int(&c.b, c.shared_size);
+         first = false;
+      }
+#else
       if (c.shared_size)
          c.params[c.tg_param_plus1 - 1]->ptr.offset = nir_imm_int(&c.b, c.shared_size);
+#endif
    }
    if (!c.error[0])
       materialise_globals(&c);
@@ -7701,6 +8398,9 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
       resolve_computed_locations(&c);
    if (!c.error[0])
       resolve_computed_colors(&c);
+
+   if (!c.error[0] && options && options->num_linked)
+      link_prepare(&c, c.m);
 
    if (!c.error[0]) {
       if (stitch) {
@@ -7762,7 +8462,7 @@ interface_read:
    }
 
    /* the interface is all that was asked for: the passes below are for a body */
-   if (options && options->interface_only) {
+   if (options && (options->interface_only || options->reflect)) {
       ralloc_steal(mem_ctx, c.nir);
       if (info)
          keep_info(mem_ctx, info);

@@ -6,15 +6,10 @@
 #   DEBUG=1   the debugoptimized Mesa build (asserts on) instead of the release one
 #   TARGET=ios27   the iOS 27 build (arm64e-apple-ios): librelish_nmb.dylib alone, in out/ios27 (build-m5-plugin.sh
 #                  TARGET=ios27 puts it in the iOS bundle); macos27, the default, as before
-# metal2vulkan: ../../metal-work/metal2vulkan (metal/Cargo.toml) at 720ef1c (Oct 14) with local patches beside it in
-# metal-work/: m2v-local-2026-12-13.patch (constant folding, compile caching), m2v-specialized-name.patch (linked
-# functions by MTLFunctionDescriptor.specializedName) and m2v-linked-specialize.patch (linked functions from modules with
-# function constants or static initializers) and m2v-core-image-library.patch (Core Image kernel libraries, file
-# type 1) and m2v-air-bitcode.patch (Function::air_bitcode, for the AIR shadow mode) and m2v-opengl.patch (OpenGL ES's shaders). Newer metal2vulkan dropped the binding plans relish uses.
-# relish_gallium.c lowers narrow storage-buffer loads to 32-bit ones itself (offsets back in bytes first); no switch.
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 top=$(dirname "$here")
+. "$here/flags.sh"
 TARGET=${TARGET:-macos27}
 case "$TARGET" in
 	macos27) B=$top/build/relish-gpu; OUT=$here/out; RTARGET=arm64e-apple-darwin

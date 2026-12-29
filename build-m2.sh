@@ -14,6 +14,7 @@
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 top=$(dirname "$here"); work=$(dirname "$top")
+. "$here/flags.sh"
 MESA_SRC=${MESA_SRC:-$work/metal-work/turnip/mesa}
 MESON=${MESON:-$work/ios-sweet-latest/work/UniXNU/.cache/mesa-venv/bin/meson}
 TARGET=${TARGET:-macos27}
@@ -75,8 +76,9 @@ setid() {
 	if cmp -s "$1.new" "$1"; then rm -f "$1.new"; else mv -f "$1.new" "$1"; fi
 }
 #   a patch with the line "X-Relish-Cache-Id: same" leaves it as it is (it changes no compiled shader: 0028's logging)
-IR3ID=$( { git -C "$MESA_SRC" rev-parse HEAD; cat "$B/mesa-local.diff" 2>/dev/null; cat $(grep -L '^X-Relish-Cache-Id: same' "$here"/patches/mesa/*.patch); echo "$TARGET $BTYPE"; } | shasum -a 256 | cut -c1-32)
-NIRID=$( { echo "$IR3ID"; cat "$here/src/gallium/relish_gallium.c" "$here/src/gallium/relish_gallium.h" "$here"/src/compiler/air/*.[ch]; } | shasum -a 256 | cut -c1-32)
+IR3ID=$( { git -C "$MESA_SRC" rev-parse HEAD; cat "$B/mesa-local.diff" 2>/dev/null; cat $(grep -L '^X-Relish-Cache-Id: same' "$here"/patches/mesa/*.patch); echo "$TARGET $BTYPE$([ -z "$RELISH_OFF_FBREAD" ] || echo " no-fbread")"; } | shasum -a 256 | cut -c1-32)
+mkdir -p "$TREE/src/compiler/air"; relish_flags "$TREE/src/compiler/air/relish_flags.h"
+NIRID=$( { echo "$IR3ID"; cat "$TREE/src/compiler/air/relish_flags.h"; cat "$here/src/gallium/relish_gallium.c" "$here/src/gallium/relish_gallium.h" "$here"/src/compiler/air/*.[ch]; } | shasum -a 256 | cut -c1-32)
 setid "$TREE/src/freedreno/ir3/relish_ir3_cache_id.h" RELISH_IR3_CACHE_ID "$IR3ID"
 setid "$TREE/src/gallium/targets/relish/relish_nir_cache_id.h" RELISH_NIR_CACHE_ID "$NIRID"
 echo "   shader cache ids: ir3 $IR3ID, linked NIR $NIRID"

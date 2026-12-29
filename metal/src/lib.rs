@@ -1,302 +1,52 @@
 //! relish-metal (M4): a Metal-shaped compute API straight on gallium freedreno, without Vulkan.
 //!
-//! metal2vulkan compiles each kernel (AIR -> SPIR-V, layout, binding plans); `src/gallium/relish_gallium.c` turns the
-//! SPIR-V into an ir3 compute state and runs it. This crate is the Metal side: devices, libraries, pipelines, buffers,
-//! queues, command buffers and compute encoders, with the per-call work kept small:
-//!   * binding plans memoized per pipeline on metal2vulkan's `BindShape`, the shape recomputed only after a bind that
-//!     can change it;
-//!   * one gallium compute state per (plan, specialization);
-//!   * the last dispatch's instantiation reused while the bindings, the pipeline and the grid are unchanged;
-//!   * only changed bindings, constants and pipelines sent to gallium.
+//! The AIR frontend (src/compiler/air) reads Metal's shaders and `src/gallium/relish_gallium.c` compiles them (ir3) and runs them. This
+//! crate is the Metal side: devices, libraries, pipelines, buffers, queues, command buffers and encoders, with the per-call work kept
+//! small: each Metal buffer, texture and sampler has a fixed gallium slot per pipeline, and only what changed goes to gallium. Until 404
+//! metal2vulkan compiled what the AIR frontend refused.
 //! One gallium context per device: command buffers record into it in encoding order, and `commit` submits what was
 //! recorded. Not thread-safe (`Device` is `!Send`). Copyright 2026 Project Relish. SPDX-License-Identifier: MIT
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
-use std::ffi::{CStr, CString};
+use std::ffi::CStr;
 // 350: relish's shared objects counted atomically (Arc, under the old name): the encode thread records Core
 // Animation's calls (cloning the textures, buffers and pipelines they name) without the driver lock while the replay
 // thread replays under it (nmb.rs entry_split). Their other state is still only touched under the lock.
 use std::sync::Arc as Rc;
 
+pub mod airlib;
+pub mod argbuf;
 pub mod bench;
 pub mod ffi;
+pub mod flags;
 pub mod nmb;
 pub mod render;
+#[cfg(feature = "offline")]
+pub mod smoke;
+pub mod tables;
 pub use render::*;
 
 use ffi::*;
-use metal2vulkan::bind::{
-    sampler_desc, BindShape, BindState, BindingPlan, BoundBuffer, BoundSampler, BoundTexture, Dispatch, DispatchCommands,
-    ImageSource, SamplerSource, StageTable, TextureFacts, WriteSource,
-};
-pub use metal2vulkan::bind::SamplerDescriptor;
-pub use metal2vulkan::metal as mtl;
-use metal2vulkan::metal::sampler::OpaqueBlackBorder;
-use metal2vulkan::cache::SpecializationKey;
-use metal2vulkan::device::{Device as M2vDevice, DeviceDescription, DevicePolicy};
-use metal2vulkan::library::Library as M2vLibrary;
-use metal2vulkan::pipeline::{ComputePipeline as M2vPipeline, ComputePipelineDescriptor, SlotClass, Stage, StageSource};
-pub use metal2vulkan::library::{FunctionConstantValue, FunctionConstantValues, FunctionStage};
-pub use metal2vulkan::pipeline::FunctionDescriptor;
-use metal2vulkan::vk;
-use metal2vulkan::Budget;
-
+pub use airlib::{ConstantValue as FunctionConstantValue, ConstantValues as FunctionConstantValues, FunctionDescriptor, FunctionStage};
+pub use tables::SamplerDescriptor;
 pub type Error = Box<dyn std::error::Error>;
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// The device profile metal2vulkan compiles for, until the Adreno 640 has its own: the Vulkan 1.2 floor.
-/// `RELISH_METAL_PROFILE=path.json` replaces it at run time.
-const DEFAULT_PROFILE: &str =
-    include_str!("../../../../metal-work/metal2vulkan/crates/metal2vulkan-validation/profiles/vk12-floor.json");
-
-/// What the a6xx has beyond the profile (the Vulkan 1.2 floor lists no depth/stencil attachment formats). Until the
-/// Adreno 640 has a profile of its own, the formats this layer maps for depth and stencil are added as freedreno
-/// supports them: attachments, sampling, comparison, copies.
-fn add_a6xx_formats(d: &mut DeviceDescription) {
-    use metal2vulkan::device::FormatProperties;
-    let f = vk::FormatFeatureFlags2::DEPTH_STENCIL_ATTACHMENT
-        | vk::FormatFeatureFlags2::SAMPLED_IMAGE
-        | vk::FormatFeatureFlags2::SAMPLED_IMAGE_DEPTH_COMPARISON
-        | vk::FormatFeatureFlags2::BLIT_SRC
-        | vk::FormatFeatureFlags2::BLIT_DST
-        | vk::FormatFeatureFlags2::TRANSFER_SRC
-        | vk::FormatFeatureFlags2::TRANSFER_DST;
-    for fmt in [
-        vk::Format::D16_UNORM,
-        vk::Format::D32_SFLOAT,
-        vk::Format::S8_UINT,
-        vk::Format::D24_UNORM_S8_UINT,
-        vk::Format::D32_SFLOAT_S8_UINT,
-    ] {
-        let p = d.formats.formats.entry(fmt).or_insert_with(FormatProperties::default);
-        p.optimal_tiling |= f;
-    }
-    // color formats the Vulkan 1.2 floor leaves out (or lists for vertex buffers only) that freedreno samples, filters,
-    // renders and blends on the a6xx (relish_gallium.c mtl_format; RGBA16Unorm draws were refused: WindowServer,
-    // 2026-12-11 "needs Format { VK_FORMAT_R16G16B16A16_UNORM, SampledImage }")
-    let color = vk::FormatFeatureFlags2::SAMPLED_IMAGE
-        | vk::FormatFeatureFlags2::SAMPLED_IMAGE_FILTER_LINEAR
-        | vk::FormatFeatureFlags2::COLOR_ATTACHMENT
-        | vk::FormatFeatureFlags2::COLOR_ATTACHMENT_BLEND
-        | vk::FormatFeatureFlags2::BLIT_SRC
-        | vk::FormatFeatureFlags2::BLIT_DST
-        | vk::FormatFeatureFlags2::TRANSFER_SRC
-        | vk::FormatFeatureFlags2::TRANSFER_DST;
-    for fmt in [
-        vk::Format::R8_SRGB,
-        vk::Format::R8G8_SRGB,
-        vk::Format::R16_UNORM,
-        vk::Format::R16_SNORM,
-        vk::Format::R16G16_UNORM,
-        vk::Format::R16G16_SNORM,
-        vk::Format::R16G16B16A16_UNORM,
-        vk::Format::R16G16B16A16_SNORM,
-        vk::Format::B5G6R5_UNORM_PACK16,
-        // OpenGL ES's 5_5_5_1 and 4_4_4_4 textures (A1BGR5Unorm, ABGR4Unorm)
-        vk::Format::R5G5B5A1_UNORM_PACK16,
-        vk::Format::R4G4B4A4_UNORM_PACK16,
-        vk::Format::A2R10G10B10_UNORM_PACK32,
-        // RG32Float with blending: Core Animation's path and mask pipelines render it (ControlCenter,
-        // com.apple.dock.extra, 2026-12-12: "needs Format { VK_FORMAT_R32G32_SFLOAT, ColorAttachmentBlend }")
-        vk::Format::R32G32_SFLOAT,
-        // R32Float and RGBA32Float the same: iOS 27's backboardd blends into an R32Float attachment (color 2 of a
-        // render pipeline; "needs Format { VK_FORMAT_R32_SFLOAT, ColorAttachmentBlend }", a crash loop, 2026-12-13).
-        // freedreno blends every format that is not pure integer (fd6_screen.cc PIPE_BIND_BLENDABLE), as Turnip says.
-        vk::Format::R32_SFLOAT,
-        vk::Format::R32G32B32A32_SFLOAT,
-        // 358: RG11B10Float renders and blends on the a6xx (PIPE_FORMAT_R11G11B10_FLOAT, mtl_format 92); games draw
-        // into it (Cut the Rope, 2026-12-20: "needs Format { VK_FORMAT_B10G11R11_UFLOAT_PACK32, ColorAttachment }")
-        vk::Format::B10G11R11_UFLOAT_PACK32,
-    ] {
-        let p = d.formats.formats.entry(fmt).or_insert_with(FormatProperties::default);
-        p.optimal_tiling |= color;
-    }
-    // block-compressed formats the a6xx samples and filters (relish_gallium.c mtl_format: ASTC LDR, ETC2 / EAC); not
-    // render targets. iOS 27's backboardd samples ASTC 4x4 ("needs Format { VK_FORMAT_ASTC_4x4_UNORM_BLOCK,
-    // SampledImage }", 2026-12-13).
-    let compressed = vk::FormatFeatureFlags2::SAMPLED_IMAGE
-        | vk::FormatFeatureFlags2::SAMPLED_IMAGE_FILTER_LINEAR
-        | vk::FormatFeatureFlags2::TRANSFER_SRC
-        | vk::FormatFeatureFlags2::TRANSFER_DST;
-    for fmt in [
-        vk::Format::ETC2_R8G8B8_UNORM_BLOCK,
-        vk::Format::ETC2_R8G8B8_SRGB_BLOCK,
-        vk::Format::ETC2_R8G8B8A1_UNORM_BLOCK,
-        vk::Format::ETC2_R8G8B8A1_SRGB_BLOCK,
-        vk::Format::ETC2_R8G8B8A8_UNORM_BLOCK,
-        vk::Format::ETC2_R8G8B8A8_SRGB_BLOCK,
-        vk::Format::EAC_R11_UNORM_BLOCK,
-        vk::Format::EAC_R11_SNORM_BLOCK,
-        vk::Format::EAC_R11G11_UNORM_BLOCK,
-        vk::Format::EAC_R11G11_SNORM_BLOCK,
-        vk::Format::ASTC_4X4_UNORM_BLOCK,
-        vk::Format::ASTC_4X4_SRGB_BLOCK,
-        vk::Format::ASTC_5X4_UNORM_BLOCK,
-        vk::Format::ASTC_5X4_SRGB_BLOCK,
-        vk::Format::ASTC_5X5_UNORM_BLOCK,
-        vk::Format::ASTC_5X5_SRGB_BLOCK,
-        vk::Format::ASTC_6X5_UNORM_BLOCK,
-        vk::Format::ASTC_6X5_SRGB_BLOCK,
-        vk::Format::ASTC_6X6_UNORM_BLOCK,
-        vk::Format::ASTC_6X6_SRGB_BLOCK,
-        vk::Format::ASTC_8X5_UNORM_BLOCK,
-        vk::Format::ASTC_8X5_SRGB_BLOCK,
-        vk::Format::ASTC_8X6_UNORM_BLOCK,
-        vk::Format::ASTC_8X6_SRGB_BLOCK,
-        vk::Format::ASTC_8X8_UNORM_BLOCK,
-        vk::Format::ASTC_8X8_SRGB_BLOCK,
-        vk::Format::ASTC_10X5_UNORM_BLOCK,
-        vk::Format::ASTC_10X5_SRGB_BLOCK,
-        vk::Format::ASTC_10X6_UNORM_BLOCK,
-        vk::Format::ASTC_10X6_SRGB_BLOCK,
-        vk::Format::ASTC_10X8_UNORM_BLOCK,
-        vk::Format::ASTC_10X8_SRGB_BLOCK,
-        vk::Format::ASTC_10X10_UNORM_BLOCK,
-        vk::Format::ASTC_10X10_SRGB_BLOCK,
-        vk::Format::ASTC_12X10_UNORM_BLOCK,
-        vk::Format::ASTC_12X10_SRGB_BLOCK,
-        vk::Format::ASTC_12X12_UNORM_BLOCK,
-        vk::Format::ASTC_12X12_SRGB_BLOCK,
-    ] {
-        let p = d.formats.formats.entry(fmt).or_insert_with(FormatProperties::default);
-        p.optimal_tiling |= compressed;
-    }
-    // linear filtering of 32-bit float textures: the a6xx filters them (Turnip reports it, and the stock plugin answers
-    // supports32BitFloatFiltering yes); the Vulkan 1.2 floor lists them sampled but not filtered. Core Animation's glass
-    // reads its backdrop statistics (sum_rgba_rows/columns into RGBA32Float) filtered when the device says it can.
-    for fmt in [vk::Format::R32_SFLOAT, vk::Format::R32G32_SFLOAT, vk::Format::R32G32B32A32_SFLOAT] {
-        let p = d.formats.formats.entry(fmt).or_insert_with(FormatProperties::default);
-        p.optimal_tiling |= vk::FormatFeatureFlags2::SAMPLED_IMAGE | vk::FormatFeatureFlags2::SAMPLED_IMAGE_FILTER_LINEAR;
-    }
-    // anisotropic filtering: the a6xx filters up to 16 samples (freedreno's sampler state, rg_sampler_create clamps to
-    // 16); the Vulkan 1.2 floor has none, and metal2vulkan refused every sampler of maxAnisotropy > 1 (WindowServer,
-    // 2026-12-11: "Unsupported { feature: SamplerAnisotropy }")
-    d.features.insert(metal2vulkan::device::VkFeature::SamplerAnisotropy);
-    // multiple viewports: the a6xx takes 16 (gallium's max_viewports; rg_set_viewport_index, nmb_render_set_viewports)
-    // and a shader's [[viewport_array_index]] picks one, as the stock plugin reports (maxViewportCount 16, 2026-12-13)
-    d.features.insert(metal2vulkan::device::VkFeature::MultiViewport);
-    d.features.insert(metal2vulkan::device::VkFeature::ShaderOutputViewportIndex);
-    // read-write textures (Metal's tier 2, as the stock plugin reports): the formats of both tiers as storage images,
-    // which freedreno's ir3 reads and writes with a declared format on the a6xx (isam/ldib/stib; gallium's
-    // is_format_supported(PIPE_BIND_SHADER_IMAGE) takes each). metal2vulkan derives the tier from these
-    // (MetalDeviceProperties::read_write_texture_tier) and nmb_device_answer answers it (2026-12-13).
-    for fmt in [
-        vk::Format::R32_SFLOAT,
-        vk::Format::R32_UINT,
-        vk::Format::R32_SINT,
-        vk::Format::R32G32B32A32_SFLOAT,
-        vk::Format::R32G32B32A32_UINT,
-        vk::Format::R32G32B32A32_SINT,
-        vk::Format::R16G16B16A16_SFLOAT,
-        vk::Format::R16G16B16A16_UINT,
-        vk::Format::R16G16B16A16_SINT,
-        vk::Format::R8G8B8A8_UNORM,
-        vk::Format::R8G8B8A8_UINT,
-        vk::Format::R8G8B8A8_SINT,
-        vk::Format::R16_SFLOAT,
-        vk::Format::R16_UINT,
-        vk::Format::R16_SINT,
-        vk::Format::R8_UNORM,
-        vk::Format::R8_UINT,
-        vk::Format::R8_SINT,
-    ] {
-        let p = d.formats.formats.entry(fmt).or_insert_with(FormatProperties::default);
-        p.optimal_tiling |= vk::FormatFeatureFlags2::STORAGE_IMAGE;
-    }
-    // per-attachment blend state (gallium's independent_blend_enable, which rg_render_state_create always sets) and
-    // framebuffer fetch: metal2vulkan reads [[color(n)]] from an input attachment under rasterization-order access,
-    // which relish-gallium turns into freedreno's own framebuffer fetch (lower_input_attachments). Without them
-    // metal2vulkan refused Core Animation's blend-mode and filter pipelines (com.apple.dock.extra, 2026-12-12:
-    // "unsupported: FramebufferFetch", "unsupported: IndependentBlending").
-    d.features.insert(metal2vulkan::device::VkFeature::IndependentBlend);
-    d.extensions.insert(metal2vulkan::device::VkExtension::ExtRasterizationOrderAttachmentAccess);
-    d.features.insert(metal2vulkan::device::VkFeature::RasterizationOrderColorAttachmentAccess);
-    // 370: texel offsets a shader works out (Metal's sample/gather with an int2 offset): the a6xx takes them in registers (ir3's
-    // has_off, Turnip's shaderImageGatherExtended and maintenance8, its limits below). Refused, Metal Performance Shaders'
-    // lanczosVerticalUpScale did not build and MPS aborts: cameracaptured died and began again every minute (2026-12-24).
-    d.features.insert(metal2vulkan::device::VkFeature::ShaderImageGatherExtended);
-    d.extensions.insert(metal2vulkan::device::VkExtension::KhrMaintenance8);
-    d.features.insert(metal2vulkan::device::VkFeature::Maintenance8);
-    d.limits.min_texel_offset = -16;
-    d.limits.max_texel_offset = 15;
-    d.limits.min_texel_gather_offset = -32;
-    d.limits.max_texel_gather_offset = 31;
-    // 370: the other formats Metal lets a shader write (iOS's photo processing: RG16Float, "needs Format { VK_FORMAT_R16G16_SFLOAT,
-    // StorageImage }"), as Turnip's shaderStorageImageExtendedFormats; and 16 written textures a stage, not the floor's 4
-    // (gallium's a6xx has 24)
-    for fmt in [
-        vk::Format::R16G16_SFLOAT,
-        vk::Format::R16G16_UNORM,
-        vk::Format::R16G16_SNORM,
-        vk::Format::R16G16_UINT,
-        vk::Format::R16G16_SINT,
-        vk::Format::R8G8_UNORM,
-        vk::Format::R8G8_SNORM,
-        vk::Format::R8G8_UINT,
-        vk::Format::R8G8_SINT,
-        vk::Format::R8_SNORM,
-        vk::Format::R16_UNORM,
-        vk::Format::R16_SNORM,
-        vk::Format::R16G16B16A16_UNORM,
-        vk::Format::R16G16B16A16_SNORM,
-        vk::Format::R32G32_SFLOAT,
-        vk::Format::R32G32_UINT,
-        vk::Format::R32G32_SINT,
-        vk::Format::B10G11R11_UFLOAT_PACK32,
-        vk::Format::A2B10G10R10_UNORM_PACK32,
-    ] {
-        let p = d.formats.formats.entry(fmt).or_insert_with(FormatProperties::default);
-        p.optimal_tiling |= vk::FormatFeatureFlags2::STORAGE_IMAGE;
-    }
-    d.limits.max_per_stage_descriptor_storage_images = d.limits.max_per_stage_descriptor_storage_images.max(16);
-    d.limits.max_sampler_anisotropy_bits = 16f32.to_bits();
-    // storage buffers per stage: gallium freedreno's a6xx takes 24 (freedreno_screen.c max_shader_buffers); the floor's
-    // 4 refused a shader with 5 (replayd, 2026-12-12)
-    d.limits.max_per_stage_descriptor_storage_buffers = d.limits.max_per_stage_descriptor_storage_buffers.max(24);
-    // compute threadgroups: gallium freedreno's a6xx runs 1024 threads a group (freedreno_screen.c max_threads_per_block,
-    // Turnip's maxComputeWorkGroupInvocations) and 32 KB of shared memory; the floor's 128 refused Core Image kernels of
-    // 1024 (iconservicesagent, 2026-12-12: "MaxComputeWorkGroupInvocations, required: 1024, available: 128")
-    d.limits.max_compute_work_group_invocations = d.limits.max_compute_work_group_invocations.max(1024);
-    for (i, m) in [1024u32, 1024, 64].into_iter().enumerate() {
-        d.limits.max_compute_work_group_size[i] = d.limits.max_compute_work_group_size[i].max(m);
-    }
-    d.limits.max_compute_shared_memory_size = d.limits.max_compute_shared_memory_size.max(32768);
-    // multisampled color attachments: the a6xx renders 1, 2 and 4 samples of every color-renderable format
-    let ms = vk::SampleCountFlags::COUNT_1 | vk::SampleCountFlags::COUNT_2 | vk::SampleCountFlags::COUNT_4;
-    for p in d.formats.formats.values_mut() {
-        if p.optimal_tiling.contains(vk::FormatFeatureFlags2::COLOR_ATTACHMENT) {
-            p.color_attachment_sample_counts |= ms;
-        }
-    }
-}
-
 struct DeviceInner {
     raw: *mut rg_device,
-    m2v: M2vDevice,
     next_buffer: Cell<u64>,
     /// the encoder state whose gallium bindings the context holds now (`EncState::id`)
     ctx_owner: Cell<u64>,
     next_state: Cell<u64>,
-    /// gallium sampler states of the pipelines' constexpr (immutable) samplers, one per distinct description
-    fixed_samplers: RefCell<Vec<(vk::SamplerDesc, *mut rg_sampler)>>,
-    /// compiled render shaders shared by every pipeline of the same code (render::Shaders)
-    shaders: RefCell<HashMap<u64, Rc<render::Shaders>>>,
-    /// 384: the AIR frontend's shaders of every pipeline made without metal2vulkan, by OwnAsk's key: a game makes the same
+    /// 384: the shaders of every render pipeline made, by OwnAsk's key: a game makes the same
     /// functions into many pipelines that differ in blending or formats
     own_shaders: RefCell<HashMap<u64, Rc<render::AirNative>>>,
-    /// metal2vulkan's neutral images (a slot the shader declares and nothing is bound at): one zero-filled 1x1 texture
-    /// per Metal pixel format, made on first use
-    neutral: RefCell<Vec<(u32, *mut rg_texture)>>,
-    /// The shared immutable table used by emulated sRGB fragment writes.
-    color_write_table: Cell<*mut rg_buffer>,
     /// 335: textures of their own (not views, not over a buffer) nothing holds any more, kept for the next texture of
     /// the same description (TexturePool)
     tex_pool: std::sync::Mutex<TexturePool>,
-    /// 373: the kernel that turns a YCbCr surface into RGB (Texture::ycbcr_gpu), made at its first use; Some(null): it
-    /// could not be made, and the CPU converts
-    ycbcr_kernel: Cell<Option<*mut rg_compute>>,
-    /// 374: the same for 8-bit 4:2:0 (ycbcr420.comp), a word of the surface at a time
-    ycbcr420_kernel: Cell<Option<*mut rg_compute>>,
+    /// 373: the kernels that turn a YCbCr surface into RGB (Texture::ycbcr_gpu; ycbcr.metal), [1] for 8-bit 4:2:0 (374), made at
+    /// their first use; Some(None): it could not be made, and the CPU converts. (They hold no DeviceInner: raw handles)
+    ycbcr_kernels: [RefCell<Option<Option<YCbCrKernel>>>; 2],
 }
 
 /// 335: released textures kept for reuse (Device::new_texture takes one of the same description before making one).
@@ -399,144 +149,49 @@ impl DeviceInner {
 
 impl Drop for DeviceInner {
     fn drop(&mut self) {
-        self.shaders.borrow_mut().clear();
         self.own_shaders.borrow_mut().clear();
-        for (_, raw) in self.neutral.borrow_mut().drain(..) {
-            unsafe { rg_texture_destroy(self.raw, raw) };
-        }
-        for (_, raw) in self.fixed_samplers.borrow_mut().drain(..) {
-            unsafe { rg_sampler_destroy(self.raw, raw) };
-        }
         for (_, raw, _, _) in self.tex_pool.lock().unwrap_or_else(|e| e.into_inner()).free.drain(..) {
             unsafe { rg_texture_destroy(self.raw, raw) };
         }
-        let color_write_table = self.color_write_table.replace(std::ptr::null_mut());
-        if !color_write_table.is_null() {
-            unsafe { rg_buffer_destroy(self.raw, color_write_table) };
-        }
-        for cs in [self.ycbcr_kernel.take(), self.ycbcr420_kernel.take()].into_iter().flatten().filter(|c| !c.is_null()) {
-            unsafe { rg_compute_destroy(self.raw, cs) };
+        for k in self.ycbcr_kernels.iter().filter_map(|k| k.borrow_mut().take().flatten()) {
+            unsafe {
+                rg_compute_destroy(self.raw, k.state);
+                rg_air_kernel_destroy(k.kernel);
+            }
         }
         unsafe { rg_device_destroy(self.raw) }
     }
 }
 
+#[derive(Clone, Copy)]
+struct YCbCrKernel {
+    kernel: *mut rg_air_kernel,
+    state: *mut rg_compute,
+}
+
 impl DeviceInner {
-    /// 373: a YCbCr kernel (ycbcr.comp; 374: ycbcr420.comp), null where it cannot be made
-    fn ycbcr_kernel(&self, words420: bool) -> *mut rg_compute {
-        let slot = if words420 { &self.ycbcr420_kernel } else { &self.ycbcr_kernel };
-        if let Some(cs) = slot.get() {
-            return cs;
+    /// 373, 374: a YCbCr kernel (ycbcr.metal), None where it cannot be made
+    fn ycbcr_kernel(&self, words420: bool) -> Option<YCbCrKernel> {
+        let slot = &self.ycbcr_kernels[words420 as usize];
+        if let Some(k) = *slot.borrow() {
+            return k;
         }
-        let code: &[u8] = if words420 { include_bytes!("ycbcr420.spv") } else { include_bytes!("ycbcr.spv") };
-        let words: Vec<u32> = code.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
-        let bindings = [
-            rg_binding { set: 0, binding: 0, index: 0, uniform: false, kind: RG_BIND_BUFFER },
-            rg_binding { set: 0, binding: 1, index: 0, uniform: false, kind: RG_BIND_IMAGE },
-        ];
-        let cs = unsafe { rg_compute_create(self.raw, words.as_ptr(), words.len() as u32, c"main".as_ptr(), std::ptr::null(), 0, bindings.as_ptr(), 2) };
+        let made = || -> Result<YCbCrKernel> {
+            let lib = airlib::Library::parse(include_bytes!("ycbcr.metallib"))?;
+            let f = FunctionDescriptor::new(lib.function(if words420 { "ycbcr420" } else { "ycbcr" })?);
+            let mut ready = KernelReady::new(self.raw as usize, &f)?;
+            if ready.state.is_null() {
+                return Err("it waits for a threadgroup size".into());
+            }
+            Ok(YCbCrKernel { kernel: std::mem::replace(&mut ready.kernel, std::ptr::null_mut()), state: std::mem::replace(&mut ready.state, std::ptr::null_mut()) })
+        };
+        let k = made();
         let what = if words420 { "8-bit 4:2:0 YCbCr" } else { "YCbCr" };
-        nmb::note(&format!("{what} pictures: {}", if cs.is_null() { "no GPU kernel" } else { "converted by the GPU" }));
-        slot.set(Some(cs));
-        cs
+        nmb::note(&format!("{what} pictures: {}", k.as_ref().map_or_else(|e| format!("no GPU kernel: {e}"), |_| "converted by the GPU".into())));
+        let k = k.ok();
+        *slot.borrow_mut() = Some(k);
+        k
     }
-    fn color_write_table(&self) -> Result<*mut rg_buffer> {
-        let cached = self.color_write_table.get();
-        if !cached.is_null() {
-            return Ok(cached);
-        }
-
-        let bytes = metal2vulkan::bind::color_write_table();
-        let raw = unsafe { rg_buffer_create(self.raw, bytes.len() as u64) };
-        if raw.is_null() {
-            return Err(format!(
-                "cannot allocate the {}-byte sRGB color-write table",
-                bytes.len()
-            )
-            .into());
-        }
-        let contents = unsafe { rg_buffer_contents(raw) }.cast::<u8>();
-        if contents.is_null() {
-            unsafe { rg_buffer_destroy(self.raw, raw) };
-            return Err("cannot map the sRGB color-write table".into());
-        }
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), contents, bytes.len()) };
-        self.color_write_table.set(raw);
-        Ok(raw)
-    }
-}
-
-/// A gallium sampler state for a Vulkan sampler description (metal2vulkan's mapping of a Metal sampler).
-fn make_sampler(dev: *mut rg_device, v: &vk::SamplerDesc, unnormalized: bool) -> Result<*mut rg_sampler> {
-    let d = rg_sampler_desc {
-        mag_filter: v.mag_filter.as_raw(),
-        min_filter: v.min_filter.as_raw(),
-        mipmap_mode: v.mipmap_mode.as_raw(),
-        address: [v.address_mode_u.as_raw(), v.address_mode_v.as_raw(), v.address_mode_w.as_raw()],
-        lod_bias: v.mip_lod_bias,
-        min_lod: v.min_lod,
-        max_lod: v.max_lod,
-        max_anisotropy: v.max_anisotropy.unwrap_or(0.0),
-        compare: v.compare.map(|c| c.as_raw()).unwrap_or(-1),
-        border_color: v.border_color.as_raw(),
-        reduction: v.reduction.as_raw(),
-        unnormalized: unnormalized as u32,
-    };
-    let raw = unsafe { rg_sampler_create(dev, &d) };
-    if raw.is_null() {
-        return Err("gallium could not make the sampler state".into());
-    }
-    Ok(raw)
-}
-
-/// The gallium sampler state of a pipeline's constexpr sampler (the layout's immutable sampler), made once a device.
-fn fixed_sampler(dev: &DeviceInner, v: &vk::SamplerDesc) -> Result<*mut rg_sampler> {
-    let mut list = dev.fixed_samplers.borrow_mut();
-    if let Some((_, raw)) = list.iter().find(|(d, _)| d == v) {
-        return Ok(*raw);
-    }
-    let raw = make_sampler(dev.raw, v, false)?;
-    list.push((*v, raw));
-    Ok(raw)
-}
-
-/// The immutable sampler of binding `binding` of set `set` in `layout`'s sets (as gallium's sampler state), if any.
-fn layout_fixed_sampler(dev: &DeviceInner, sets: &[metal2vulkan::pipeline::DescriptorSetLayout], set: u32, binding: u32) -> Result<Option<*mut rg_sampler>> {
-    let v = sets
-        .iter()
-        .find(|s| s.set == set)
-        .and_then(|s| s.bindings.iter().find(|b| b.binding == binding))
-        .and_then(|b| b.immutable_sampler);
-    v.map(|v| fixed_sampler(dev, &v)).transpose()
-}
-
-/// The zero-filled 1x1 texture standing in for metal2vulkan's neutral sampled image of `sampled` numeric type (RGBA8
-/// unorm, uint or sint). Without it a draw whose shader declares a texture the app left unbound failed its whole
-/// command buffer ("Neutral(Image { .. }) (not handled yet)": ControlCenter, com.apple.dock.extra, 2026-12-12).
-fn neutral_texture(dev: &DeviceInner, n: &metal2vulkan::bind::NeutralResource) -> Result<*mut rg_texture> {
-    use metal2vulkan::bind::NeutralResource;
-    use metal2vulkan::pipeline::SampledType;
-    let NeutralResource::Image { sampled_type, depth_compare: false, samples: 1, storage_format: None, .. } = n else {
-        return Err(format!("a neutral {n:?} (not handled yet)").into());
-    };
-    let format = match sampled_type {
-        SampledType::Float => 70, // RGBA8Unorm
-        SampledType::Uint => 73,  // RGBA8Uint
-        SampledType::Sint => 74,  // RGBA8Sint
-        _ => return Err(format!("a neutral {n:?} (not handled yet)").into()),
-    };
-    if let Some((_, raw)) = dev.neutral.borrow().iter().find(|(f, _)| *f == format) {
-        return Ok(*raw);
-    }
-    let raw = unsafe { rg_texture_create(dev.raw, format, TextureType::D2 as u32, 1, 1, 1, 1, 1, USAGE_SHADER_READ, 1) };
-    if raw.is_null() {
-        return Err(format!("no neutral texture of format {format}").into());
-    }
-    let zero = [0u8; 4];
-    let (origin, size) = ([0u32; 3], [1u32, 1, 1]);
-    unsafe { rg_texture_replace(dev.raw, raw, 0, 0, origin.as_ptr(), size.as_ptr(), zero.as_ptr().cast(), 4, 4) };
-    dev.neutral.borrow_mut().push((format, raw));
-    Ok(raw)
 }
 
 #[derive(Clone)]
@@ -590,13 +245,10 @@ pub struct DeviceLimits {
     pub depth24_stencil8: bool,
 }
 
-impl Device {
-    /// What metal2vulkan derives of Metal's features from the device's profile (argument buffer and read-write texture
-    /// tiers, simdgroup support, float filtering): the stock plugin answers the same queries from it.
-    pub fn metal_properties(&self) -> &metal2vulkan::device::MetalDeviceProperties {
-        self.0.m2v.metal_properties()
-    }
+/// 417
+pub(crate) const NO_MEMORY: &str = "the GPU's memory is used up: nothing new is started until some is free";
 
+impl Device {
     /// The device's limits as gallium states them.
     pub fn limits(&self) -> DeviceLimits {
         let mut v = [0u32; 15];
@@ -620,31 +272,21 @@ impl Device {
 
     /// `MTLCreateSystemDefaultDevice`: the Adreno through gallium freedreno on the Darwin backend.
     pub fn system_default() -> Result<Device> {
-        let json = match std::env::var("RELISH_METAL_PROFILE") {
-            Ok(path) => std::fs::read_to_string(path)?,
-            Err(_) => DEFAULT_PROFILE.to_string(),
-        };
-        let mut description = DeviceDescription::from_khronos_json(&json, None)?;
-        add_a6xx_formats(&mut description);
-        let m2v = M2vDevice::new(description, DevicePolicy::default())?;
         let raw = unsafe { rg_device_create() };
         if raw.is_null() {
             return Err("no gallium device (relish_gallium: see stderr)".into());
         }
+        if flags::SPARE {
+            unsafe { darwin_memory_ready() }; // (the buffers kept back, made before they are needed)
+        }
         Ok(Device(Rc::new(DeviceInner {
             raw,
-            m2v,
             next_buffer: Cell::new(1),
             ctx_owner: Cell::new(0),
             next_state: Cell::new(1),
-            fixed_samplers: RefCell::new(Vec::new()),
-            shaders: RefCell::new(HashMap::new()),
             own_shaders: RefCell::new(HashMap::new()),
-            neutral: RefCell::new(Vec::new()),
-            color_write_table: Cell::new(std::ptr::null_mut()),
             tex_pool: std::sync::Mutex::new(TexturePool::default()),
-            ycbcr_kernel: Cell::new(None),
-            ycbcr420_kernel: Cell::new(None),
+            ycbcr_kernels: [RefCell::new(None), RefCell::new(None)],
         })))
     }
 
@@ -655,8 +297,8 @@ impl Device {
     /// `newLibraryWithData:` for an `.air` file or a `.metallib`.
     pub fn new_library_with_data(&self, bytes: &[u8]) -> Result<Library> {
         let bytes = air64_slice(bytes)?;
-        let lib = if bytes.starts_with(b"MTLB") { M2vLibrary::parse(bytes)? } else { M2vLibrary::from_air(bytes)? };
-        Ok(Library { inner: lib, tag: 0 })
+        let inner = if bytes.starts_with(b"MTLB") { airlib::Library::parse(bytes)? } else { airlib::Library::from_air(bytes, describe_air(bytes)?) };
+        Ok(Library { inner, tag: 0 })
     }
 
     /// `newBufferWithLength:options:MTLResourceStorageModeShared`: CPU-visible, zero-filled.
@@ -718,61 +360,38 @@ impl Device {
 
     /// `newComputePipelineStateWithFunction:` for a function with its constant values.
     pub fn new_compute_pipeline_state_with(&self, function: FunctionDescriptor) -> Result<ComputePipelineState> {
-        let ready = KernelReady::new(self.raw_device(), &function);
-        self.new_compute_pipeline_state_ready(function, ready)
+        self.new_compute_pipeline_state_ready(KernelReady::new(self.raw_device(), &function))
     }
 
-    /// The same with the kernel made ready before (KernelReady, without the driver lock); None: metal2vulkan's to do.
-    pub fn new_compute_pipeline_state_ready(&self, function: FunctionDescriptor, ready: Option<KernelReady>) -> Result<ComputePipelineState> {
+    /// The same with the kernel made ready before (KernelReady, without the driver lock). What cannot be compiled is an error, as
+    /// Metal answers; but for a kernel that reads an argument buffer: nothing here can fill one, so its pipeline is made (iOS's
+    /// camera makes such a one with all its others, and may never use it) and each dispatch of it fails instead, as until 404.
+    pub fn new_compute_pipeline_state_ready(&self, ready: Result<KernelReady>) -> Result<ComputePipelineState> {
         use std::sync::atomic::Ordering::Relaxed;
-        if let Some(mut ready) = ready {
-            let mut info: rg_air_cs_info = unsafe { std::mem::zeroed() };
-            unsafe { rg_air_kernel_info(self.0.raw, ready.kernel, &mut info) };
-            let mut states = HashMap::new();
-            if !ready.state.is_null() {
-                let state = Rc::new(ComputeState { dev: self.0.clone(), raw: std::mem::replace(&mut ready.state, std::ptr::null_mut()), block: [0; 3] });
-                states.insert(([0; 3], 0, 0, [0; 4]), state);
-            }
-            let kernel = AirKernel { dev: self.0.clone(), raw: std::mem::replace(&mut ready.kernel, std::ptr::null_mut()), info, states: RefCell::new(states) };
-            KERNEL_STATS[0].fetch_add(1, Relaxed);
-            return Ok(ComputePipelineState(Rc::new(PipelineInner {
-                dev: self.0.clone(),
-                air: Some(kernel),
-                air_off: Cell::new(false),
-                m2v: std::cell::OnceCell::new(),
-                plans: RefCell::new(HashMap::new()),
-                function,
-                variant: metal2vulkan::cache::VariantKey::new(),
-                variants: RefCell::new(Vec::new()),
-                variant_of: RefCell::new(HashMap::new()),
-            })));
+        if flags::SPARE && !unsafe { darwin_memory_ready() } {
+            return Err(NO_MEMORY.into());
         }
-        KERNEL_STATS[1].fetch_add(1, Relaxed);
-        let descriptor = ComputePipelineDescriptor::new(StageSource::Function(function.clone()));
-        let pipeline = m2v_cache::compute(&self.0.m2v, &descriptor)?;
-        self.compute_state(pipeline, function, metal2vulkan::cache::VariantKey::new())
-    }
-
-    /// A compute pipeline state of a compiled pipeline, `variant` the key it was compiled under (empty: as created).
-    fn compute_state(
-        &self,
-        pipeline: M2vPipeline,
-        function: FunctionDescriptor,
-        variant: metal2vulkan::cache::VariantKey,
-    ) -> Result<ComputePipelineState> {
-        let m2v = std::cell::OnceCell::new();
-        let _ = m2v.set(M2vKernel::new(pipeline)?);
-        Ok(ComputePipelineState(Rc::new(PipelineInner {
-            dev: self.0.clone(),
-            air: None,
-            air_off: Cell::new(true),
-            m2v,
-            plans: RefCell::new(HashMap::new()),
-            function,
-            variant,
-            variants: RefCell::new(Vec::new()),
-            variant_of: RefCell::new(HashMap::new()),
-        })))
+        let mut ready = match ready {
+            Ok(r) => r,
+            Err(e) => {
+                KERNEL_STATS[1].fetch_add(1, Relaxed);
+                let why = e.to_string();
+                if !why.contains("argument buffer") {
+                    return Err(e);
+                }
+                return Ok(ComputePipelineState(Rc::new(PipelineInner { kernel: Err(why) })));
+            }
+        };
+        let mut info: rg_air_cs_info = unsafe { std::mem::zeroed() };
+        unsafe { rg_air_kernel_info(self.0.raw, ready.kernel, &mut info) };
+        let mut states = HashMap::new();
+        if !ready.state.is_null() {
+            let state = Rc::new(ComputeState { dev: self.0.clone(), raw: std::mem::replace(&mut ready.state, std::ptr::null_mut()) });
+            states.insert(([0; 3], Vec::new(), 0, [0; 4]), state);
+        }
+        let kernel = AirKernel { dev: self.0.clone(), raw: std::mem::replace(&mut ready.kernel, std::ptr::null_mut()), info, states: RefCell::new(states) };
+        KERNEL_STATS[0].fetch_add(1, Relaxed);
+        Ok(ComputePipelineState(Rc::new(PipelineInner { kernel: Ok(kernel) })))
     }
 
     /// `newTextureWithDescriptor:` (private storage: contents through `replace_region` / `get_bytes`).
@@ -820,8 +439,7 @@ impl Device {
         SamplerState(Rc::new(SamplerInner {
             dev: self.0.clone(),
             desc,
-            states: RefCell::new(HashMap::new()),
-            air: RefCell::new(None),
+            air: RefCell::new([None, None]),
         }))
     }
 
@@ -871,32 +489,71 @@ pub fn cpu_cache_flush_mapped(pointer: *const u8, length: u64) -> u64 {
 
 impl Texture {
     fn wrap(dev: &Rc<DeviceInner>, raw: *mut rg_texture, desc: &TextureDescriptor, bpp: u32, backing: Option<Buffer>) -> Result<Texture> {
-        let mut facts = TextureFacts::new(
-            match desc.texture_type {
-                TextureType::D2 => mtl::TextureType::Type2D,
-                TextureType::D2Array => mtl::TextureType::Type2DArray,
-                TextureType::D3 => mtl::TextureType::Type3D,
-                TextureType::D2Multisample => mtl::TextureType::Type2DMultisample,
-                TextureType::D2MultisampleArray => mtl::TextureType::Type2DMultisampleArray,
-                TextureType::Cube => mtl::TextureType::Cube,
-                TextureType::CubeArray => mtl::TextureType::CubeArray,
-            },
-            mtl::PixelFormat::try_from(public_format(desc.pixel_format))?,
-        );
-        facts.usage = mtl::TextureUsage::try_from(desc.usage)?;
-        facts.array_length = desc.array_length.max(1);
-        facts.mipmap_level_count = desc.mipmap_level_count.max(1);
-        facts.sample_count = desc.sample_count.max(1);
         let inner =
-            TextureInner { dev: dev.clone(), raw, desc: desc.clone(), bytes_per_pixel: bpp, facts, _backing: backing, shadow: None, shadow_sum: Cell::new(0), shadow_stage: RefCell::new(None), over: None, ycbcr: None, poolable: Cell::new(false), aliasable: std::sync::atomic::AtomicBool::new(false) };
+            TextureInner { dev: dev.clone(), raw, desc: desc.clone(), bytes_per_pixel: bpp, _backing: backing, shadow: None, shadow_sum: Cell::new(0), shadow_stage: RefCell::new(None), over: None, ycbcr: None, poolable: Cell::new(false), aliasable: std::sync::atomic::AtomicBool::new(false) };
         live::add(&live::TEXTURES, &live::TEXTURE_BYTES, inner.bytes());
         Ok(Texture(Rc::new(inner)))
     }
 }
 
+/// A string the C side made, freed here; Err: what it said instead.
+fn from_c(why: &[std::ffi::c_char], s: *mut std::ffi::c_char) -> Result<String> {
+    extern "C" {
+        fn free(p: *mut std::ffi::c_void);
+    }
+    if s.is_null() {
+        return Err(unsafe { CStr::from_ptr(why.as_ptr()) }.to_string_lossy().into_owned().into());
+    }
+    let out = unsafe { CStr::from_ptr(s) }.to_string_lossy().into_owned();
+    unsafe { free(s.cast()) };
+    Ok(out)
+}
+
+/// 403: what a bare AIR module holds (relish_gallium.h rg_air_describe)
+fn describe_air(bytes: &[u8]) -> Result<airlib::Described> {
+    let mut why = [0 as std::ffi::c_char; 300];
+    let s = unsafe { rg_air_describe(bytes.as_ptr(), bytes.len(), why.as_mut_ptr(), why.len()) };
+    let text = from_c(&why, s)?;
+    let mut d = airlib::Described { name: String::new(), stage: FunctionStage::Other, patch: (0, 0), constants: Vec::new(), attributes: Vec::new() };
+    for line in text.lines() {
+        let number = |s: &str| s.parse::<u32>().unwrap_or(0);
+        if let Some((kind, points)) = line.strip_prefix("patch ").and_then(|l| l.split_once(' ')) {
+            d.patch = (kind.parse().unwrap_or(0), points.parse().unwrap_or(0));
+            continue;
+        }
+        if let Some((stage, name)) = line.strip_prefix("entry ").and_then(|l| l.split_once(' ')) {
+            d.name = name.to_string();
+            d.stage = match number(stage) {
+                0 => FunctionStage::Vertex,
+                1 => FunctionStage::Fragment,
+                2 => FunctionStage::Kernel,
+                _ => FunctionStage::Visible,
+            };
+            continue;
+        }
+        let mut w = line.splitn(5, ' ');
+        let (kind, a, b, c, name) = (w.next(), w.next(), w.next(), w.next(), w.next().unwrap_or("").to_string());
+        let (data_type, index, flag) = (a.map_or(0, number), b.map_or(0, number), c == Some("1"));
+        match kind {
+            Some("constant") => d.constants.push(airlib::Constant { name, data_type, index, required: flag }),
+            Some("attribute") => d.attributes.push(airlib::Attribute { name, index, data_type, active: flag, patch: false, control_point: false }),
+            _ => {}
+        }
+    }
+    Ok(d)
+}
+
+/// 403: a function's arguments for a pipeline's reflection: a JSON list (relish_gallium.h rg_air_reflect)
+pub(crate) fn reflect(f: &FunctionDescriptor) -> Result<String> {
+    let mut why = [0 as std::ffi::c_char; 300];
+    let ask = render::AskStage::new(f).ok_or("a function whose name holds a NUL")?;
+    let s = ask.with(|stage| unsafe { rg_air_reflect(stage, why.as_mut_ptr(), why.len()) });
+    from_c(&why, s)
+}
+
 #[derive(Clone)]
 pub struct Library {
-    inner: M2vLibrary,
+    inner: airlib::Library,
     /// where a capture finds this library's bytes again (nmb: the hash of a library saved with dump-libs; 0 none)
     pub tag: u64,
 }
@@ -904,7 +561,7 @@ pub struct Library {
 impl Library {
     /// The functions in table order: name and stage.
     pub fn function_list(&self) -> Vec<(String, FunctionStage)> {
-        self.inner.functions().map(|f| (f.name.to_string(), f.stage)).collect()
+        self.inner.functions().map(|(n, s)| (n.to_string(), s)).collect()
     }
     /// `newFunctionWithName:constantValues:` as a pipeline stage takes it.
     pub fn function_descriptor(&self, name: &str, constants: FunctionConstantValues) -> Result<FunctionDescriptor> {
@@ -1234,7 +891,6 @@ struct TextureInner {
     raw: *mut rg_texture,
     desc: TextureDescriptor,
     bytes_per_pixel: u32,
-    facts: TextureFacts,
     /// a texture over a buffer keeps it
     _backing: Option<Buffer>,
     /// a shadow texture (offset, bytes per row): a texture over a buffer whose rows the a6xx cannot take as a linear
@@ -1401,8 +1057,6 @@ impl PartialEq for Texture {
     }
 }
 
-type SamplerKey = (bool, bool, OpaqueBlackBorder, Option<vk::Format>);
-
 struct SamplerCso {
     dev: Rc<DeviceInner>,
     raw: *mut rg_sampler,
@@ -1417,10 +1071,9 @@ impl Drop for SamplerCso {
 struct SamplerInner {
     dev: Rc<DeviceInner>,
     desc: SamplerDescriptor,
-    states: RefCell<HashMap<SamplerKey, Rc<SamplerCso>>>,
-    /// the sampler state the AIR shaders' native layout binds (render.rs draw_native): the descriptor as Metal states
-    /// it, pixel coordinates by the hardware's unnormalized mode (metal2vulkan's shaders divide instead)
-    air: RefCell<Option<Rc<SamplerCso>>>,
+    /// its gallium states, made when first bound: pixel coordinates by the hardware's unnormalized mode; 403: [1] for the
+    /// shaders that sample with it comparing (sample_compare), which until then got one that never passes
+    air: RefCell<[Option<Rc<SamplerCso>>; 2]>,
 }
 
 /// MTLSamplerState
@@ -1432,50 +1085,33 @@ impl SamplerState {
     pub fn id(&self) -> u64 {
         Rc::as_ptr(&self.0) as *const u8 as u64
     }
-    fn air_cso(&self) -> Result<Rc<SamplerCso>> {
-        if let Some(c) = self.0.air.borrow().as_ref() {
+    fn air_cso(&self, compare: bool) -> Result<Rc<SamplerCso>> {
+        if let Some(c) = &self.0.air.borrow()[compare as usize] {
             return Ok(c.clone());
         }
-        let v = sampler_desc(&self.0.dev.m2v, &self.0.desc, false, false, OpaqueBlackBorder::Stated, None)?;
-        let raw = make_sampler(self.0.dev.raw, &v, !self.0.desc.normalized_coordinates)?;
-        let c = Rc::new(SamplerCso { dev: self.0.dev.clone(), raw });
-        *self.0.air.borrow_mut() = Some(c.clone());
-        Ok(c)
-    }
-    fn cso(&self, key: SamplerKey) -> Result<Rc<SamplerCso>> {
-        if let Some(c) = self.0.states.borrow().get(&key) {
-            return Ok(c.clone());
+        let v = tables::sampler(&self.0.desc, compare);
+        let d = rg_sampler_desc {
+            mag_filter: v.mag_filter,
+            min_filter: v.min_filter,
+            mipmap_mode: v.mipmap_mode,
+            address: v.address,
+            lod_bias: 0.0,
+            min_lod: v.min_lod,
+            max_lod: v.max_lod,
+            max_anisotropy: v.max_anisotropy,
+            compare: v.compare,
+            border_color: v.border_color,
+            reduction: 0,
+            unnormalized: v.unnormalized,
+        };
+        let raw = unsafe { rg_sampler_create(self.0.dev.raw, &d) };
+        if raw.is_null() {
+            return Err("gallium could not make the sampler state".into());
         }
-        let (compare, integer, opaque_black, format) = key;
-        let v = sampler_desc(&self.0.dev.m2v, &self.0.desc, compare, integer, opaque_black, format)?;
-        // metal2vulkan handles Metal's pixel-coordinate samplers in the shader and describes every sampler with normalized
-        // coordinates (vk::SamplerDesc); setting the hardware's unnormalized mode too divided the coordinates twice, and
-        // every pixel sampled texel (0, 0) (Core Animation's SimpleTextureFragment wallpaper scaling, WindowServer)
-        let raw = make_sampler(self.0.dev.raw, &v, false)?;
         let c = Rc::new(SamplerCso { dev: self.0.dev.clone(), raw });
-        self.0.states.borrow_mut().insert(key, c.clone());
+        self.0.air.borrow_mut()[compare as usize] = Some(c.clone());
         Ok(c)
     }
-}
-
-/// What a plan's descriptor write reads, by Metal slot.
-#[derive(Clone, Debug)]
-enum Source {
-    Buffer { slot: u32, inline: bool },
-    Texture { slot: u32, level: i32 },
-    Image { slot: u32, level: u32 },
-    Sampler { slot: u32, key: SamplerKey },
-    Combined { tex: u32, level: i32, smp: u32, key: SamplerKey },
-    /// a texture with the shader's own constexpr sampler (the device keeps the sampler state)
-    CombinedFixed { tex: u32, level: i32, smp: *mut rg_sampler },
-    /// color attachment `n` read as an input attachment (framebuffer fetch): nothing to bind, the shader reads the
-    /// attachment itself
-    Attachment,
-    /// a neutral texture (nothing bound at a slot the shader declares), with a sampler: the pipeline's own, a bound
-    /// one, or none
-    Neutral { tex: *mut rg_texture, fixed: Option<*mut rg_sampler>, smp: Option<(u32, SamplerKey)> },
-    /// the immutable table used by metal2vulkan's emulated sRGB fragment writes
-    ColorWriteTable,
 }
 
 impl Texture {
@@ -1485,7 +1121,7 @@ impl Texture {
             return Err(format!("a {}x{} YCbCr texture does not fit in its surface", desc.width, desc.height).into());
         }
         // (the kernel writes it as an image: MTLTextureUsageShaderWrite)
-        let gpu = desc.pixel_format == 70 && source.buffer.is_imported() && !source.buffer.0.dev.ycbcr_kernel(false).is_null();
+        let gpu = desc.pixel_format == 70 && source.buffer.is_imported() && source.buffer.0.dev.ycbcr_kernel(false).is_some();
         let desc = TextureDescriptor { usage: desc.usage | if gpu { 2 } else { 0 }, ..desc.clone() };
         let t = source.buffer.device().new_texture(&desc)?;
         let mut inner = Rc::try_unwrap(t.0).map_err(|_| "a fresh texture is shared")?;
@@ -1515,19 +1151,29 @@ impl Texture {
         ];
         // 374: 4x2 pixels a thread where the planes and rows begin on whole words
         let whole = [s.luma.0, s.luma.1 as u64, s.chroma.0, s.chroma.1 as u64].iter().all(|v| v % 4 == 0);
-        let words420 = !s.wide && s.half == (true, true) && whole && !dev.ycbcr_kernel(true).is_null();
+        let by_words = if !s.wide && s.half == (true, true) && whole { dev.ycbcr_kernel(true) } else { None };
+        let words420 = by_words.is_some();
+        let Some(k) = by_words.or_else(|| dev.ycbcr_kernel(false)) else { return };
         let groups = if words420 { [w.div_ceil(32), h.div_ceil(16), 1] } else { [w.div_ceil(8), h.div_ceil(8), 1] };
         let block = [8u32, 8, 1];
+        // the kernels' one device buffer, one constant buffer and one image are at slots 0, 1 (0 is the push block) and 0
+        let push = rg_air_cs_push {
+            size: [8, 8, 1, 0],
+            groups: [groups[0], groups[1], 1, 0],
+            threads: [groups[0] * 8, groups[1] * 8, 1, 0],
+            ..Default::default()
+        };
         unsafe {
             rg_bind_stages(dev.raw, RG_STAGE_CS);
             rg_dispatch_barrier(dev.raw);
-            rg_bind_compute(dev.raw, dev.ycbcr_kernel(words420));
+            rg_bind_compute(dev.raw, k.state);
             rg_set_ssbo(dev.raw, 0, s.buffer.0.raw, 0, s.buffer.length(), false);
-            rg_set_image(dev.raw, 0, self.0.raw, 0);
-            rg_set_cbuf_bytes(dev.raw, 0, params.as_ptr().cast(), 64);
+            rg_set_image_view(dev.raw, 0, self.0.raw);
+            rg_set_cbuf_bytes(dev.raw, 0, (&push as *const rg_air_cs_push).cast(), std::mem::size_of::<rg_air_cs_push>() as u32);
+            rg_set_cbuf_bytes(dev.raw, 1, params.as_ptr().cast(), 64);
             rg_dispatch(dev.raw, groups.as_ptr(), block.as_ptr());
             // nothing of it left bound: gallium would count every later dispatch as writing the picture
-            rg_set_image(dev.raw, 0, std::ptr::null_mut(), 0);
+            rg_set_image_view(dev.raw, 0, std::ptr::null_mut());
             rg_set_ssbo(dev.raw, 0, std::ptr::null_mut(), 0, 0, false);
         }
         // no encoder state is what the context holds now (compute_command_encoder)
@@ -1813,19 +1459,9 @@ impl Texture {
     }
 }
 
-/// One plan of a pipeline (for one `BindShape`): its descriptor writes as gallium bindings, and its compute states.
-struct PlanEntry {
-    plan: BindingPlan,
-    bindings: Vec<rg_binding>,
-    /// Per binding: the Metal buffer slot it reads and whether that is the slot's inline bytes.
-    sources: Vec<Source>,
-    states: RefCell<HashMap<SpecializationKey, Rc<ComputeState>>>,
-}
-
 struct ComputeState {
     dev: Rc<DeviceInner>,
     raw: *mut rg_compute,
-    block: [u32; 3],
 }
 
 impl Drop for ComputeState {
@@ -1834,12 +1470,22 @@ impl Drop for ComputeState {
     }
 }
 
-/// 391: compute pipelines made since the process started: by the AIR frontend, by metal2vulkan, and of the first those that
-/// needed metal2vulkan at a dispatch after all
-pub(crate) static KERNEL_STATS: [std::sync::atomic::AtomicU32; 3] = [const { std::sync::atomic::AtomicU32::new(0) }; 3];
+/// 391: compute pipelines made since the process started, and those refused (404)
+pub(crate) static KERNEL_STATS: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
 
-/// A kernel translated by the AIR frontend, and compiled when any threadgroup size does, before its pipeline is made: on
-/// the calling thread, without the driver lock (new: None, and a line in the log once, when it is metal2vulkan's to do).
+/// 402: 32 bits that stand for a bound buffer's address in a shader that compares it with nil or with another's (nir_air.h): never 0,
+/// `offset` counted in, so the same place bound twice is equal
+pub(crate) fn address_word(buffer: &Buffer, offset: u64) -> u32 {
+    ((buffer.0.gpu_address >> 32) as u32).wrapping_mul(0x9e37_79b0).wrapping_add(offset as u32).max(1)
+}
+
+/// The same for setBytes: a place of its own.
+pub(crate) fn address_word_bytes(index: u32) -> u32 {
+    0xb17e_0001 + (index << 8)
+}
+
+/// A kernel translated by the AIR frontend, and compiled when any threadgroup size does, before its pipeline is made: on the calling
+/// thread, without the driver lock.
 pub struct KernelReady {
     dev: *mut rg_device,
     kernel: *mut rg_air_kernel,
@@ -1857,35 +1503,29 @@ impl Drop for KernelReady {
 }
 
 impl KernelReady {
-    pub fn new(dev: usize, function: &FunctionDescriptor) -> Option<KernelReady> {
-        if !render::air_native_enabled() {
-            return None;
-        }
-        let name = function.function.info().name.to_string();
-        if function.linked != Default::default() || function.libraries != Default::default() {
-            render::own_note(&format!("kernel {name}: linked functions or dynamic libraries"));
-            return None;
-        }
-        let bc = function.function.air_bitcode().ok()?;
-        let entry = CString::new(name.as_str()).ok()?;
-        let consts = render::air_consts(function);
-        let stage = rg_air_stage_in { bc: bc.as_ptr(), size: bc.len(), entry: entry.as_ptr(), consts: consts.as_ptr(), nconsts: consts.len() as u32 };
+    /// Err: why it cannot be compiled (in the log once)
+    pub fn new(dev: usize, function: &FunctionDescriptor) -> Result<KernelReady> {
+        let name = function.function.name();
+        let refuse = |why: &str| -> Error {
+            let e = format!("kernel {name}: {why}");
+            render::refusal_note(&e);
+            e.into()
+        };
+        let ask = render::AskStage::new(function).ok_or("a function whose name holds a NUL")?;
         let mut why = [0 as std::ffi::c_char; 400];
         let dev = dev as *mut rg_device;
-        let kernel = unsafe { rg_air_kernel_create(dev, &stage, why.as_mut_ptr(), why.len()) };
+        let kernel = ask.with(|stage| unsafe { rg_air_kernel_create(dev, stage, why.as_mut_ptr(), why.len()) });
         if kernel.is_null() {
-            render::own_note(&format!("kernel {name}: {}", unsafe { CStr::from_ptr(why.as_ptr()) }.to_string_lossy()));
-            return None;
+            return Err(refuse(&unsafe { CStr::from_ptr(why.as_ptr()) }.to_string_lossy()));
         }
         let mut ready = KernelReady { dev, kernel, state: std::ptr::null_mut() };
         if !unsafe { rg_air_kernel_is_sized(kernel) } {
-            ready.state = unsafe { rg_air_kernel_state(dev, kernel, [1u32; 3].as_ptr(), 0, 0, [1u32; 4].as_ptr()) };
+            ready.state = unsafe { rg_air_kernel_state(dev, kernel, [1u32; 3].as_ptr(), std::ptr::null(), 0, [1u32; 4].as_ptr()) };
             if ready.state.is_null() {
-                render::own_note(&format!("kernel {name}: ir3 does not compile it"));
-                return None;
+                return Err(refuse("ir3 does not compile it"));
             }
         }
-        Some(ready)
+        Ok(ready)
     }
 }
 
@@ -1895,7 +1535,7 @@ struct AirKernel {
     dev: Rc<DeviceInner>,
     raw: *mut rg_air_kernel,
     info: rg_air_cs_info,
-    states: RefCell<HashMap<([u32; 3], u32, u32, [u32; 4]), Rc<ComputeState>>>,
+    states: RefCell<HashMap<([u32; 3], Vec<u32>, u32, [u32; 4]), Rc<ComputeState>>>,
 }
 
 impl Drop for AirKernel {
@@ -1912,53 +1552,35 @@ impl Drop for AirKernel {
 
 impl AirKernel {
     /// None: ir3 refuses it
-    fn state(&self, size: [u32; 3], tg_len: u32, srgb: u32, ib: [u32; 4]) -> Option<Rc<ComputeState>> {
-        let key = (if self.info.sized != 0 { size } else { [0; 3] }, tg_len, srgb, ib);
+    fn state(&self, size: [u32; 3], tg: &[u32], srgb: u32, ib: [u32; 4]) -> Option<Rc<ComputeState>> {
+        let key = (if self.info.sized != 0 { size } else { [0; 3] }, tg.to_vec(), srgb, ib);
         if let Some(s) = self.states.borrow().get(&key) {
             return Some(s.clone());
         }
         let t = crate::nmb::slow_clock();
-        let raw = unsafe { rg_air_kernel_state(self.dev.raw, self.raw, size.as_ptr(), tg_len, srgb, ib.as_ptr()) };
+        let lens: [u32; 31] = std::array::from_fn(|i| tg.get(i).copied().unwrap_or(0));
+        let raw = unsafe { rg_air_kernel_state(self.dev.raw, self.raw, size.as_ptr(), lens.as_ptr(), srgb, ib.as_ptr()) };
         if raw.is_null() {
             return None;
         }
         crate::nmb::compile_note(2, t);
-        let s = Rc::new(ComputeState { dev: self.dev.clone(), raw, block: size });
+        let s = Rc::new(ComputeState { dev: self.dev.clone(), raw });
         self.states.borrow_mut().insert(key, s.clone());
         Some(s)
     }
 }
 
-/// What metal2vulkan makes of a kernel.
-struct M2vKernel {
-    pipeline: M2vPipeline,
-    spirv: Vec<u32>,
-    entry: CString,
-    push_size: u32,
-}
-
-impl M2vKernel {
-    fn new(pipeline: M2vPipeline) -> Result<M2vKernel> {
-        let push_size = pipeline.layout.push_constants.iter().map(|r| r.offset + r.size).max().unwrap_or(0);
-        let entry = CString::new(pipeline.stage.entry_point.to_string())?;
-        Ok(M2vKernel { spirv: pipeline.stage.spirv.to_vec(), entry, push_size, pipeline })
+impl rg_air_cs_info {
+    /// where the binding for one of its Metal indices is kept (406: an argument buffer's member has a place of its own)
+    fn at(&self, kind: u8, metal: u8) -> u32 {
+        let member = flags::ARGBUF && self.members[..self.nmembers as usize].iter().any(|m| m.kind == kind && m.index == metal);
+        metal as u32 + if member { argbuf::AT } else { 0 }
     }
 }
 
 struct PipelineInner {
-    dev: Rc<DeviceInner>,
-    /// 391: the kernel without metal2vulkan, unless a dispatch of it had to go back (air_off)
-    air: Option<AirKernel>,
-    air_off: Cell<bool>,
-    m2v: std::cell::OnceCell<M2vKernel>,
-    plans: RefCell<HashMap<BindShape, Rc<PlanEntry>>>,
-    /// the kernel as created, for compiling variants of it
-    function: FunctionDescriptor,
-    /// the variant key this state was compiled under (empty: as created)
-    variant: metal2vulkan::cache::VariantKey,
-    /// variants compiled for binding shapes that asked for one, by key, and which one each shape takes
-    variants: RefCell<Vec<(metal2vulkan::cache::VariantKey, ComputePipelineState)>>,
-    variant_of: RefCell<HashMap<BindShape, Option<ComputePipelineState>>>,
+    /// Err: it was made though it cannot run (Device::new_compute_pipeline_state_ready), and why
+    kernel: std::result::Result<AirKernel, String>,
 }
 
 #[derive(Clone)]
@@ -1969,228 +1591,10 @@ impl ComputePipelineState {
     pub fn id(&self) -> u64 {
         Rc::as_ptr(&self.0) as u64
     }
-    /// metal2vulkan's part, compiled now if the pipeline was made without it
-    fn m2v(&self) -> Result<&M2vKernel> {
-        if self.0.m2v.get().is_none() {
-            KERNEL_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let descriptor = ComputePipelineDescriptor::new(StageSource::Function(self.0.function.clone()));
-            let _ = self.0.m2v.set(M2vKernel::new(m2v_cache::compute(&self.0.dev.m2v, &descriptor)?)?);
-        }
-        Ok(self.0.m2v.get().unwrap())
+    /// 406: what its kernel reads through argument buffers
+    pub fn members(&self) -> &[rg_air_member] {
+        self.0.kernel.as_ref().map_or(&[], |k| &k.info.members[..if flags::ARGBUF { k.info.nmembers as usize } else { 0 }])
     }
-    fn plan_for(&self, shape: &BindShape) -> Result<Rc<PlanEntry>> {
-        if let Some(p) = self.0.plans.borrow().get(shape) {
-            return Ok(p.clone());
-        }
-        let plan = self.m2v()?.pipeline.plan(&self.0.dev.m2v, shape)?;
-        if !plan.variant.is_empty() && plan.variant != self.0.variant {
-            return Err("this binding shape needs another pipeline variant than the one compiled".into());
-        }
-        let (dev, sets) = (&self.0.dev, &self.m2v()?.pipeline.layout.sets);
-        let (bindings, staged) =
-            plan_bindings(&plan, &|set, binding| layout_fixed_sampler(dev, sets, set, binding), &|n| neutral_texture(dev, n))?;
-        let sources = staged.into_iter().map(|(_, src)| src).collect();
-        let entry = Rc::new(PlanEntry { plan, bindings, sources, states: RefCell::new(HashMap::new()) });
-        self.0.plans.borrow_mut().insert(shape.clone(), entry.clone());
-        Ok(entry)
-    }
-
-    /// The variant of this pipeline a binding shape needs (a pixel-coordinate or cubic sampler, an sRGB view, a
-    /// storage image format, ...), compiled on first need as metal2vulkan describes: the kernel compiled under the
-    /// key's lowering inputs and linked as a compiled stage. None when the pipeline as created serves the shape.
-    /// Refused before, and the command buffer with it: every Core Image kernel of iconservicesagent (missing icons in
-    /// System Settings, 2026-12-12).
-    fn variant_for(&self, shape: &BindShape) -> Result<Option<ComputePipelineState>> {
-        if let Some(v) = self.0.variant_of.borrow().get(shape) {
-            return Ok(v.clone());
-        }
-        let plan = self.m2v()?.pipeline.plan(&self.0.dev.m2v, shape)?;
-        let out = if plan.variant.is_empty() || plan.variant == self.0.variant {
-            None
-        } else {
-            let found = self.0.variants.borrow().iter().find(|(k, _)| *k == plan.variant).map(|(_, p)| p.clone());
-            Some(match found {
-                Some(p) => p,
-                None => {
-                    let t = crate::nmb::slow_clock();
-                    let m2v = &self.0.dev.m2v;
-                    let inputs = plan.variant.lowering_inputs(Stage::Kernel);
-                    let compiled = m2v.compile_function(&self.0.function, &inputs, &Budget::standard())?;
-                    let descriptor = ComputePipelineDescriptor::new(StageSource::Compiled(compiled));
-                    let pipeline = m2v.compile_compute_pipeline(&descriptor, &Budget::standard())?;
-                    let p = Device(self.0.dev.clone()).compute_state(pipeline, self.0.function.clone(), plan.variant.clone())?;
-                    crate::nmb::compile_note(2, t);
-                    crate::nmb::slow_note(&format!(
-                        "compute pipeline variant compiled in {:.0} ms: {:?}",
-                        crate::nmb::ms_since(t),
-                        plan.variant
-                    ));
-                    self.0.variants.borrow_mut().push((plan.variant.clone(), p.clone()));
-                    p
-                }
-            })
-        };
-        self.0.variant_of.borrow_mut().insert(shape.clone(), out.clone());
-        Ok(out)
-    }
-
-    fn state_for(&self, entry: &PlanEntry, spec: &SpecializationKey) -> Result<Rc<ComputeState>> {
-        if let Some(s) = entry.states.borrow().get(spec) {
-            return Ok(s.clone());
-        }
-        let mut values = Vec::new();
-        for e in &spec.entries {
-            let bytes = &spec.data[e.offset as usize..(e.offset + e.size) as usize];
-            let mut v = [0u8; 8];
-            v[..bytes.len().min(8)].copy_from_slice(&bytes[..bytes.len().min(8)]);
-            values.push(rg_spec { id: e.constant_id, size: e.size, value: u64::from_le_bytes(v) });
-        }
-        let dev = &self.0.dev;
-        let m2v = self.m2v()?;
-        let raw = unsafe {
-            rg_compute_create(
-                dev.raw,
-                m2v.spirv.as_ptr(),
-                m2v.spirv.len() as u32,
-                m2v.entry.as_ptr(),
-                values.as_ptr(),
-                values.len() as u32,
-                entry.bindings.as_ptr(),
-                entry.bindings.len() as u32,
-            )
-        };
-        if raw.is_null() {
-            return Err("gallium could not compile the kernel (spirv_to_nir / ir3)".into());
-        }
-        let mut block = [0u32; 3];
-        unsafe { rg_compute_block(raw, block.as_mut_ptr()) };
-        let state = Rc::new(ComputeState { dev: dev.clone(), raw, block });
-        entry.states.borrow_mut().insert(spec.clone(), state.clone());
-        Ok(state)
-    }
-}
-
-/// A plan's descriptor writes as gallium bindings, and what each one reads (by Metal stage and slot).
-fn plan_bindings(
-    plan: &BindingPlan,
-    fixed: &dyn Fn(u32, u32) -> Result<Option<*mut rg_sampler>>,
-    neutral: &dyn Fn(&metal2vulkan::bind::NeutralResource) -> Result<*mut rg_texture>,
-) -> Result<(Vec<rg_binding>, Vec<(Stage, Source)>)> {
-    let (mut bindings, mut sources) = (Vec::new(), Vec::new());
-        // gallium slots: SSBOs, constant buffers (0 is the push constants), sampler views and sampler states (one
-        // numbering, so a combined image sampler takes the same index in both), shader images
-        let (mut ssbo, mut cbuf, mut tex, mut img) = (0u32, 1u32, 0u32, 0u32);
-        let next = |n: &mut u32| {
-            *n += 1;
-            *n - 1
-        };
-        let level_of = |l: Option<u32>| l.map(|l| l as i32).unwrap_or(-1);
-        for w in &plan.descriptors {
-            let not_yet = || -> Error { format!("set {} binding {}: {:?} (not handled yet)", w.set, w.binding, w.source).into() };
-            let stage = match &w.source {
-                WriteSource::Buffer { slot, .. }
-                | WriteSource::InlineBytes { slot, .. }
-                | WriteSource::Texture { slot, .. }
-                | WriteSource::Sampler { slot, .. } => slot.stage,
-                WriteSource::CombinedImageSampler { image: ImageSource::Texture { slot, .. }, .. } => slot.stage,
-                WriteSource::Attachment { .. }
-                | WriteSource::Neutral(_)
-                | WriteSource::ColorWriteTable
-                | WriteSource::CombinedImageSampler { image: ImageSource::Neutral(_), .. } => Stage::Fragment,
-                _ => return Err(not_yet()),
-            };
-            let (kind, uniform, index, source) = match &w.source {
-                WriteSource::Buffer { slot, .. } | WriteSource::InlineBytes { slot, .. } if slot.class == SlotClass::Buffer => {
-                    let inline = matches!(w.source, WriteSource::InlineBytes { .. });
-                    let uniform = w.ty == vk::DescriptorType::UNIFORM_BUFFER;
-                    let index = if uniform { next(&mut cbuf) } else { next(&mut ssbo) };
-                    (RG_BIND_BUFFER, uniform, index, Source::Buffer { slot: slot.index, inline })
-                }
-                WriteSource::Texture { slot, view, .. } if w.ty == vk::DescriptorType::STORAGE_IMAGE => {
-                    (RG_BIND_IMAGE, false, next(&mut img), Source::Image { slot: slot.index, level: view.level.unwrap_or(0) })
-                }
-                WriteSource::Texture { slot, view, .. } if w.ty == vk::DescriptorType::SAMPLED_IMAGE => {
-                    (RG_BIND_TEXTURE, false, next(&mut tex), Source::Texture { slot: slot.index, level: level_of(view.level) })
-                }
-                WriteSource::Sampler { slot, compare, integer, opaque_black, .. } => (
-                    RG_BIND_SAMPLER,
-                    false,
-                    next(&mut tex),
-                    Source::Sampler { slot: slot.index, key: (*compare, *integer, *opaque_black, None) },
-                ),
-                WriteSource::CombinedImageSampler {
-                    image: ImageSource::Texture { slot: ts, view, .. },
-                    sampler: SamplerSource::Slot { slot: ss, compare, integer, opaque_black, .. },
-                    ..
-                } => (
-                    RG_BIND_COMBINED,
-                    false,
-                    next(&mut tex),
-                    Source::Combined {
-                        tex: ts.index,
-                        level: level_of(view.level),
-                        smp: ss.index,
-                        key: (*compare, *integer, *opaque_black, Some(view.format)),
-                    },
-                ),
-                WriteSource::CombinedImageSampler {
-                    image: ImageSource::Texture { slot: ts, view, .. },
-                    sampler: SamplerSource::Immutable,
-                    ..
-                } => (
-                    RG_BIND_COMBINED,
-                    false,
-                    next(&mut tex),
-                    Source::CombinedFixed {
-                        tex: ts.index,
-                        level: level_of(view.level),
-                        smp: fixed(w.set, w.binding)?.ok_or_else(|| format!("set {} binding {}: no immutable sampler in the layout", w.set, w.binding))?,
-                    },
-                ),
-                WriteSource::Attachment { color_index } => (RG_BIND_ATTACHMENT, false, *color_index, Source::Attachment),
-                WriteSource::ColorWriteTable => {
-                    let uniform = match w.ty {
-                        vk::DescriptorType::UNIFORM_BUFFER => true,
-                        vk::DescriptorType::STORAGE_BUFFER => false,
-                        _ => {
-                            return Err(format!(
-                                "set {} binding {}: color-write table has descriptor type {:?}",
-                                w.set, w.binding, w.ty
-                            )
-                            .into())
-                        }
-                    };
-                    let index = if uniform { next(&mut cbuf) } else { next(&mut ssbo) };
-                    (RG_BIND_BUFFER, uniform, index, Source::ColorWriteTable)
-                }
-                WriteSource::Neutral(n) if w.ty == vk::DescriptorType::SAMPLED_IMAGE => {
-                    (RG_BIND_TEXTURE, false, next(&mut tex), Source::Neutral { tex: neutral(n)?, fixed: None, smp: None })
-                }
-                WriteSource::CombinedImageSampler { image: ImageSource::Neutral(n), sampler: SamplerSource::Immutable, .. } => {
-                    let smp = fixed(w.set, w.binding)?
-                        .ok_or_else(|| format!("set {} binding {}: no immutable sampler in the layout", w.set, w.binding))?;
-                    (RG_BIND_COMBINED, false, next(&mut tex), Source::Neutral { tex: neutral(n)?, fixed: Some(smp), smp: None })
-                }
-                WriteSource::CombinedImageSampler {
-                    image: ImageSource::Neutral(n),
-                    sampler: SamplerSource::Slot { slot: ss, compare, integer, opaque_black, .. },
-                    ..
-                } => (
-                    RG_BIND_COMBINED,
-                    false,
-                    next(&mut tex),
-                    Source::Neutral {
-                        tex: neutral(n)?,
-                        fixed: None,
-                        smp: Some((ss.index, (*compare, *integer, *opaque_black, None))),
-                    },
-                ),
-                _ => return Err(not_yet()),
-            };
-            bindings.push(rg_binding { set: w.set, binding: w.binding, index, uniform, kind });
-            sources.push((stage, source));
-        }
-        Ok((bindings, sources))
 }
 
 /// A queue keeps its last encoder's tracked state: the next encoder starts from it, so a command buffer that binds
@@ -2254,7 +1658,7 @@ impl CommandBuffer {
         let fresh = !s.bound.is_empty()
             || !s.textures.is_empty()
             || !s.samplers.is_empty()
-            || !s.table.threadgroup_lengths.is_empty()
+            || !s.threadgroup_lengths.is_empty()
             || s.pso.is_some();
         ComputeCommandEncoder { cb: self, s, fresh, set_slots: 0, set_tg: 0, set_tex: 0, set_smp: 0, set_pso: false }
     }
@@ -2349,34 +1753,16 @@ enum AppliedCbuf {
     Bytes(Vec<u8>),
 }
 
-/// The last dispatch's instantiation, reused while `gen`, the plan and the grid are the same.
-struct LastDispatch {
-    gen: u64,
-    plan: *const PlanEntry,
-    dispatch: ([u32; 3], [u32; 3]),
-    commands: DispatchCommands,
-    /// per region: its compute state and its push-constant block
-    regions: Vec<(Rc<ComputeState>, Vec<u8>)>,
-    /// per plan binding: the range it binds
-    ranges: Vec<(u64, u64)>,
-}
-
-/// What an encoder tracks: Metal's bindings, the plan and instantiation memo, and what gallium holds.
+/// What an encoder tracks: Metal's bindings and what gallium holds.
 struct EncState {
     id: u64,
     pso: Option<ComputePipelineState>,
-    table: StageTable,
+    threadgroup_lengths: BTreeMap<u32, u32>,
     bound: BTreeMap<u32, Bound>,
     textures: BTreeMap<u32, Texture>,
     samplers: BTreeMap<u32, SamplerState>,
     /// setImageblockWidth:height: of this encoder, 0 0 when it did not (392)
     imageblock: (u32, u32),
-    /// bumped by every bind that can change the plan or the instantiation (not by new setBytes contents)
-    gen: u64,
-    shape: Option<(u64, BindShape)>,
-    /// the plan for (bind generation, the bound state): the plan and the state (or its variant) it is for
-    plan: Option<(u64, *const PipelineInner, Rc<PlanEntry>, ComputePipelineState)>,
-    last: Option<LastDispatch>,
     /// held, so a bound compute state outlives its pipeline while gallium has it bound
     applied_state: Option<Rc<ComputeState>>,
     applied_ssbo: Vec<Option<(Buffer, u64, u64)>>,
@@ -2392,15 +1778,11 @@ impl EncState {
         EncState {
             id,
             pso: None,
-            table: StageTable::default(),
+            threadgroup_lengths: BTreeMap::new(),
             bound: BTreeMap::new(),
             textures: BTreeMap::new(),
             samplers: BTreeMap::new(),
             imageblock: (0, 0),
-            gen: 1,
-            shape: None,
-            plan: None,
-            last: None,
             applied_state: None,
             applied_ssbo: Vec::new(),
             applied_cbuf: Vec::new(),
@@ -2447,7 +1829,6 @@ impl ComputeCommandEncoder<'_> {
             return;
         }
         self.s.pso = Some(pso.clone());
-        self.s.gen += 1;
     }
 
     pub fn set_buffer(&mut self, buffer: &Buffer, offset: u64, index: u32) {
@@ -2458,18 +1839,7 @@ impl ComputeCommandEncoder<'_> {
                 return;
             }
         }
-        s.table.buffers.insert(
-            index,
-            BoundBuffer::Buffer {
-                length: buffer.0.length,
-                offset,
-                gpu_address: buffer.0.gpu_address,
-                device_address: None,
-                attribute_stride: None,
-            },
-        );
         s.bound.insert(index, Bound::Buffer(buffer.clone(), offset));
-        s.gen += 1;
     }
 
     pub fn set_bytes(&mut self, bytes: &[u8], index: u32) {
@@ -2477,14 +1847,11 @@ impl ComputeCommandEncoder<'_> {
         let s = &mut self.s;
         if let Some(Bound::Bytes(old)) = s.bound.get_mut(&index) {
             if old.len() == bytes.len() {
-                // same length: the plan and the instantiation stand; only the uploaded bytes change
                 old.copy_from_slice(bytes);
                 return;
             }
         }
-        s.table.buffers.insert(index, BoundBuffer::Bytes { len: bytes.len() as u32, attribute_stride: None });
         s.bound.insert(index, Bound::Bytes(bytes.to_vec()));
-        s.gen += 1;
     }
 
     /// `setTexture:atIndex:`
@@ -2494,9 +1861,7 @@ impl ComputeCommandEncoder<'_> {
         if s.textures.get(&index) == Some(texture) {
             return;
         }
-        s.table.textures.insert(index, BoundTexture::Texture { facts: texture.0.facts, resource_id: None });
         s.textures.insert(index, texture.clone());
-        s.gen += 1;
     }
 
     /// `setSamplerState:atIndex:`
@@ -2506,18 +1871,12 @@ impl ComputeCommandEncoder<'_> {
         if s.samplers.get(&index).is_some_and(|x| Rc::ptr_eq(&x.0, &sampler.0)) {
             return;
         }
-        s.table.samplers.insert(index, BoundSampler::new(sampler.0.desc));
         s.samplers.insert(index, sampler.clone());
-        s.gen += 1;
     }
 
     pub fn set_threadgroup_memory_length(&mut self, length: u32, index: u32) {
         self.set_tg |= 1u64 << (index & 63);
-        let s = &mut self.s;
-        if s.table.threadgroup_lengths.get(&index) != Some(&length) {
-            s.table.threadgroup_lengths.insert(index, length);
-            s.gen += 1;
-        }
+        self.s.threadgroup_lengths.insert(index, length);
     }
 
     pub fn set_imageblock_size(&mut self, width: u32, height: u32) {
@@ -2528,31 +1887,12 @@ impl ComputeCommandEncoder<'_> {
     fn prune(&mut self) {
         self.fresh = false;
         let s = &mut self.s;
-        let (slots, tg) = (self.set_slots, self.set_tg);
-        let stale: Vec<u32> = s.bound.keys().copied().filter(|i| slots & (1u64 << (i & 63)) == 0).collect();
-        for i in stale {
-            s.bound.remove(&i);
-            s.table.buffers.remove(&i);
-            s.gen += 1;
-        }
-        let stale: Vec<u32> = s.table.threadgroup_lengths.keys().copied().filter(|i| tg & (1u64 << (i & 63)) == 0).collect();
-        for i in stale {
-            s.table.threadgroup_lengths.remove(&i);
-            s.gen += 1;
-        }
-        let (tm, sm) = (self.set_tex, self.set_smp);
-        let stale: Vec<u32> = s.textures.keys().copied().filter(|i| tm & (1u64 << (i & 63)) == 0).collect();
-        for i in stale {
-            s.textures.remove(&i);
-            s.table.textures.remove(&i);
-            s.gen += 1;
-        }
-        let stale: Vec<u32> = s.samplers.keys().copied().filter(|i| sm & (1u64 << (i & 63)) == 0).collect();
-        for i in stale {
-            s.samplers.remove(&i);
-            s.table.samplers.remove(&i);
-            s.gen += 1;
-        }
+        // (indices are below 64 here: Metal has 31 buffers, 128 textures of which no kernel here takes one past 63)
+        let set = |mask: u64, i: &u32| mask & (1u64 << (i & 63)) != 0;
+        s.bound.retain(|i, _| set(self.set_slots, i));
+        s.threadgroup_lengths.retain(|i, _| set(self.set_tg, i));
+        s.textures.retain(|i, _| set(self.set_tex, i));
+        s.samplers.retain(|i, _| set(self.set_smp, i));
         if !self.set_pso {
             s.pso = None;
         }
@@ -2560,6 +1900,17 @@ impl ComputeCommandEncoder<'_> {
 
     pub fn dispatch_threads(&mut self, threads: [u32; 3], threads_per_group: [u32; 3]) {
         self.run(threads, threads_per_group, true);
+    }
+
+    /// `dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:` (408)
+    pub fn dispatch_threadgroups_indirect(&mut self, args: &Buffer, offset: u64, threads_per_group: [u32; 3]) {
+        if self.fresh {
+            self.prune();
+        }
+        let dev = self.cb.dev.0.raw;
+        if let Err(e) = self.s.dispatch(dev, [1; 3], threads_per_group, false, Some((args, offset))) {
+            self.fail(e);
+        }
     }
 
     pub fn dispatch_threadgroups(&mut self, groups: [u32; 3], threads_per_group: [u32; 3]) {
@@ -2571,7 +1922,7 @@ impl ComputeCommandEncoder<'_> {
             self.prune();
         }
         let dev = self.cb.dev.0.raw;
-        if let Err(e) = self.s.dispatch(dev, grid, tpg, threads) {
+        if let Err(e) = self.s.dispatch(dev, grid, tpg, threads, None) {
             self.fail(e);
         }
     }
@@ -2586,107 +1937,6 @@ impl ComputeCommandEncoder<'_> {
         }
     }
 
-}
-
-/// A texture, image or sampler binding: sent to gallium when it differs from what gallium holds.
-#[allow(clippy::too_many_arguments)]
-fn apply_texture_binding(
-    dev: *mut rg_device,
-    b: &rg_binding,
-    source: &Source,
-    textures: &BTreeMap<u32, Texture>,
-    samplers: &BTreeMap<u32, SamplerState>,
-    applied_tex: &mut Vec<Option<(Texture, i32)>>,
-    applied_img: &mut Vec<Option<(Texture, u32)>>,
-    applied_smp: &mut Vec<Option<Rc<SamplerCso>>>,
-) -> Result<()> {
-        let idx = b.index as usize;
-        let texture = |slot: u32| -> Result<Texture> {
-            match textures.get(&slot) {
-                Some(t) => Ok(t.clone()),
-                None => Err(format!("the kernel reads texture slot {slot}, which is unbound").into()),
-            }
-        };
-        let sampler = |slot: u32| -> Result<SamplerState> {
-            match samplers.get(&slot) {
-                Some(t) => Ok(t.clone()),
-                None => Err(format!("the kernel uses sampler slot {slot}, which is unbound").into()),
-            }
-        };
-        let (view, smp) = match source {
-            Source::Texture { slot, level } => (Some((texture(*slot)?, *level)), None),
-            Source::Combined { tex, level, smp, key } => (Some((texture(*tex)?, *level)), Some(sampler(*smp)?.cso(*key)?)),
-            Source::CombinedFixed { tex, level, smp } => {
-                let t = texture(*tex)?;
-                if applied_tex.len() <= idx {
-                    applied_tex.resize(idx + 1, None);
-                }
-                if applied_tex[idx].as_ref() != Some(&(t.clone(), *level)) {
-                    unsafe { rg_set_texture(dev, b.index, t.0.raw, *level) };
-                    applied_tex[idx] = Some((t, *level));
-                }
-                // the device's own sampler state, never dropped while the device lives: set each time it is not the
-                // last one this slot was given
-                if applied_smp.len() <= idx {
-                    applied_smp.resize(idx + 1, None);
-                }
-                applied_smp[idx] = None;
-                unsafe { rg_set_sampler(dev, b.index, *smp) };
-                return Ok(());
-            }
-            Source::Sampler { slot, key } => (None, Some(sampler(*slot)?.cso(*key)?)),
-            Source::Image { slot, level } => {
-                let t = texture(*slot)?;
-                if applied_img.len() <= idx {
-                    applied_img.resize(idx + 1, None);
-                }
-                if applied_img[idx].as_ref() != Some(&(t.clone(), *level)) {
-                    unsafe { rg_set_image(dev, b.index, t.0.raw, *level) };
-                    applied_img[idx] = Some((t, *level));
-                }
-                return Ok(());
-            }
-            Source::Attachment => return Err("a kernel reads an input attachment".into()),
-            Source::Neutral { tex, fixed, smp } => {
-                unsafe { rg_set_texture(dev, b.index, *tex, -1) };
-                if let Some(s) = fixed {
-                    unsafe { rg_set_sampler(dev, b.index, *s) };
-                } else if let Some((slot, key)) = smp {
-                    let c = sampler(*slot)?.cso(*key)?;
-                    unsafe { rg_set_sampler(dev, b.index, c.raw) };
-                }
-                if applied_tex.len() <= idx {
-                    applied_tex.resize(idx + 1, None);
-                }
-                applied_tex[idx] = None;
-                if applied_smp.len() <= idx {
-                    applied_smp.resize(idx + 1, None);
-                }
-                applied_smp[idx] = None;
-                return Ok(());
-            }
-            Source::Buffer { .. } => unreachable!(),
-            Source::ColorWriteTable => return Err("the color-write table is only valid in render bindings".into()),
-        };
-        if let Some((t, level)) = view {
-            if applied_tex.len() <= idx {
-                applied_tex.resize(idx + 1, None);
-            }
-            if applied_tex[idx].as_ref() != Some(&(t.clone(), level)) {
-                unsafe { rg_set_texture(dev, b.index, t.0.raw, level) };
-                applied_tex[idx] = Some((t, level));
-            }
-        }
-        if let Some(c) = smp {
-            if applied_smp.len() <= idx {
-                applied_smp.resize(idx + 1, None);
-            }
-            if !applied_smp[idx].as_ref().is_some_and(|a| Rc::ptr_eq(a, &c)) {
-                unsafe { rg_set_sampler(dev, b.index, c.raw) };
-                applied_smp[idx] = Some(c);
-            }
-        }
-        Ok(())
 }
 
 /// The parts of a grid of `threads` cut into groups of `tpg`: (first group, groups, size of each group). Metal lets the grid
@@ -2715,23 +1965,32 @@ fn grid_parts(threads: [u32; 3], tpg: [u32; 3]) -> Vec<([u32; 3], [u32; 3], [u32
 }
 
 impl EncState {
-    /// A dispatch of a kernel from the AIR frontend (391): what it reads goes to its slots from the encoder's own tables.
-    /// false: ir3 cannot compile it for this size (metal2vulkan's then).
-    fn dispatch_air(&mut self, dev: *mut rg_device, grid: [u32; 3], tpg: [u32; 3], threads: bool, k: &AirKernel) -> Result<bool> {
+    /// A dispatch (391): what the kernel reads goes to its slots from the encoder's own tables.
+    /// `indirect` (408): the grid is three words of this buffer, read by the GPU; `grid` is not looked at then.
+    fn dispatch(&mut self, dev: *mut rg_device, grid: [u32; 3], tpg: [u32; 3], threads: bool, indirect: Option<(&Buffer, u64)>) -> Result<()> {
+        let pso = self.pso.clone().ok_or("dispatch without a compute pipeline state")?;
+        let k = pso.0.kernel.as_ref().map_err(|why| why.as_str())?;
         let tpg = tpg.map(|v| v.max(1));
         if tpg.iter().map(|v| *v as u64).product::<u64>() > 1024 {
             return Err(format!("a threadgroup of {tpg:?} threads (1024 is the most)").into());
         }
         if grid.contains(&0) {
-            return Ok(true); // Metal's answer to an empty grid: nothing
+            return Ok(()); // Metal's answer to an empty grid: nothing
         }
-        let total = if threads { grid } else { [0, 1, 2].map(|i| grid[i].saturating_mul(tpg[i])) };
+        if let Some((b, off)) = indirect {
+            if off % 4 != 0 || off + 12 > b.length() {
+                return Err(format!("an indirect dispatch's arguments at {off} of a {}-byte buffer", b.length()).into());
+            }
+        }
+        let total = if indirect.is_some() { tpg } else if threads { grid } else { [0, 1, 2].map(|i| grid[i].saturating_mul(tpg[i])) };
         let i = &k.info;
-        let tg_len = if i.tg_arg != 0 { (self.table.threadgroup_lengths.get(&(i.tg_arg - 1)).copied().unwrap_or(0) + 15) & !15 } else { 0 };
+        let tg: Vec<u32> = (0..32 - i.tg_args.leading_zeros())
+            .map(|n| if i.tg_args >> n & 1 != 0 { (self.threadgroup_lengths.get(&n).copied().unwrap_or(0) + 15) & !15 } else { 0 })
+            .collect();
         let images = &i.img[..i.nimg as usize];
         let mut srgb = 0u32;
         for (slot, metal) in images.iter().enumerate() {
-            if self.textures.get(&(*metal as u32)).is_some_and(|t| unsafe { rg_texture_is_srgb(t.0.raw) }) {
+            if self.textures.get(&i.at(1, *metal)).is_some_and(|t| unsafe { rg_texture_is_srgb(t.0.raw) }) {
                 srgb |= 1 << slot;
             }
         }
@@ -2744,12 +2003,20 @@ impl EncState {
                 (_, (0, _) | (_, 0)) => [tpg[0], tpg[1], size[0], size[1]],
                 (_, (w, h)) => [w, h, (w * size[0]).div_ceil(tpg[0]), (h * size[1]).div_ceil(tpg[1])],
             };
-            match k.state(size, tg_len, srgb, ib) {
-                Some(s) => parts.push((base, groups, size, s)),
-                None => return Ok(false),
-            }
+            let state = k.state(size, &tg, srgb, ib).ok_or_else(|| format!("ir3 does not compile the kernel for threadgroups of {size:?}"))?;
+            parts.push((base, groups, size, state));
         }
         let mut push = rg_air_cs_push::default();
+        if i.addresses != 0 {
+            for (index, b) in &self.bound {
+                if let Some(word) = push.address.get_mut(*index as usize) {
+                    *word = match b {
+                        Bound::Buffer(buf, off) => address_word(buf, *off),
+                        Bound::Bytes(_) => address_word_bytes(*index),
+                    };
+                }
+            }
+        }
         for uniform in [true, false] {
             let list = if uniform { &i.cb[..i.ncb as usize] } else { &i.sb[..i.nsb as usize] };
             for (slot, metal) in list.iter().enumerate() {
@@ -2761,7 +2028,7 @@ impl EncState {
                 if !uniform && self.applied_ssbo.len() <= idx {
                     self.applied_ssbo.resize(idx + 1, None);
                 }
-                match self.bound.get(&(*metal as u32)) {
+                match self.bound.get(&i.at(0, *metal)) {
                     Some(Bound::Buffer(buf, off)) => {
                         let aligned = off & !63u64;
                         let rest = (off - aligned) as u32;
@@ -2807,10 +2074,10 @@ impl EncState {
             if self.applied_tex.len() <= idx {
                 self.applied_tex.resize(idx + 1, None);
             }
-            let want = self.textures.get(&(*metal as u32)).map(|t| (t.clone(), -1));
+            let want = self.textures.get(&i.at(1, *metal)).map(|t| (t.clone(), if i.faces >> idx & 1 != 0 { -2 } else { -1 }));
             if want.is_none() || self.applied_tex[idx] != want {
                 let raw = want.as_ref().map_or(std::ptr::null_mut(), |t| t.0 .0.raw);
-                unsafe { rg_set_texture(dev, idx as u32, raw, -1) };
+                unsafe { rg_set_texture(dev, idx as u32, raw, want.as_ref().map_or(-1, |t| t.1)) };
                 self.applied_tex[idx] = want;
             }
         }
@@ -2821,8 +2088,8 @@ impl EncState {
             if *metal == 0xff {
                 self.applied_smp[idx] = None;
                 unsafe { rg_set_sampler(dev, idx as u32, i.fixed[idx]) };
-            } else if let Some(s) = self.samplers.get(&(*metal as u32)) {
-                let c = s.air_cso()?;
+            } else if let Some(s) = self.samplers.get(&i.at(2, *metal)) {
+                let c = s.air_cso(i.smp_compare & (1 << idx) != 0)?;
                 if !self.applied_smp[idx].as_ref().is_some_and(|a| Rc::ptr_eq(a, &c)) {
                     unsafe { rg_set_sampler(dev, idx as u32, c.raw) };
                     self.applied_smp[idx] = Some(c);
@@ -2833,8 +2100,7 @@ impl EncState {
             if self.applied_img.len() <= idx {
                 self.applied_img.resize(idx + 1, None);
             }
-            // u32::MAX: bound as the view it is, which metal2vulkan's path (level 0 of the resource) does not do
-            let want = self.textures.get(&(*metal as u32)).map(|t| (t.clone(), u32::MAX));
+            let want = self.textures.get(&i.at(1, *metal)).map(|t| (t.clone(), u32::MAX));
             if want.is_none() || self.applied_img[idx] != want {
                 let raw = want.as_ref().map_or(std::ptr::null_mut(), |t| t.0 .0.raw);
                 unsafe { rg_set_image_view(dev, idx as u32, raw) };
@@ -2846,6 +2112,31 @@ impl EncState {
             push.size[a] = tpg[a];
             push.groups[a] = total[a].div_ceil(tpg[a]);
             push.threads[a] = total[a];
+        }
+        if let Some((b, off)) = indirect {
+            let (.., size, state) = &parts[0];
+            push.threads[3] = 1;
+            let bytes = unsafe { std::slice::from_raw_parts((&push as *const rg_air_cs_push).cast::<u8>(), std::mem::size_of::<rg_air_cs_push>()) };
+            if i.grid != 0 {
+                // the kernel reads the grid's size: the push block in a buffer, where the GPU puts the three words before it is read
+                let block = Device(b.0.dev.clone()).new_buffer(bytes.len() as u64)?;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), block.contents(), bytes.len());
+                    rg_copy_buffer(dev, b.0.raw, off, block.0.raw, std::mem::offset_of!(rg_air_cs_push, groups) as u64, 12);
+                    rg_set_cbuf(dev, 0, block.0.raw, 0, bytes.len() as u64);
+                }
+                self.push.clear();
+            } else if self.push != bytes {
+                unsafe { rg_set_cbuf_bytes(dev, 0, bytes.as_ptr().cast(), bytes.len() as u32) };
+                self.push.clear();
+                self.push.extend_from_slice(bytes);
+            }
+            unsafe {
+                rg_bind_compute(dev, state.raw);
+                rg_dispatch_indirect(dev, b.0.raw, off, size.as_ptr());
+            }
+            self.applied_state = Some(state.clone());
+            return Ok(());
         }
         for (base, groups, size, state) in &parts {
             if !self.applied_state.as_ref().is_some_and(|a| Rc::ptr_eq(a, state)) {
@@ -2860,176 +2151,6 @@ impl EncState {
                 self.push.extend_from_slice(bytes);
             }
             unsafe { rg_dispatch(dev, groups.as_ptr(), size.as_ptr()) };
-        }
-        Ok(true)
-    }
-
-    fn state(&self) -> BindState {
-        let mut state = BindState::default();
-        state.stages.insert(Stage::Kernel, self.table.clone());
-        state
-    }
-
-    fn dispatch(&mut self, dev: *mut rg_device, grid: [u32; 3], tpg: [u32; 3], threads: bool) -> Result<()> {
-        let pso = self.pso.clone().ok_or("dispatch without a compute pipeline state")?;
-        if let Some(k) = pso.0.air.as_ref().filter(|_| !pso.0.air_off.get()) {
-            if self.dispatch_air(dev, grid, tpg, threads, k)? {
-                return Ok(());
-            }
-            pso.0.air_off.set(true);
-        }
-
-        // the plan: memoized per shape, the shape recomputed only after a bind
-        let cached = match &self.plan {
-            Some((g, p, e, v)) if *g == self.gen && std::ptr::eq(*p, Rc::as_ptr(&pso.0)) => Some((e.clone(), v.clone())),
-            _ => None,
-        };
-        let (plan, pso) = match cached {
-            Some(c) => c,
-            None => {
-                if self.shape.as_ref().map(|s| s.0) != Some(self.gen) {
-                    let shape = self.state().shape();
-                    self.shape = Some((self.gen, shape));
-                }
-                let shape = &self.shape.as_ref().unwrap().1;
-                let base = Rc::as_ptr(&pso.0);
-                let pso = match pso.variant_for(shape)? {
-                    Some(v) => v,
-                    None => pso,
-                };
-                let entry = pso.plan_for(shape)?;
-                self.plan = Some((self.gen, base, entry.clone(), pso.clone()));
-                (entry, pso)
-            }
-        };
-
-        // the instantiation: reused while nothing it reads changed
-        let key = (grid, tpg);
-        let reuse = self.last.as_ref().is_some_and(|l| {
-            l.gen == self.gen && std::ptr::eq(l.plan, Rc::as_ptr(&plan)) && l.dispatch == key
-        });
-        if !reuse {
-            let dispatch = if threads {
-                Dispatch::Threads { threads: grid, threads_per_group: tpg }
-            } else {
-                Dispatch::Threadgroups { groups: grid, threads_per_group: tpg }
-            };
-            let commands = plan.plan.instantiate_dispatch(&self.state(), &dispatch)?;
-            if !commands.push_holes.is_empty() || commands.root_table.is_some() || !commands.descriptor_bytes.is_empty() {
-                return Err("the dispatch needs device addresses, a root table or argument tables (not handled yet)".into());
-            }
-            let mut regions = Vec::new();
-            for r in &commands.regions {
-                if r.indirect.is_some() {
-                    return Err("indirect dispatch (not handled yet)".into());
-                }
-                let state = pso.state_for(&plan, &r.specialization)?;
-                let mut push = vec![0u8; pso.m2v()?.push_size as usize];
-                for p in &r.push_constants {
-                    let end = (p.offset as usize + p.bytes.len()).min(push.len());
-                    push[p.offset as usize..end].copy_from_slice(&p.bytes[..end - p.offset as usize]);
-                }
-                regions.push((state, push));
-            }
-            let mut ranges = Vec::new();
-            for b in &plan.bindings {
-                let r = commands
-                    .descriptor_ranges
-                    .iter()
-                    .find(|r| r.set == b.set && r.binding == b.binding)
-                    .map(|r| (r.range.offset, r.range.range))
-                    .unwrap_or((0, 0));
-                ranges.push(r);
-            }
-            self.last = Some(LastDispatch { gen: self.gen, plan: Rc::as_ptr(&plan), dispatch: key, commands, regions, ranges });
-        }
-        let last = self.last.as_ref().unwrap();
-
-        // bindings: only what changed goes to gallium
-        for (i, b) in plan.bindings.iter().enumerate() {
-            let (slot, inline) = match &plan.sources[i] {
-                Source::Buffer { slot, inline } => (*slot, *inline),
-                other => {
-                    apply_texture_binding(
-                        dev,
-                        b,
-                        other,
-                        &self.textures,
-                        &self.samplers,
-                        &mut self.applied_tex,
-                        &mut self.applied_img,
-                        &mut self.applied_smp,
-                    )?;
-                    continue;
-                }
-            };
-            let (offset, range) = last.ranges[i];
-            match (self.bound.get(&slot), inline) {
-                (Some(Bound::Bytes(bytes)), true) if !b.uniform => {
-                    // storage-buffer bytes: a new upload every dispatch (the shader may read any of it)
-                    unsafe { rg_set_ssbo_bytes(dev, b.index, bytes.as_ptr().cast(), bytes.len() as u32) };
-                    let idx = b.index as usize;
-                    if self.applied_ssbo.len() > idx {
-                        self.applied_ssbo[idx] = None;
-                    }
-                }
-                (Some(Bound::Bytes(bytes)), true) => {
-                    let idx = b.index as usize;
-                    if self.applied_cbuf.len() <= idx {
-                        self.applied_cbuf.resize_with(idx + 1, || AppliedCbuf::None);
-                    }
-                    let want = range.max(bytes.len() as u64) as usize;
-                    let same = matches!(&self.applied_cbuf[idx], AppliedCbuf::Bytes(a) if a.len() == want && a[..bytes.len()] == bytes[..]);
-                    if !same {
-                        let mut padded = bytes.clone();
-                        padded.resize(want, 0);
-                        unsafe { rg_set_cbuf_bytes(dev, b.index, padded.as_ptr().cast(), padded.len() as u32) };
-                        self.applied_cbuf[idx] = AppliedCbuf::Bytes(padded);
-                    }
-                }
-                (Some(Bound::Buffer(buf, _)), false) => {
-                    let raw = buf.0.raw;
-                    if b.uniform {
-                        let idx = b.index as usize;
-                        if self.applied_cbuf.len() <= idx {
-                            self.applied_cbuf.resize_with(idx + 1, || AppliedCbuf::None);
-                        }
-                        let want = AppliedCbuf::Buffer(buf.clone(), offset, range);
-                        if self.applied_cbuf[idx] != want {
-                            unsafe { rg_set_cbuf(dev, b.index, raw, offset, range) };
-                            self.applied_cbuf[idx] = want;
-                        }
-                    } else {
-                        let idx = b.index as usize;
-                        if self.applied_ssbo.len() <= idx {
-                            self.applied_ssbo.resize(idx + 1, None);
-                        }
-                        let same = matches!(&self.applied_ssbo[idx], Some((a, o, r)) if a == buf && *o == offset && *r == range);
-                        if !same {
-                            unsafe { rg_set_ssbo(dev, b.index, raw, offset, range, true) };
-                            self.applied_ssbo[idx] = Some((buf.clone(), offset, range));
-                        }
-                    }
-                }
-                (None, _) => return Err(format!("the kernel reads buffer slot {slot}, which is unbound").into()),
-                _ => return Err(format!("slot {slot}: the plan and the binding disagree on setBytes").into()),
-            }
-        }
-
-        // the dispatches before this one done and their writes visible (rg_dispatch_barrier); the regions of one
-        // dispatch run together. A concurrent encoder's dispatches are serialized too.
-        unsafe { rg_dispatch_barrier(dev) };
-        // regions: compute state, push constants (constant buffer 0), launch
-        for (r, (state, push)) in last.commands.regions.iter().zip(&last.regions) {
-            if !self.applied_state.as_ref().is_some_and(|a| Rc::ptr_eq(a, state)) {
-                unsafe { rg_bind_compute(dev, state.raw) };
-                self.applied_state = Some(state.clone());
-            }
-            if !push.is_empty() && self.push != *push {
-                unsafe { rg_set_cbuf_bytes(dev, 0, push.as_ptr().cast(), push.len() as u32) };
-                self.push.clone_from(push);
-            }
-            unsafe { rg_dispatch(dev, r.group_count.as_ptr(), state.block.as_ptr()) };
         }
         Ok(())
     }
@@ -3191,211 +2312,4 @@ fn region_bytes(pixel_format: u32, bytes_per_block: u32, region: &Region, bytes_
 /// The bytes a one-slice region of a compressed texture covers in a buffer with rows of blocks `bytes_per_row` apart.
 pub fn compressed_bytes(texture: &Texture, region: &Region, bytes_per_row: u32) -> u64 {
     region_bytes(texture.0.desc.pixel_format, texture.0.bytes_per_pixel, region, bytes_per_row, 0)
-}
-
-/// metal2vulkan's compiled pipelines, kept (2026-12-13). The translation from Metal (AIR) to SPIR-V ran again for every
-/// pipeline object, even one identical to the last: iOS 27's backboardd spent ~400 ms on each of six identical glass
-/// pipelines after a restart and ~360 ms on each Core Animation uber variant with every ir3 shader already in the disk
-/// cache (13 s of pipeline creation in its first 30 s). metal2vulkan keys a pipeline before compiling (SHA-256 over the
-/// functions, specialization, descriptor and device profile) and encodes / decodes a compiled one with its own checks
-/// (versions, key, device, checksum: any mismatch is a miss); it leaves the storage to us. Kept in memory for the
-/// process and on disk in /var/local/relish-shader-cache/m2v (shared by every process, like ir3's cache beside it).
-/// /var/local/relish-nmb-no-m2v-cache: compile every time (a diagnostic).
-pub(crate) mod m2v_cache {
-    use super::{Budget, Result};
-    use metal2vulkan::cache::{PipelineArtifact, PipelineKey, VariantKey};
-    use metal2vulkan::device::Device;
-    use metal2vulkan::pipeline::{
-        ComputePipeline, ComputePipelineDescriptor, RenderPipeline, RenderPipelineDescriptor, StageEntries,
-    };
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-
-    const DIR: &str = "/var/local/relish-shader-cache/m2v";
-    static RENDER: Mutex<Option<HashMap<PipelineKey, RenderPipeline>>> = Mutex::new(None);
-    static COMPUTE: Mutex<Option<HashMap<PipelineKey, ComputePipeline>>> = Mutex::new(None);
-
-    fn path(key: &PipelineKey) -> String {
-        let hex: String = key.0.iter().map(|b| format!("{b:02x}")).collect();
-        format!("{DIR}/{hex}.m2v")
-    }
-
-    fn off() -> bool {
-        crate::nmb::runtime_flag("no-m2v-cache")
-    }
-
-    /// The disk copy (written to a temporary name and renamed: a reader never sees half a file). Best effort: a
-    /// process that may not write there just compiles again next time.
-    fn store(key: &PipelineKey, bytes: &[u8]) {
-        if std::fs::metadata(DIR).is_err() && std::fs::create_dir(DIR).is_ok() {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(DIR, std::fs::Permissions::from_mode(0o1777));
-        }
-        let final_path = path(key);
-        let tmp = format!("{final_path}.{}.tmp", std::process::id());
-        if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, &final_path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-    }
-
-    fn load<T: PipelineArtifact>(key: &PipelineKey, dev: &Device) -> Option<T> {
-        let bytes = std::fs::read(path(key)).ok()?;
-        T::from_bytes_for_key(&bytes, key, dev).ok()
-    }
-
-    /// 331: this build of librelish_nmb.dylib, as its size and modification time (dladdr): part of each front key, so
-    /// another build never maps a front key to a pipeline key it would not make. None: not known (no front keys).
-    pub(crate) fn build_id() -> Option<&'static str> {
-        use std::sync::OnceLock;
-        static ID: OnceLock<Option<String>> = OnceLock::new();
-        ID.get_or_init(|| {
-            // 342: what a front key's answer depends on -- metal2vulkan's sources and relish's conversion of a
-            // descriptor for it (render.rs) -- instead of the dylib's path, size and time: every install made every
-            // front key new, and the first minute after one paid metal2vulkan's whole decode for each pipeline again
-            // on Core Animation's thread (109 pipelines, 2.3 s in one 10 s window, pull341.txt). FRONT_VERSION: raise
-            // when m2v_cache's own use of the key changes.
-            const FRONT_VERSION: u32 = 2;
-            use sha2::{Digest, Sha256};
-            // 343: only the parts of render.rs between "// relish-front-key {" and "}" lines (front_key and
-            // m2v_desc): any other edit of render.rs made every front key new too
-            let src = include_str!("render.rs");
-            let mut part = String::new();
-            let mut on = false;
-            for line in src.lines() {
-                match line.trim() {
-                    "// relish-front-key {" => on = true,
-                    "// relish-front-key }" => on = false,
-                    _ if on => {
-                        part.push_str(line);
-                        part.push('\n');
-                    }
-                    _ => {}
-                }
-            }
-            let conv: [u8; 32] = Sha256::digest(if part.is_empty() { src } else { part.as_str() }.as_bytes()).into();
-            let conv: String = conv.iter().take(8).map(|b| format!("{b:02x}")).collect();
-            Some(format!("v{FRONT_VERSION}:{conv}:{}", metal2vulkan::cache::SOURCE_DIGEST))
-        })
-        .as_deref()
-    }
-
-    const FRONT_DIR: &str = "/var/local/relish-shader-cache/m2v/front";
-    /// front key (with the variant) -> metal2vulkan's pipeline key, this process (331)
-    static FRONT: Mutex<Option<HashMap<[u8; 32], PipelineKey>>> = Mutex::new(None);
-
-    /// The pipeline key a front key was found to have, here or on disk.
-    fn front_lookup(front: &[u8; 32]) -> Option<PipelineKey> {
-        if let Some(k) = FRONT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).get(front) {
-            return Some(*k);
-        }
-        let hex: String = front.iter().map(|b| format!("{b:02x}")).collect();
-        let bytes = std::fs::read(format!("{FRONT_DIR}/{hex}")).ok()?;
-        let arr: [u8; 32] = bytes.as_slice().try_into().ok()?;
-        let k = PipelineKey::new(arr);
-        FRONT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(*front, k);
-        Some(k)
-    }
-
-    fn front_store(front: &[u8; 32], key: &PipelineKey) {
-        FRONT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(*front, *key);
-        if std::fs::metadata(FRONT_DIR).is_err() {
-            let _ = std::fs::create_dir(DIR);
-            if std::fs::create_dir(FRONT_DIR).is_ok() {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(DIR, std::fs::Permissions::from_mode(0o1777));
-                let _ = std::fs::set_permissions(FRONT_DIR, std::fs::Permissions::from_mode(0o1777));
-            }
-        }
-        let hex: String = front.iter().map(|b| format!("{b:02x}")).collect();
-        let final_path = format!("{FRONT_DIR}/{hex}");
-        let tmp = format!("{final_path}.{}.tmp", std::process::id());
-        if std::fs::write(&tmp, key.0).is_ok() && std::fs::rename(&tmp, &final_path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-    }
-
-    /// 331: front keys used / found / made these 10 s (the frametimes replay line)
-    pub(crate) static FRONT_STATS: Mutex<[u64; 3]> = Mutex::new([0; 3]);
-
-    pub(crate) fn render(dev: &Device, d: &RenderPipelineDescriptor, variant: &VariantKey, front: Option<[u8; 32]>) -> Result<RenderPipeline> {
-        let compile = || -> Result<RenderPipeline> {
-            Ok(if variant.is_empty() {
-                dev.compile_render_pipeline(d, &Budget::standard())?
-            } else {
-                dev.compile_render_variant(d, variant, &Budget::standard())?
-            })
-        };
-        if off() {
-            return compile();
-        }
-        // 331: the front key (with the variant), unless /var/local/relish-nmb-no-front-key
-        let front = front.filter(|_| !crate::nmb::runtime_flag("no-front-key")).map(|f| {
-            if variant.is_empty() {
-                f
-            } else {
-                use sha2::{Digest, Sha256};
-                let mut h = Sha256::new();
-                h.update(f);
-                h.update(format!("{variant:?}").as_bytes());
-                h.finalize().into()
-            }
-        });
-        let st = |i: usize| FRONT_STATS.lock().unwrap_or_else(|e| e.into_inner())[i] += 1;
-        if front.is_some() {
-            st(0);
-        }
-        if let Some(key) = front.as_ref().and_then(front_lookup) {
-            if let Some(p) = RENDER.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).get(&key) {
-                st(1);
-                return Ok(p.clone());
-            }
-            if let Some(p) = load::<RenderPipeline>(&key, dev) {
-                st(1);
-                RENDER.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(key, p.clone());
-                return Ok(p);
-            }
-        }
-        let key = match dev.render_variant_key(d, variant, &Budget::standard(), &StageEntries::new()) {
-            Ok(k) => k.pipeline,
-            Err(_) => return compile(), // the compile gives the real error
-        };
-        if let Some(f) = &front {
-            st(2);
-            front_store(f, &key);
-        }
-        if let Some(p) = RENDER.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).get(&key) {
-            return Ok(p.clone());
-        }
-        let p = match load::<RenderPipeline>(&key, dev) {
-            Some(p) => p,
-            None => {
-                let p = compile()?;
-                store(&key, &p.to_bytes());
-                p
-            }
-        };
-        RENDER.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(key, p.clone());
-        Ok(p)
-    }
-
-    pub(crate) fn compute(dev: &Device, d: &ComputePipelineDescriptor) -> Result<ComputePipeline> {
-        let compile = || -> Result<ComputePipeline> { Ok(dev.compile_compute_pipeline(d, &Budget::standard())?) };
-        if off() {
-            return compile();
-        }
-        let key = dev.compute_pipeline_key(d);
-        if let Some(p) = COMPUTE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).get(&key) {
-            return Ok(p.clone());
-        }
-        let p = match load::<ComputePipeline>(&key, dev) {
-            Some(p) => p,
-            None => {
-                let p = compile()?;
-                store(&key, &p.to_bytes());
-                p
-            }
-        };
-        COMPUTE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(key, p.clone());
-        Ok(p)
-    }
 }

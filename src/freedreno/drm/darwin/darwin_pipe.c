@@ -10,6 +10,7 @@
 #include <pthread.h>
 #include <pthread/qos.h>
 
+#include "compiler/air/relish_flags.h"
 #include "util/os_time.h"
 
 #include "freedreno_ringbuffer_sp.h"
@@ -209,6 +210,27 @@ flush_submit_list(struct list_head *submit_list)
 
    struct NativeAdrenoAbiSubmitBuffer cmds[nr_cmds ? nr_cmds : 1];
    unsigned n = 0;
+#if RELISH_MERGE
+   /* relish 413: the cmds of every submit in the list, in order. Their buffer lists stay their own: every buffer has its fence since
+    * fd_submit_sp_flush_prep, the kernel is told the cmds alone, and a submit kept until the kernel has them keeps its buffers. */
+   struct list_head sent;
+   list_inithead(&sent);
+   foreach_submit_safe (submit, submit_list) {
+      struct fd_ringbuffer_sp *primary = to_fd_ringbuffer_sp(submit->primary);
+      for (unsigned i = 0; i < primary->u.nr_cmds; i++) {
+         struct fd_bo *ring_bo = primary->u.cmds[i].ring_bo;
+         struct fd_bo *backing = suballoc_bo(ring_bo) ? fd_bo_heap_block(ring_bo) : ring_bo;
+         cmds[n].handle = to_darwin_bo(backing)->kernel_handle;
+         cmds[n].iova = backing->iova + submit_offset(ring_bo, primary->offset);
+         cmds[n].bytes = primary->u.cmds[i].size;
+         n++;
+      }
+      if (submit == last_submit(submit_list))
+         break;
+      list_del(&submit->node);
+      list_addtail(&submit->node, &sent);
+   }
+#else
 
    /* the cmds of every submit in the list, in order; all but the last submit are merged into the last (as msm does) */
    foreach_submit_safe (submit, submit_list) {
@@ -230,6 +252,7 @@ flush_submit_list(struct list_head *submit_list)
       list_del(&submit->node);
       fd_submit_del(submit);
    }
+#endif
 
    /* No GPU-side waits and no fence fds on this kernel: an in-fence would have to be waited on the CPU. */
    if (fd_submit->in_fence_fd != -1) {
@@ -245,6 +268,12 @@ flush_submit_list(struct list_head *submit_list)
       ret = submit_chunk(dev, &cmds[at], count, &fence);
    }
    simple_mtx_unlock(&d->submit_lock);
+#if RELISH_MERGE
+   foreach_submit_safe (submit, &sent) {
+      list_del(&submit->node);
+      fd_submit_del(submit);
+   }
+#endif
    darwin_reap(dev, false);
 
    if (!ret) {

@@ -9,7 +9,7 @@ per draw), fewer translation bugs, no Vulkan in between.
       -> gallium freedreno a6xx (Mesa, MIT)          shaders: AIR -> NIR -> ir3
       -> freedreno drm "darwin" backend (new, MIT) -> NativeAdreno IOKit user client (kernel)
 
-See PLAN.md. Status: **M1 passed 2026-12-11** on hotdogg (macOS 27.2): freedreno's drm layer opens the a640 through
+See PLAN.md for how it began. Status: **M1 passed 2026-12-11** on hotdogg (macOS 27.2): freedreno's drm layer opens the a640 through
 NativeAdreno (ABI 2), allocates/maps/places BOs and submits; the CP wrote 16/16 words (kernel fence 932).
 **M2 passed 2026-12-11**: gallium freedreno (FD640) on the darwin backend; a NIR compute shader compiled by ir3 wrote
 4096/4096 values (15.4 ms including the first compile).
@@ -26,6 +26,10 @@ earlier streaks (deferred BO frees, eager submission, patches/mesa/0021-0022), a
 plugin answers except argument buffers tier 2, 128 textures, 2 GB buffers and the linear alignments. Open: the active
 window's glass background (see-through edges around an opaque middle where the stock plugin frosts it all over; being
 narrowed down with skip-sweep.sh), the battery icon (a solid cyan block) and iconservicesagent's Core Image refusals.
+
+**metal2vulkan, Turnip and the bridge are gone (404 and 405, built 2026-12-28, not yet run on a phone)**: AIR -> NIR -> ir3 is the only way, every process uses relish, and what is said further down about `relish-metal-clients`,
+`RELISH_METAL` and the stock path holds up to 404. Plans and findings: PLAN-NATIVE.md, PLAN-DIRECT.md (a shorter way for draws, a design), GLASS.md (the glass without its tint), TONIGHT.md (what to test next).
+Without a phone: `sh build-offline.sh`, then `sh tools/offline/tests/run.sh` and `sh tools/offline/plugin-smoke.sh`.
 
 ## The frontend's local changes (`patches/frontend/`)
 The Metal frontend (UniXNU's `drivers/AdrenoMetal`, a submodule tracking upstream `UniXNU/AdrenoMetal`) is changed
@@ -854,6 +858,78 @@ textures (no-copy buffer over the surface, linear texture over the buffer): samp
 - 369 (patch 0044): the frame always goes to sysmem again, as up to 367; the test switch stays. In the same recording, with
   that rule: 7.5 ms of GPU a frame (median), 12.6 (p90), 15.2 (p95) against the 11.1 ms of 90 Hz. Before the December GPU
   work it was ~10 and 18.
+- 421 (**not tested on the phone**, 2026-12-28; air_intrinsics.c, rg_cs_remap; flag GAPS): a kernel reads single texels of a cube (bound as the array of its faces; a fragment function not yet), `[[primitive_id]]` in a fragment function.
+  21,566 of the 25,326 library functions, none lost. Left out on purpose: tile shaders (7 kernels and 12 fragment functions in all of the Mac's libraries, and every pass with one would have to be split).
+- 420 (**not tested on the phone**, 2026-12-28; render.rs Slots; flag SLOTS): a pass's bindings in short lists instead of trees: about 1 % less CPU time a draw on the Mac (3215 -> 3181 ns, medians of 9).
+- 419 (**not tested on the phone**, 2026-12-28; patches/mesa/0052; flag FBREAD): a shader that reads its target (blending of its own) gets there with a shift instead of six instructions and reads halves: 4 to 7 of 30 to 60 instructions
+  a pixel less in the small ones. In 58 of 251 the wait slots grew by more than that.
+- 418 (**not tested on the phone**, 2026-12-28; rg_air_remap, render.rs loose; flag TIGHT): **a fifth of the setup a draw.** Constant buffers were taken to begin at any multiple of 4, and at the start of every draw each of the three shaders
+  (vertex, binning, fragment) picked its constants apart: 646 instructions together for Core Animation's usual pair, 456 for RenderBox's images. Now a multiple of 16 is expected: 102 and 107. A draw at another offset gets other shaders,
+  made then, with the line "a constant buffer at an offset that is no multiple of 16" in the log: **if that line is frequent, this is a loss.** What it brings in GPU time is not known; it counts most in passes of many small draws.
+- 417 (**not tested on the phone**, 2026-12-28; darwin_bo.c spare_take, darwin_memory_ready; flag SPARE): GPU memory refused for good ended the process at the next small buffer. 384 KB a process are kept back for that; work under way ends on them,
+  and new work is refused (a failed command buffer, no pipeline) until they are whole again. Tried with a pretend kernel that refuses from the n-th allocation on (`FAKE_REFUSE=N,COUNT`). A process refused while it opens the GPU still crashes.
+- **iOS's shaders compute what they should** (2026-12-28; tools/offline/pixels, `bash tools/offline/pixels/run.sh WORK RECIPES`): 506 recorded fragment functions with their pipelines' constants, on this Mac's GPU and through our compiler (its
+  NIR, before ir3), four made-up sets of inputs each: 482 alike. The other 24: noise made of rounding, outputs Apple's code leaves undefined, the camera's merging with weights of zero, two small differences (colorCubeFragment2D, one variant of
+  glass_background_sdf_re by 2/255). No fault of ours found. Not covered: vertex functions, kernels, ir3 itself, 90 recipes from before 386. Known gap: bicubic samplers (camera) are linear here; the Adreno 640 has no such filter.
+- 416 (**not tested on the phone**, 2026-12-28; air_to_nir.c patch_attribute, relish_gallium.c rg_tess_*, render.rs draw_patches; flag TESS): **tessellation**: `drawPatches:`, `drawIndexedPatches:`, both indirect, triangles and quads, all
+  partition modes, factor scale, instances. A patch is drawn as one vertex; the post-tessellation vertex function is a domain shader that reads the vertex buffers itself (every MTLVertexFormat); a control shader of ours reads the factor
+  buffer. Checked against this Mac's GPU (`tools/offline/tests/tess.sh`, 80 draws, 313 patches): attributes, indices, instances, numbers of patches and factors alike. That runs the shaders on the CPU: the Adreno's own tessellator, the
+  winding and the picture have not been seen. Measured on Apple's GPU: the factors are those of the draw's n-th patch, also with a patch index buffer, which only names the control points, the patch's data and `[[patch_id]]`.
+  21,549 of the 25,326 library functions. A tessellation pipeline leaves no recipe for relish-air-warm, so its first use after an install builds it.
+- 408 to 415, rebuilt with 416: relish_gallium.c did not include relish_flags.h, so `[[threads_per_grid]]` in an indirect dispatch was wrong. flags.sh now stops a build where a file uses a flag without the header.
+- 415 (**not tested on the phone**, 2026-12-28; nmb.rs, air_intrinsics.c; flag MORE): render passes without attachments (into a hidden target of a byte a pixel), writes to a cube, a depth texture's size, reads of a multisampled texture
+  through a sampler. 21,313 of the 25,326 library functions, none lost. Still refused: ray tracing and 8x8 SIMD-group matrices (Apple7 and later),
+  reading a cube texel by texel, `[[primitive_id]]` in a fragment function, tile shaders.
+- 410 to 414 (**not tested on the phone**, 2026-12-28; nmb.rs, render.rs, patches/mesa/0051, darwin_pipe.c, NativeBridgeMetalFrontend.mm = patches/frontend/adrenometal-local-2026-12-28c.diff): **less CPU time a draw**, one bundle and one flag (flags.sh) each. 410 CHEAP: fewer clock
+  reads, switches looked up without a lock, lists of commands used again, the completion thread sleeps for the driver lock instead of spinning. 411 INTERP: the interpolation state with point sprites, which relish sets for every draw,
+  made once a program. 412 GLASSMEMO: the frontend cleared 10 KB at every pipeline change. 413 MERGE: buffer lists of batches sent together are no longer copied into one. 414 RETIRE: resources in flight counted in the resource, not
+  in a locked table. Measured on the Mac with a pretend GPU (`relish-plugin-smoke DIR bench`, `build/native/bench.sh`; 83 draws in 10 passes): 3513 -> 3115 ns a draw over all threads, 2925 -> 2596 on the drawing thread (medians of 5
+  runs). What it is on the phone is not known, and it says nothing of the GPU's own time. PLAN-DIRECT step 3 (texture state without its hash) is about 1 % in that profile: not done.
+- 409 (**not tested on the phone**, 2026-12-28; air_to_nir.c, air_intrinsics.c, relish_gallium.c; flag SHADERS): clip distances (they did not clip before, one or several), compare-exchange (same values as this Mac's GPU), the viewport and
+  layer in a fragment function, the amplification id (always 0: one view).
+- 408 (**not tested on the phone**, 2026-12-28; nmb.rs, lib.rs, rg_dispatch_indirect; flag INDIRECT): `dispatchThreadgroupsWithIndirectBuffer:`. A kernel that reads its grid's size gets it by a copy on the GPU.
+- 407 (**not tested on the phone**, 2026-12-28; air_to_nir.c, rg_air_kernel_state; flag TGBUFS): more than one threadgroup buffer a kernel (same values as this Mac's GPU).
+- 406 (**not tested on the phone**, 2026-12-28; air_to_nir.c, argbuf.rs, tools/m5/relish_argbuf.m; flag ARGBUF): **argument buffers**: buffers, textures, samplers, numbers, arrays and nested structs, with the encoders and
+  `gpuResourceID`; the layout is byte for byte that of Apple's encoders on this Mac. A member is looked up when the draw is recorded, so a buffer the GPU itself fills with handles does not work, nor do arrays of buffers chosen at run time.
+  Of the Mac's 25,326 library functions 21,250 are translated with 409 (19,885 with 405), none lost; the 1,058 recorded render pipelines come out as the same code.
+- 405 (**not tested on the phone**, 2026-12-28; build-m5-plugin.sh, tools/m5/relish_plugin.c, patches/frontend/adrenometal-local-2026-12-28b.diff): **the bundle is ours alone.** No metal2vulkan bridge, no Turnip, no
+  dispatch: the frontend is linked to librelish_nmb.dylib and calls it directly (it took nothing else from the bridge but a self-test). NativeAdrenoMetal.bundle: 43 -> 15.8 MB. `/var/local/relish-metal-clients` and
+  RELISH_METAL have no meaning any more: every process uses relish. Turnip's and the bridge's settings are not read at a process's start (about 25 fewer looks at /var/local/gpu-args). UniXNU's own plugin build is not needed for ours.
+  **The crash guard** has no other driver to fall back to: after three starts of backboardd or SpringBoard in a row that die within 30 s, the next gets no Metal device and iOS draws on the CPU, as with the boot option
+  No Metal; the respring after it tries the driver again. Not on macOS, where WindowServer cannot do without Metal.
+  **An app still patched with ANGLE (angle-app.sh) loses OpenGL with it**, since ANGLE needs Turnip: `--no-angle` first. Checked on the Mac: `tools/offline/plugin-smoke.sh`, UniXNU's real frontend linked this way on the fake
+  device (library, pipelines, a pass, a blit, a dispatch, completion, a refusal); the bundles for ios27 and macos27 build. The library is named by its installed path, so that dyld needs no @loader_path.
+- 404 (**not tested on the phone**, 2026-12-28; metal/src, relish_gallium.c, build-m4.sh): **metal2vulkan is out of the driver.** Gone: its Rust crates, the binding plans and variants, its pipeline cache, SPIR-V, the AIR
+  shadow mode, the background compile queue, and the test files relish-nmb-m2v-for, -air-skip, -air-draw, -air-shadow, -half16, -exact-half, -no-pntc-tex7. The driver is MIT as a whole now. librelish_nmb.dylib in the bundle: 25.0 -> 14.8 MB.
+  **What the AIR frontend refuses is refused**: newRenderPipelineState / newComputePipelineState return nil with an error that says why (and "refused" in /var/local/relish-metal.log). One exception: a kernel refused for an
+  argument buffer gets a pipeline whose dispatches fail, since nothing on this device could fill the buffer and its owner may not expect nil. The YCbCr kernels are Metal's now (metal/src/ycbcr.metal, made by metal/ycbcr.sh).
+  relish-air-warm builds each recipe on the thread that then compiles it; metal2vulkan's old recipes (.lrcp) are passed over. The frametimes line says "N made, N refused; compute N / N".
+  Checked on the Mac: the offline test, nothing lost and **the same code for all 1,058 render recipes and 19,885 library functions** that the reference builds; relish-smoke 33 steps; values.sh; the warm pass over 1,067 recipes
+  (806 built, a second time all from the cache; 257 of the 261 refused are from before 386 and lack the upper half of a constant). Builds for ios27 and macos27.
+- 403 (**not tested on the phone**, 2026-12-28; metal/src/airlib.rs, tables.rs, src/compiler/air/air_reflect.h, relish_gallium.c rg_air_reflect): **libraries, reflection and tables of our own**
+  (PLAN-NATIVE phase 1 steps 3 and 4). airlib.rs reads the `.metallib` container (functions, their constants and attributes from the tags Metal itself answers from); the AIR frontend writes a pipeline's reflection and
+  describes a bare AIR module (OpenGL ES's); tables.rs has blending, write masks and samplers; the device's answers are constants. metal2vulkan is only asked for a pipeline that the AIR frontend refuses, and
+  the paths that drew our shaders with its binding plans are gone. Checked on the Mac against metal2vulkan over every library at hand (macOS's 366 and those from the phone, 51,199 functions): the same names,
+  kinds, constants, attributes and bitcode; the same tables over every value; 28,534 of 31,819 reflections identical. Where they differ it is which arguments count as used once constants left code
+  out; of 403 such kernels asked of Metal itself (M1 Pro), ours is right for 327, metal2vulkan's for 195.
+  Found on the way, by reading, **never seen on the phone**: (1) a sampler an app made with a compare function was bound without one to shaders that sample with a comparison, since 322: such a
+  shadow lookup always failed. Each stage now says which samplers it compares with. (2) A shader's own sampler without mipmaps never used its minification filter (its greatest level of detail was 0; 0.25 now).
+  New: dual-source blending and mirrored clamping, which metal2vulkan's profile refused.
+- 402 (**not tested on the phone**, 2026-12-28; air_to_nir.c link_prepare, ptr_equal, air_intrinsics.c, relish_gallium.c, render.rs AskStage, OwnAsk, patches/mesa/0050): **what still went to metal2vulkan
+  now goes through the AIR frontend** (PLAN-NATIVE phase 1 step 1). Pipelines: no fragment function (a fragment shader that does nothing), rasterizationEnabled = NO and vertex functions without a
+  position (every primitive clipped away), color formats 40 to 44 (43 was backboardd's most common refusal, 73 times in the logs kept here), linked functions with their own constants and a function handed on as a
+  pointer (Core Image, RenderBox), every vertex format but FloatRGB9E5, integers read as floats (Minecraft's UShort2), step function "constant", any stride and alignment, constant buffers at index 15 to 30.
+  Draws: indirect ones, with an index buffer offset too, and those that read past their index buffer (the indices that are there). Kernels: SIMD shuffles with a window (the camera's two) and rotations, comparisons of
+  buffer pointers with nil or each other (the push block gets 32 bits of each bound buffer's address when a shader asks), min3 / max3 of integers, SIMD and quad products and sums, quad-group indices, asinh, acosh, atanh.
+  A draw after an indirect one sends its first vertex and instance again (0050; Turnip does, not seen going wrong here).
+  Checked on the Mac only, with the offline test below: 1,059 of 1,067 recorded render pipelines build (the other 8 call a linked function the recipe does not have; recipes hold them from now on), 20,929 of 25,326
+  functions of macOS's own libraries (19,885 before), and the code of all that built before is the same, byte for byte. What the new functions compute was compared with Metal on an M1 Pro.
+  Still refused: argument buffers with anything but buffers, textures and samplers (nothing here can fill an argument buffer anyway: the frontend has no encoder), ray tracing, tessellation, tile shaders, 64-wide vectors.
+- **The offline test** (2026-12-28): `sh build-offline.sh` makes `../build/relish-gpu-offline/relish-offline`, the driver's own shader path (relish_gallium.c, AIR frontend, ir3 for the Adreno 640, the darwin backend with
+  tools/offline/fake_iokit.c in place of the kernel) as a program for this Mac: recipes, kernels or whole metallibs in, a line each out: built or why not, instructions, registers, a hash of the code.
+  `tools/offline/compare.py REFERENCE NEW` says what was lost, won or changed. `tools/offline/tests/run.sh`: our own shaders for each case above. `values.sh`: what kernels compute (tools/offline/nir_run.h runs their
+  NIR) against Metal on this Mac. `simd.sh`: what Metal's SIMD shuffles do. `relish-smoke` (metal/src/smoke.rs, feature "offline"; run.sh starts it): the Rust side on the same device, every form of
+  pipeline, draw and dispatch made, encoded and committed, down to freedreno's command streams, which nothing executes.
 - 401 (not tested yet, 2026-12-28; nmb.rs glass_snap, render.rs path): with the glass log on, the picture of a settled App Library and dock and the two images their glass read
   (/tmp/relish-glass-*), and for each fill its pipeline, shaders and where its uniforms are.
 - 400 (works, 2026-12-28; nmb.rs glass_fills, glass_after): the glass log gives each frosted fill's uniforms, whether they changed before the GPU was done, what colour the surface

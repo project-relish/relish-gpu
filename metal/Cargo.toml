@@ -1,5 +1,5 @@
-# relish-metal (M4): a Metal-shaped compute API on gallium freedreno. metal2vulkan's translator and binder make the
-# shaders and binding plans; src/gallium/relish_gallium.c runs them. Built for arm64e by build-m4.sh as a static
+# relish-metal (M4): a Metal-shaped compute API on gallium freedreno. src/compiler/air translates the
+# shaders, src/gallium/relish_gallium.c compiles and runs them. Built for arm64e by build-m4.sh as a static
 # library that relish-metalbench (and later the Metal framework shim) links. Copyright 2026 Project Relish. SPDX-License-Identifier: MIT
 [package]
 name = "relish-metal"
@@ -11,10 +11,9 @@ publish = false
 [lib]
 crate-type = ["staticlib", "rlib"]
 
-[dependencies]
-metal2vulkan = { path = "../../../metal-work/metal2vulkan/crates/metal2vulkan" }
-# the ARMv8 SHA-256 instructions for metal2vulkan's library and pipeline keys (as UniXNU's bridge build)
-sha2 = { version = "0.10", features = ["asm"] }
+[features]
+# the smoke test against tools/offline's device (build-offline.sh)
+offline = []
 
 [profile.release]
 panic = "unwind"

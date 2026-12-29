@@ -59,6 +59,8 @@ enum air_ptr_class {
    /* (relish 393) an argument that is an ARRAY of textures or samplers (`array<texture2d<half>, 8>`, a byval pointer to its
     * handles): .binding is its number in air_ctx.handles, .offset the byte offset, 8 a handle. A load names one of them. */
    AIR_PTR_HANDLES,
+   /* (relish 402) a function of the module: air_val.function. Only called, or handed on to be called. */
+   AIR_PTR_FUNCTION,
 };
 
 /* (relish 393) A texture or sampler chosen at run time has a binding from here up: air_ctx.choices[binding - AIR_CHOICE].
@@ -105,6 +107,8 @@ struct air_val {
    struct air_ptr ptr;
    unsigned num_elems;
    struct air_val **elems;
+   const struct air_value *function;            /* AIR_PTR_FUNCTION, and the module that names it */
+   const struct air_module *function_module;
 };
 
 /* One member of an argument buffer, as `air.struct_type_info` declares it and
@@ -133,6 +137,8 @@ struct air_argbuf_member {
    bool read, write;
    const char *name, *type_name;
    const struct air_md *node;   /* the member's own air.indirect_argument descriptor */
+   bool data;              /* (relish 406) no resource: bytes in the buffer itself (constantDataAtIndex:) */
+   uint64_t size;
 };
 
 struct air_argbuf {
@@ -142,6 +148,7 @@ struct air_argbuf {
    const char *name, *type_name;
    unsigned num_members;
    struct air_argbuf_member *members;
+   bool device;            /* (relish 406) in device memory, not constant: how its own bytes are read */
 };
 
 /* (relish 388) a function translated for a call's known arguments (translate_callee) */
@@ -161,6 +168,9 @@ struct air_ctx {
    nir_builder b;
 
    const struct air_to_nir_options *options;
+   nir_variable *patch_var;          /* (relish 416) air_patch_fetch's uvec4 */
+   const struct air_md *patch_node;  /* the control points' members */
+   const char *patch_fn;             /* what reads one */
    struct air_shader_info *info;
 
    /* translated values, keyed on const struct air_value * */
@@ -290,7 +300,19 @@ struct air_ctx {
        * global), or NULL: emit_return leaves the output unwritten when the
        * pipeline's constants make it false */
       const struct air_value *predicate;
+      unsigned clip;          /* (relish 409) this many clip distances: four in var, the rest in more */
+      nir_variable *more;
    } *outputs;
+
+   /* (relish 402) the linked functions the module calls, read and planned (link_prepare) */
+   unsigned num_linked;
+   struct air_linked {
+      const char *name;
+      const struct air_function *f;
+      const struct air_module *m;
+      struct air_global_plan *plan;
+      const struct air_to_nir_options *options;   /* with its own constants */
+   } *linked;
 
    unsigned num_handles;
    struct air_handles {
@@ -308,6 +330,7 @@ struct air_ctx {
    unsigned scratch_size;
    unsigned shared_size;
    unsigned tg_param_plus1;   /* the [[threadgroup(0)]] argument's parameter + 1; 0 none */
+   unsigned tg_params[31];    /* (relish 407) each threadgroup argument's parameter + 1, by Metal index; 0 none */
 
    /* (relish 392) An explicit imageblock: threadgroup memory of ib_stride bytes a pixel, whose size and place the runtime
     * gives with the dispatch (nir_air.h). Each copy of a slice of it to a texture notes its arguments in variables, and

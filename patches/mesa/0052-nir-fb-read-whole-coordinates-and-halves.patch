@@ -1,0 +1,61 @@
+From: relish-gpu
+Subject: nir: a framebuffer fetch by whole coordinates, and in halves where they are asked for
+
+diff -ru a/src/compiler/nir/nir_lower_fb_read.c b/src/compiler/nir/nir_lower_fb_read.c
+--- a/src/compiler/nir/nir_lower_fb_read.c	2026-12-28 19:33:33
++++ b/src/compiler/nir/nir_lower_fb_read.c	2026-12-28 19:33:33
+@@ -23,6 +23,7 @@
+ 
+ #include "nir.h"
+ #include "nir_builder.h"
++#include "compiler/air/relish_flags.h"
+ 
+ /* Lowing for fragment shader load_output.
+  *
+@@ -55,16 +56,32 @@
+ 
+    b->cursor = nir_before_instr(&intr->instr);
+ 
++#if RELISH_FBREAD
++   /* relish 419: the register holds the position in sixteenths of a pixel, as whole numbers */
++   nir_def *fragcoord = nir_ushr_imm(b, nir_load_frag_coord_unscaled_ir3(b), 4);
++#else
+    nir_def *fragcoord = nir_build_frag_coord(b, 2);
++#endif
+    nir_def *sampid = nir_load_sample_id(b);
+    nir_def *layer = nir_load_layer_id(b);
++#if RELISH_FBREAD
++   /* read as halves when nothing wants more */
++   bool half = true;
++   nir_foreach_use_including_if (use, &intr->def) {
++      const nir_alu_instr *alu = !nir_src_is_if(use) && nir_src_use_instr(use)->type == nir_instr_type_alu
++                                    ? nir_instr_as_alu(nir_src_use_instr(use)) : NULL;
++      half &= alu && (alu->op == nir_op_f2f16 || alu->op == nir_op_f2fmp);
++   }
++#else
++   const bool half = false;
+    fragcoord = nir_f2i32(b, fragcoord);
++#endif
+ 
+    nir_tex_instr *tex = nir_tex_instr_create(b->shader, 3);
+    tex->op = nir_texop_txf_ms_fb;
+    tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+    tex->coord_components = 3;
+-   tex->dest_type = nir_type_float32;
++   tex->dest_type = half ? nir_type_float16 : nir_type_float32;
+    tex->is_array = true;
+    tex->can_speculate = true;
+    tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
+@@ -74,10 +91,10 @@
+    tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_handle,
+                                      nir_imm_intN_t(b, io.location - FRAG_RESULT_DATA0, 32));
+ 
+-   nir_def_init(&tex->instr, &tex->def, 4, 32);
++   nir_def_init(&tex->instr, &tex->def, 4, half ? 16 : 32);
+    nir_builder_instr_insert(b, &tex->instr);
+ 
+-   nir_def_rewrite_uses(&intr->def, &tex->def);
++   nir_def_rewrite_uses(&intr->def, half ? nir_f2f32(b, &tex->def) : &tex->def);
+ 
+    return true;
+ }

@@ -1,7 +1,7 @@
 /*
  * relish_gallium: the narrow C interface the Metal frontend (Rust, relish-metal) uses to drive gallium freedreno on the
- * Darwin backend. Everything Metal-specific stays in Rust; this is buffers, compute shaders from metal2vulkan's SPIR-V,
- * bindings, dispatches and submits. Copyright 2026 Project Relish. SPDX-License-Identifier: MIT
+ * Darwin backend. Everything Metal-specific stays in Rust; this is buffers, shaders from
+ * Metal's AIR, bindings, dispatches and submits. Copyright 2026 Project Relish. SPDX-License-Identifier: MIT
  */
 #ifndef RELISH_GALLIUM_H
 #define RELISH_GALLIUM_H
@@ -25,26 +25,8 @@ enum rg_texture_type { RG_TEX_2D = 0, RG_TEX_2D_ARRAY = 1, RG_TEX_3D = 2, RG_TEX
 /* Usage bits (MTLTextureUsage) */
 enum { RG_USAGE_SHADER_READ = 1, RG_USAGE_SHADER_WRITE = 2, RG_USAGE_RENDER_TARGET = 4 };
 
-/* One binding of a pipeline's Vulkan layout: set/binding -> a gallium SSBO (uniform = false) or constant buffer (true)
- * index. Constant buffer 0 is reserved for push constants. */
-enum rg_binding_kind {
-   RG_BIND_BUFFER = 0,   /* SSBO, or constant buffer when `uniform` */
-   RG_BIND_TEXTURE = 1,  /* sampled image: sampler view `index` */
-   RG_BIND_SAMPLER = 2,  /* sampler state `index` */
-   RG_BIND_IMAGE = 3,    /* storage image: shader image `index` */
-   RG_BIND_COMBINED = 4, /* combined image sampler: sampler view and sampler state `index` */
-   RG_BIND_ATTACHMENT = 5, /* input attachment: color attachment `index`, read by framebuffer fetch */
-};
-
-typedef struct rg_binding {
-   uint32_t set, binding;
-   uint32_t index;
-   bool uniform;
-   uint32_t kind;
-} rg_binding;
-
 /* A sampler: Vulkan sampler values (VkFilter, VkSamplerMipmapMode, VkSamplerAddressMode, VkBorderColor,
- * VkSamplerReductionMode), as metal2vulkan derives them from an MTLSamplerDescriptor. compare < 0: none. */
+ * VkSamplerReductionMode), as metal/src/tables.rs makes them of an MTLSamplerDescriptor. compare < 0: none. */
 typedef struct rg_sampler_desc {
    int32_t mag_filter, min_filter, mipmap_mode;
    int32_t address[3];
@@ -57,48 +39,65 @@ typedef struct rg_sampler_desc {
 } rg_sampler_desc;
 typedef struct rg_sampler rg_sampler;
 
-typedef struct rg_spec {
-   uint32_t id, size;
-   uint64_t value;
-} rg_spec;
-
 /* linked-NIR cache hits and stores, ir3 variants created, ir3 disk cache hits, ns compiling, ns draws waited */
 void rg_shader_stats(uint64_t out[6]);
-/* the pipeline names for the shaders made next on this thread (shader statistics); NULL clears */
-void rg_set_shader_label(const char *label);
 void *rg_texture_resource(rg_texture *tex);
-/* AIR shadow mode: /var/local/relish-nmb-air-shadow names this process (or "*") */
+/* a function constant (MTLFunctionConstantValues) */
 typedef struct rg_air_const {
    uint32_t index, supplied;
    uint64_t bits;
 } rg_air_const;
-bool rg_air_shadow_on(void);
-/* AIR draw (relish_gallium.c): /var/local/relish-nmb-air-draw names this process (or "*") */
-bool rg_air_draw_on(void);
-/* one of a render pipeline plan's gallium slots: stage 0 vertex / 1 fragment, RG_BIND_* kind, gallium index; a: the
- * Metal buffer / texture / image index (-1 none), b: the Metal sampler index (-1 none, -2 the shader's constexpr one) */
-typedef struct rg_air_slot {
-   uint32_t stage, kind, uniform, index;
-   int32_t a, b;
-   /* a buffer's bind-offset residual (metal2vulkan binds at the aligned descriptor base and pushes the rest,
-    * PushField::SlotBindOffset): its byte offset in the push block (constant buffer 0), -1 none */
-   int32_t bias;
-} rg_air_slot;
+/* 402: a [[visible]] function the pipeline links with a stage (MTLLinkedFunctions), under the name the stage calls it by */
+typedef struct rg_air_linked {
+   const char *name;
+   const uint8_t *bc;
+   size_t size;
+   const rg_air_const *consts;
+   uint32_t nconsts;
+} rg_air_linked;
+/* 416: what a tessellation pipeline's shaders depend on beside their functions: its MTLVertexDescriptor and tessellation state, in Metal's
+ * numbers (MTLVertexFormat, MTLVertexStepFunction, MTLTessellationPartitionMode, MTLTessellationFactorStepFunction) */
+typedef struct rg_air_tess_attr {
+   uint32_t there, format, buffer, offset, stride, step, rate;
+} rg_air_tess_attr;
+typedef struct rg_air_tess {
+   uint32_t partition, ccw, index_size, factor_step, scaled;
+   float max_factor;
+   rg_air_tess_attr attr[31];
+} rg_air_tess;
+/* a patch draw's own buffers: tessellation factors, patch indices, control point indices (NULL: none), at 64-aligned offsets */
+typedef struct rg_tess_draw {
+   rg_buffer *factors, *patches, *points;
+   uint64_t factors_at, patches_at, points_at;
+} rg_tess_draw;
+void rg_set_tess(rg_device *dev, const rg_tess_draw *d);
 typedef struct rg_air_stage_in {
    const uint8_t *bc;
    size_t size;
    const char *entry;
    const rg_air_const *consts;
    uint32_t nconsts;
+   uint32_t nlinked;
+   const rg_air_linked *linked;
+   const rg_air_tess *tess; /* 416: a post-tessellation vertex function's; NULL */
 } rg_air_stage_in;
-/* a pipeline plan's AIR shaders under `key` (render.rs's hash of everything given): 1 ready (*vs_out, *fs_out made
- * now, the caller owns them), 0 being built (draw with metal2vulkan's meanwhile; ask again with vs/fs NULL), -1 not
- * possible (stays on metal2vulkan; the reason is logged) */
+/* 403: a function's arguments for a pipeline's `reflection:`, specialized with its constants: JSON (air_reflect.h), or NULL with *why.
+ * What air_module_describe says of a bare AIR module. Both are the caller's to free (free). No device, no lock. */
+char *rg_air_reflect(const rg_air_stage_in *in, char *why, size_t whylen);
+char *rg_air_describe(const uint8_t *bc, size_t size, char *why, size_t whylen);
 /* AIR native layout (322): what a pipeline's AIR shaders read, by Metal index per stage (0 vertex, 1 fragment), so
- * the draw binds them itself without metal2vulkan's binding plan: constant buffer n at gallium constant buffer 1 + n,
+ * the draw binds them itself: constant buffer n at gallium constant buffer 1 + n,
  * device buffer n at SSBO n, texture t at sampler view t, sampler s at sampler state s, image n at image n; each
  * buffer's offset remainder below 64 bytes in the push block (constant buffer 0) at stage * 128 + 4 * n. `fixed` holds
  * the gallium sampler states of the shaders' constexpr samplers (owned by the caller: rg_sampler_destroy). */
+/* 406: a member of an argument buffer a shader reads: the buffer or texture or sampler whose handle lies at `offset` of the argument
+ * buffer at Metal index `set` is wanted at index `index`, which no argument of the function itself has */
+#define RG_AIR_MEMBERS 96
+typedef struct rg_air_member {
+   uint8_t kind; /* 0 buffer, 1 texture, 2 sampler */
+   uint8_t set, index, pad;
+   uint32_t offset;
+} rg_air_member;
 typedef struct rg_air_native {
    uint32_t cb[2], sb[2], tex[2], smp[2], img[2];
    uint32_t fbfetch;
@@ -107,15 +106,22 @@ typedef struct rg_air_native {
     * rising index), which of them as floats, the color attachments it writes, RG_AIR_FACT_* */
    uint32_t attrs, attrs_float, colors, facts;
    uint8_t tex_from[2][32]; /* 393: the Metal texture in slot n of a stage (n itself, but for ones past 31) */
+   uint8_t cb_from[2][16];  /* 402: the Metal buffer in constant buffer 1 + n of a stage (n itself, but for ones past 14) */
+   uint32_t smp_compare[2]; /* 403: the samplers a stage samples with a comparison (sample_compare): their state must compare */
+   uint32_t nmembers[2];
+   rg_air_member members[2][RG_AIR_MEMBERS];
 } rg_air_native;
-enum { RG_AIR_FACT_DISCARD = 1, RG_AIR_FACT_SAMPLE_MASK = 2, RG_AIR_FACT_FS_WRITES = 4, RG_AIR_FACT_VS_WRITES = 8 };
-/* a pipeline's native shaders built or loaded on the calling thread, no driver lock needed: 1 ready, -1 refused */
+enum { RG_AIR_FACT_DISCARD = 1, RG_AIR_FACT_SAMPLE_MASK = 2, RG_AIR_FACT_FS_WRITES = 4, RG_AIR_FACT_VS_WRITES = 8,
+       /* 402: a stage compares buffer addresses: the push block goes on for 256 bytes with 32 bits of each bound buffer's, its offset
+        * included, at 256 + stage * 128 + 4 * index; 0: nothing bound */
+       RG_AIR_FACT_ADDRESSES = 16 };
+/* a pipeline's shaders built or loaded on the calling thread, no driver lock needed, and kept under `key` (render.rs's hash of
+ * everything given): 1 ready, -1 refused, *why says */
 int rg_air_prepare(rg_device *dev, uint64_t key, const rg_air_stage_in *vs, const rg_air_stage_in *fs, const uint32_t *locs,
-                   uint32_t nlocs);
-int rg_air_render(rg_device *dev, uint64_t key, const rg_air_stage_in *vs, const rg_air_stage_in *fs,
-                  const rg_air_slot *slots, uint32_t nslots, const uint32_t *locs, uint32_t nlocs, rg_shader **vs_out,
-                  rg_shader **fs_out, rg_air_native *native);
-/* COMPUTE (391): a Metal kernel from its AIR, without metal2vulkan. Its resources get gallium slots in the order the
+                   uint32_t nlocs, char *why, size_t whylen);
+/* under the driver lock, once rg_air_prepare said ready: the shaders of `key` made now, the caller's to destroy: 1, else -1 */
+int rg_air_render(rg_device *dev, uint64_t key, rg_shader **vs_out, rg_shader **fs_out, rg_air_native *native);
+/* COMPUTE (391): a Metal kernel from its AIR. Its resources get gallium slots in the order the
  * shader uses them (a pipeline has its own, unlike the render layout): constant buffer i + 1 holds Metal buffer cb[i],
  * SSBO i Metal buffer sb[i], view i texture tex[i], sampler i sampler smp[i] (0xff: the kernel's own, fixed[i], owned by
  * the caller), image i texture img[i]. Constant buffer 0 is an rg_air_cs_push. */
@@ -128,17 +134,24 @@ typedef struct rg_air_cs_info {
    uint32_t ncb, nsb, ntex, nsmp, nimg;
    uint8_t cb[RG_AIR_CS_CB], sb[RG_AIR_CS_SB], tex[RG_AIR_CS_TEX], smp[RG_AIR_CS_SMP], img[RG_AIR_CS_IMG];
    uint32_t sized;    /* a barrier or threadgroup memory: one state per threadgroup size */
-   uint32_t tg_arg;   /* 1 + the Metal index of its threadgroup memory argument, 0 none */
+   uint32_t tg_args;  /* 407: a bit for the Metal index of each threadgroup memory argument */
    uint32_t simd;     /* SIMD-group functions: 64 threads wide, as threadExecutionWidth says */
    uint32_t ib_stride; /* 392: bytes a pixel of its imageblock (threadgroup memory past the rest), 0 none */
+   uint32_t addresses; /* 402: it compares buffer addresses (rg_air_cs_push.address) */
+   uint32_t smp_compare; /* 403: the sampler slots it samples with a comparison */
+   uint32_t nmembers;
+   rg_air_member members[RG_AIR_MEMBERS];
+   uint32_t grid; /* 408: it reads how large its grid is */
+   uint32_t faces; /* 421: the texture slots that take a cube as the array of its faces (rg_set_texture's level -2) */
    rg_sampler *fixed[RG_AIR_CS_SMP];
 } rg_air_cs_info;
 typedef struct rg_air_cs_push {
    uint32_t cb_offset[16], sb_offset[32]; /* what is left of each buffer's offset below its binding's alignment */
    uint32_t size[4];    /* threads per threadgroup as dispatched (a group at the grid's edge may be smaller) */
    uint32_t groups[4];  /* threadgroups per grid */
-   uint32_t threads[4]; /* threads per grid */
+   uint32_t threads[4]; /* threads per grid; [3] (408): not 0: groups times size instead, the groups being the GPU's to know */
    uint32_t base[4];    /* the first threadgroup of this part of the grid */
+   uint32_t address[32]; /* 402, when asked for: 32 bits of each Metal buffer's address with its offset; 0: nothing bound */
 } rg_air_cs_push;
 typedef struct rg_air_kernel rg_air_kernel;
 /* the kernel translated, or read from the cache, on the calling thread; no driver lock needed. NULL: refused, *why says */
@@ -147,18 +160,14 @@ void rg_air_kernel_destroy(rg_air_kernel *k);
 bool rg_air_kernel_is_sized(const rg_air_kernel *k);
 /* under the driver lock: what the caller binds (makes the fixed samplers) */
 void rg_air_kernel_info(rg_device *dev, const rg_air_kernel *k, rg_air_cs_info *out);
-/* a state for a threadgroup size (ignored unless sized), a threadgroup argument's length, and the images (a bit each) whose
+/* a state for a threadgroup size (ignored unless sized), the threadgroup arguments' lengths by Metal index (31, multiples of 16; NULL: none), and the images (a bit each) whose
  * texture is sRGB; NULL: ir3 refuses it. ib (392), for a kernel with an imageblock: its width and height, and those of the
  * part of it this group's threads cover */
-rg_compute *rg_air_kernel_state(rg_device *dev, const rg_air_kernel *k, const uint32_t size[3], uint32_t tg_len, uint32_t srgb,
+rg_compute *rg_air_kernel_state(rg_device *dev, const rg_air_kernel *k, const uint32_t size[3], const uint32_t *tg_lens, uint32_t srgb,
                                 const uint32_t ib[4]);
 /* an image as the texture view it is: its own format (sRGB as linear), level and slices */
 void rg_set_image_view(rg_device *dev, uint32_t index, rg_texture *tex);
 bool rg_texture_is_srgb(rg_texture *tex);
-/* queues a Metal function's AIR (stage 0 vertex, 1 fragment) for the shadow worker, which translates it with the AIR
- * frontend, compiles it with ir3, logs one "air shadow" line and keeps nothing; copies everything it is given */
-void rg_air_shadow(rg_device *dev, uint32_t stage, const uint8_t *bc, size_t size, const char *entry,
-                   const rg_air_const *consts, uint32_t nconsts);
 rg_device *rg_device_create(void);
 void rg_device_destroy(rg_device *dev);
 const char *rg_device_name(rg_device *dev);
@@ -187,9 +196,6 @@ void rg_fb_fetch_barrier(rg_device *dev);
 /* a diagnostic: flush before sampling a texture over a buffer */
 void rg_set_alias_sample_flush(bool on);
 
-/* A compute shader from SPIR-V (metal2vulkan's), specialized, with its layout's bindings. NULL on failure. */
-rg_compute *rg_compute_create(rg_device *dev, const uint32_t *words, uint32_t nwords, const char *entry,
-                              const rg_spec *spec, uint32_t nspec, const rg_binding *bindings, uint32_t nbindings);
 void rg_compute_block(rg_compute *cs, uint32_t block[3]);
 void rg_compute_destroy(rg_device *dev, rg_compute *cs);
 
@@ -204,6 +210,8 @@ void rg_set_ssbo_bytes(rg_device *dev, uint32_t index, const void *bytes, uint32
 /* the earlier dispatches' writes finished and visible to the next one (before each Metal dispatch) */
 void rg_dispatch_barrier(rg_device *dev);
 void rg_dispatch(rg_device *dev, const uint32_t groups[3], const uint32_t block[3]);
+/* 408: as many threadgroups as three words of a buffer say when the GPU gets there */
+void rg_dispatch_indirect(rg_device *dev, rg_buffer *args, uint64_t offset, const uint32_t block[3]);
 
 /* Textures. Formats are MTLPixelFormat values; rg_format_supported says which this layer maps (and its bytes per
  * pixel). Contents go in and out through gallium transfers, which wait for the GPU work that uses the texture. */
@@ -242,21 +250,11 @@ void rg_fill_buffer(rg_device *dev, rg_buffer *buf, uint64_t offset, uint64_t si
 
 /* ---- render (M5) ---- */
 
-/* the stages the rg_set_* calls bind into: the compute encoder binds CS, a render encoder VS|FS (a Vulkan
- * descriptor binding is visible to both stages; each stage's shader was compiled with the same slot numbers) */
-enum { RG_STAGE_VS = 1, RG_STAGE_FS = 2, RG_STAGE_CS = 4 };
+/* the stages the rg_set_* calls bind into: the compute encoder binds CS, a render encoder VS or FS */
+enum { RG_STAGE_VS = 1, RG_STAGE_FS = 2, RG_STAGE_CS = 4, RG_STAGE_DS = 8, RG_STAGE_HS = 16 }; /* DS, HS (416): domain, hull */
 void rg_bind_stages(rg_device *dev, uint32_t mask);
 
-/* a vertex (stage 0) or fragment (stage 1) shader from metal2vulkan SPIR-V */
-rg_shader *rg_shader_create(rg_device *dev, uint32_t stage, const uint32_t *words, uint32_t nwords, const char *entry,
-                            const rg_spec *spec, uint32_t nspec, const rg_binding *bindings, uint32_t nbindings);
 void rg_shader_destroy(rg_device *dev, rg_shader *sh);
-/* a render pipeline's vertex and fragment shaders compiled together and linked (unused varyings removed, inputs the
- * vertex shader leaves undefined folded in the fragment shader), as Turnip does; false if either fails */
-bool rg_shaders_create_linked(rg_device *dev, const uint32_t *vs_words, uint32_t vs_nwords, const char *vs_entry,
-                              const uint32_t *fs_words, uint32_t fs_nwords, const char *fs_entry, const rg_spec *spec,
-                              uint32_t nspec, const rg_binding *bindings, uint32_t nbindings, rg_shader **vs_out,
-                              rg_shader **fs_out);
 
 /* a render pipeline's fixed-function state: Vulkan values (VkBlendFactor, VkBlendOp, VkColorComponentFlags) */
 typedef struct rg_blend_rt {
@@ -336,11 +334,13 @@ void rg_set_scissor(rg_device *dev, uint32_t x, uint32_t y, uint32_t w, uint32_t
 void rg_set_viewport_index(rg_device *dev, uint32_t index, double x, double y, double w, double h, double znear,
                            double zfar);
 void rg_set_scissor_index(rg_device *dev, uint32_t index, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
-/* Vertex fetch (a pipeline's vertex descriptor, as metal2vulkan's vertex input state). vk_format: VkFormat; the
- * attributes feed the vertex shader's inputs in location order. */
+/* Vertex fetch (a pipeline's vertex descriptor). mtl_format: MTLVertexFormat; the attributes feed the vertex shader's
+ * inputs in location order. */
 typedef struct rg_vertex_attr {
-   uint32_t location, binding, vk_format, offset;
+   uint32_t location, binding, offset, mtl_format;
 } rg_vertex_attr;
+/* 402: whether MTLVertexFormat f can be fetched, and what the fetch gives: 0 floats, 1 unsigned, 2 signed integers; -1: no */
+int rg_vertex_format_class(rg_device *dev, uint32_t mtl_format);
 typedef struct rg_vertex_binding {
    uint32_t binding, stride, per_instance, divisor;
 } rg_vertex_binding;
@@ -362,9 +362,9 @@ void rg_bind_render(rg_device *dev, rg_shader *vs, rg_shader *fs, rg_render_stat
 void rg_draw(rg_device *dev, uint32_t mode, uint32_t first_vertex, uint32_t vertex_count, uint32_t instance_count,
              uint32_t base_instance);
 /* draws whose arguments the GPU reads (MTLDrawPrimitivesIndirectArguments / MTLDrawIndexedPrimitivesIndirectArguments
- * layouts); indices NULL for the non-indexed form */
+ * layouts); indices NULL for the non-indexed form; the arguments count from index first_index of the buffer */
 void rg_draw_indirect(rg_device *dev, uint32_t mode, rg_buffer *args, uint64_t offset, uint32_t draw_count, uint32_t stride,
-                      rg_buffer *indices, uint32_t index_size);
+                      rg_buffer *indices, uint32_t index_size, uint32_t first_index);
 /* index_size 2 or 4; first_index counts indices from the buffer's start */
 void rg_draw_indexed(rg_device *dev, uint32_t mode, rg_buffer *indices, uint32_t index_size, uint32_t first_index,
                      uint32_t index_count, int32_t base_vertex, uint32_t instance_count, uint32_t base_instance);

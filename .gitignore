@@ -25,3 +25,4 @@ ssbo[0-9]*.txt
 out-*/
 .DS_Store
 target/
+metal/src/ycbcr.metallib

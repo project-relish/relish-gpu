@@ -1,0 +1,32 @@
+From: relish-gpu
+Subject: freedreno: an indirect draw's index buffer offset, and the draw after an indirect one
+X-Relish-Cache-Id: same
+
+diff -ru a/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc b/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc	2026-12-28 16:31:53
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc	2026-12-28 16:31:53
+@@ -549,6 +549,11 @@
+    flush_streamout<CHIP>(ctx, cs, &emit);
+ 
+    fd_context_all_clean(ctx);
++
++   /* relish: CP_DRAW_INDIRECT_MULTI writes VFD_INDEX_OFFSET and VFD_INSTANCE_START_OFFSET itself (Turnip sends its own
++    * again after one, tu6_emit_empty_vs_params): the next draw sends them whatever it sent last */
++   if (is_indirect(DRAW))
++      ctx->last.dirty = true;
+ }
+ 
+ template <chip CHIP, fd6_pipeline_type PIPELINE>
+diff -ru a/src/gallium/drivers/freedreno/freedreno_draw.c b/src/gallium/drivers/freedreno/freedreno_draw.c
+--- a/src/gallium/drivers/freedreno/freedreno_draw.c	2026-12-28 16:31:53
++++ b/src/gallium/drivers/freedreno/freedreno_draw.c	2026-12-28 16:31:53
+@@ -334,6 +334,9 @@
+          info = &new_info;
+       } else {
+          indexbuf = info->index.resource;
++         /* relish: Metal's indexBufferOffset of an indirect draw, whose own arguments count from there (rg_draw_indirect) */
++         if (indirect && indirect->buffer)
++            index_offset = draws[0].start * info->index_size;
+       }
+    }
+ 

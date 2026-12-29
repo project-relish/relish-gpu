@@ -19,6 +19,7 @@
  * handlers were guesses before that table was read; one of them was wrong.
  */
 
+#include "relish_flags.h"
 #include "air_private.h"
 
 #include <string.h>
@@ -493,6 +494,25 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       r = nir_bcsel(&c->b, regular,
                     nir_fdiv(&c->b, nir_fsub(&c->b, ex, enx), nir_fadd(&c->b, ex, enx)),
                     a[0]);
+   } else if (strstr(op, "asinh") || strstr(op, "acosh") || strstr(op, "atanh")) {
+      /* (relish 402) by their logarithms, at 32 bits whatever the type (a half's logarithm near 1 has few bits left); near 0 the
+       * first two terms of the series instead, for the same reason */
+      nir_def *x = nir_f2f32(&c->b, a[0]), *x2 = nir_fmul(&c->b, x, x), *ax = nir_fabs(&c->b, x);
+      const double ln2 = 1.0 / M_LOG2E;
+      if (strstr(op, "acosh")) {
+         r = nir_fmul_imm(&c->b, nir_flog2(&c->b, nir_fadd(&c->b, x, nir_fsqrt(&c->b, nir_fadd_imm(&c->b, x2, -1.0)))), ln2);
+      } else if (strstr(op, "asinh")) {
+         /* sign(x) * log(1 + |x| + x^2 / (1 + sqrt(x^2 + 1))) */
+         nir_def *t = nir_fdiv(&c->b, x2, nir_fadd_imm(&c->b, nir_fsqrt(&c->b, nir_fadd_imm(&c->b, x2, 1.0)), 1.0));
+         nir_def *l = nir_flog2(&c->b, nir_fadd_imm(&c->b, nir_fadd(&c->b, ax, t), 1.0));
+         r = nir_bcsel(&c->b, nir_fge_imm(&c->b, ax, 0x1p-5), nir_fmul(&c->b, nir_fsign(&c->b, x), nir_fmul_imm(&c->b, l, ln2)),
+                       nir_fadd(&c->b, x, nir_fmul_imm(&c->b, nir_fmul(&c->b, x, x2), -1.0 / 6)));
+      } else {
+         nir_def *q = nir_fdiv(&c->b, nir_fadd_imm(&c->b, x, 1.0), nir_fsub_imm(&c->b, 1.0, x));
+         r = nir_bcsel(&c->b, nir_fge_imm(&c->b, ax, 0x1p-5), nir_fmul_imm(&c->b, nir_flog2(&c->b, q), 0.5 * ln2),
+                       nir_fadd(&c->b, x, nir_fmul_imm(&c->b, nir_fmul(&c->b, x, x2), 1.0 / 3)));
+      }
+      r = nir_f2fN(&c->b, r, a[0]->bit_size);
    } else if (!strcmp(op, "fast_exp") || !strcmp(op, "exp")) {
       /* the natural one: Apple's compiler names exp and exp2 separately */
       r = nir_fexp2(&c->b, nir_fmul_imm(&c->b, a[0], M_LOG2E));
@@ -568,7 +588,7 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       r = is_float ? nir_fmax(&c->b, a[0], a[1])
                    : (is_signed ? nir_imax(&c->b, a[0], a[1]) : nir_umax(&c->b, a[0], a[1]));
    } else if (!strcmp(op, "fast_fmin3") || !strcmp(op, "fmin3") ||
-              !strcmp(op, "fast_fmax3") || !strcmp(op, "fmax3")) {
+              !strcmp(op, "fast_fmax3") || !strcmp(op, "fmax3") || !strcmp(op, "min3") || !strcmp(op, "max3")) {
       /* The least or the greatest of THREE, which Metal spells min3/max3 and
        * the Adreno has an instruction for. Built out of the two-argument form
        * above rather than given one of its own, which is exact and not merely
@@ -666,9 +686,20 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       r = nir_ball(&c->b, a[0]);
    } else if (!strcmp(op, "any")) {
       r = nir_bany(&c->b, a[0]);
+   } else if (!strcmp(op, "quad_sum") || !strcmp(op, "quad_product") || !strcmp(op, "quad_min") || !strcmp(op, "quad_max")) {
+      /* (relish 402) over the four lanes of a quad-group, spelled out: exact whatever the SIMD-group's width */
+      nir_def *q[4];
+      for (unsigned i = 0; i < 4; i++)
+         q[i] = nir_quad_broadcast(&c->b, a[0], nir_imm_int(&c->b, i));
+      const nir_op rop = !strcmp(op, "quad_sum")       ? is_float ? nir_op_fadd : nir_op_iadd
+                         : !strcmp(op, "quad_product") ? is_float ? nir_op_fmul : nir_op_imul
+                         : !strcmp(op, "quad_min")     ? is_float ? nir_op_fmin : is_signed ? nir_op_imin : nir_op_umin
+                                                       : is_float ? nir_op_fmax : is_signed ? nir_op_imax : nir_op_umax;
+      r = nir_build_alu2(&c->b, rop, nir_build_alu2(&c->b, rop, q[0], q[1]), nir_build_alu2(&c->b, rop, q[2], q[3]));
    } else if (!strcmp(op, "simd_sum") || !strcmp(op, "simd_min") ||
               !strcmp(op, "simd_max") || !strcmp(op, "simd_prefix_exclusive_sum") ||
-              !strcmp(op, "simd_prefix_inclusive_sum")) {
+              !strcmp(op, "simd_prefix_inclusive_sum") || !strcmp(op, "simd_product") ||
+              !strcmp(op, "simd_prefix_exclusive_product") || !strcmp(op, "simd_prefix_inclusive_product")) {
       /* A REDUCTION OVER THE SIMD GROUP, given to every lane. NIR's reduce with
        * cluster_size 0 is that, and ir3 has it (nir_intrinsic_reduce in
        * ir3_compiler_nir.c, emit_intrinsic_reduce) and splits a vector into
@@ -699,13 +730,15 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
          rop = is_float ? nir_op_fmin : is_signed ? nir_op_imin : nir_op_umin;
       else if (!strcmp(op, "simd_max"))
          rop = is_float ? nir_op_fmax : is_signed ? nir_op_imax : nir_op_umax;
+      else if (strstr(op, "product")) /* (relish 402) */
+         rop = is_float ? nir_op_fmul : nir_op_imul;
       air_note(c, "air.%s is taken over the SIMD group this implementation has, which "
                   "is not Metal's 32 lanes: ir3 runs 64 or 128 of them on this "
                   "hardware, so the result is a reduction over more lanes than the "
                   "shader was compiled for", op);
-      r = !strcmp(op, "simd_prefix_exclusive_sum")
+      r = !strncmp(op, "simd_prefix_exclusive_", 22)
              ? nir_exclusive_scan(&c->b, a[0], .reduction_op = rop)
-          : !strcmp(op, "simd_prefix_inclusive_sum")
+          : !strncmp(op, "simd_prefix_inclusive_", 22)
              ? nir_inclusive_scan(&c->b, a[0], .reduction_op = rop)
              : nir_reduce(&c->b, a[0], .reduction_op = rop);
    } else if (!strcmp(op, "normalize_function_constant_predicate")) {
@@ -976,6 +1009,34 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
     * can make a wrong compare-exchange show, and an atomic that is only
     * compiled is the one kind this project will not claim.
     */
+#if RELISH_SHADERS
+   /* (relish 409) as the note above lays it out; relish-offline's CPU run is the check (values.metal, cas) */
+   if (!strcmp(op, "cmpxchg")) {
+      uint64_t success = 1, failure = 1;
+      struct air_val *ev = in->num_operands > 5 ? air_get(c, in->operands[2]) : NULL;
+      nir_def *want = in->num_operands > 5 ? air_get_ssa(c, in->operands[3]) : NULL;
+      if (!ev || !want)
+         return air_error(c, "intrinsic: air.atomic.%s.cmpxchg without its operands", where);
+      if (ev->kind != AIR_VAL_PTR || !air_const_uint(in->operands[4], &success) || !air_const_uint(in->operands[5], &failure) || success ||
+          failure)
+         return air_error(c, "intrinsic: air.atomic.%s.cmpxchg with a memory order other than relaxed", where);
+      nir_def *expected = air_load_ptr(c, ev->ptr, in->base.type, 0);
+      if (!expected)
+         return false;
+      nir_def *old;
+      if (shared)
+         old = nir_shared_atomic_swap(&c->b, want->bit_size, off, expected, want, .atomic_op = nir_atomic_op_cmpxchg);
+      else if (p.class == AIR_PTR_SSBO)
+         old = nir_ssbo_atomic_swap(&c->b, want->bit_size, nir_imm_int(&c->b, p.binding), off, expected, want,
+                                    .atomic_op = nir_atomic_op_cmpxchg);
+      else
+         return air_error(c, "intrinsic: a compare-exchange on a pointer that is not a buffer");
+      if (!air_store_ptr(c, ev->ptr, old, 0))
+         return false;
+      air_set(c, &in->base, air_val_ssa(c, old));
+      return true;
+   }
+#endif
    if (!strcmp(op, "cmpxchg"))
       return air_error(c, "intrinsic: air.atomic.%s.cmpxchg -- compare-exchange, whose "
                           "result is the old value and whose `expected` is a pointer "
@@ -1465,74 +1526,44 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
       return true;
    }
 
-   if (!strcmp(op, "simd_shuffle_and_fill_down") ||
-       !strcmp(op, "simd_shuffle_and_fill_up")) {
-      /* REFUSED BY NAME, and the refusal says where the answer is rather than
-       * that there is none -- which is the difference between a wall and a
-       * shrug, and this one has an address.
-       *
-       * The signature is Apple's: metal_simdgroup on this device declares
-       * `simd_shuffle_and_fill_down(T data, T filling_data, ushort delta,
-       * ushort modulo)` and a two-argument overload that passes
-       * `__metal_get_simdgroup_size()` as the modulo. So `modulo` is a WINDOW
-       * width, and the operation shuffles within a window of that many lanes
-       * and takes `filling_data` where the source lane would leave it. What the
-       * header does not state is which lane of `filling_data` it takes, and the
-       * two readings -- the lane `delta` from the window's start, or the same
-       * lane the shuffle would have had, counted on past the window -- give
-       * different answers for every call.
-       *
-       * And the modulo is not a formality that could be ignored: Apple's own
-       * calls pass a LITERAL. CMISharpnessScore::sharpnessScoreCalculatorFloat
-       * passes 32 twice and 4 once; FRC's modules pass 4, 8 and a runtime
-       * value. A literal 32 is Apple's group width written into the shader, and
-       * on a 64- or 128-lane group a plain shuffle crosses that window instead
-       * of filling at it, which is a wrong value and not an undefined one. A
-       * literal 4 is not the group width at all and would be wrong on an Apple
-       * GPU too if it were read as one.
-       *
-       * WHERE THE ANSWER IS: AGXCompilerCore in this device's own cache lowers
-       * it, and the symbols are not hidden --
-       * `AGCLLVMGen::TargetLowerer::buildShuffleAndFill` (`0x1bbefa8a4`),
-       * `...::buildShuffleAndFillCore` (`0x1bbefaa1c`) and
-       * `...::buildShuffleAndFillIfModuloIsAlpha` (`0x1bbefaf74`). The first
-       * reads one byte at offset 0x10 of the `modulo` operand -- where
-       * `llvm::Value` keeps its SubclassID -- and takes `...Core` for one value
-       * of it and `...IfModuloIsAlpha` for the rest, so a constant modulo has a
-       * path of its own, which is the path every call in this image takes. That
-       * binary also carries the string `AGC_SIMD_ROTATE_AS_SHUFFLE_AND_FILL`,
-       * which is why the rotate refusal below is this same wall and not another
-       * one. Reading `...Core` out is what would settle the fill's source lane;
-       * it has not been read, and inventing the formula instead is the thing
-       * this frontend does not do (docs/air.md 10.3).
-       */
-      /* INSIDE air_error's 255 BYTES, counted rather than hoped: the name is 30
-       * of them and the tail is 198, so the whole sentence arrives. The detail
-       * that does not fit is the comment above and docs/air.md 10.3.
-       */
-      return air_error(c, "intrinsic: air.%s -- the `modulo` lane window (Apple passes "
-                          "32, 4 and 8). Which lane of `filling_data` fills is settled "
-                          "by AGXCompilerCore buildShuffleAndFillCore 0x1bbefaa1c, "
-                          "unread: docs/air.md 10.3", n->part[0]);
+   if (!strcmp(op, "simd_shuffle_and_fill_down") || !strcmp(op, "simd_shuffle_and_fill_up")) {
+      /* (relish 402) (data, filling_data, delta, modulo). What fills was unknown here; measured on an Apple GPU (an M1 Pro, macOS
+       * 27.2, 2026-12-28, tools/offline/tests/simd.sh), deltas 0 to 16 in windows of 4 to 32: the group is cut into windows of
+       * `modulo` lanes, and lane l takes
+       *   down: data of l + delta while that is in its window, else filling_data of l + delta - modulo
+       *   up:   data of l - delta while that is in its window, else filling_data of l - delta + modulo
+       * so filling_data continues data as the next window would. The windows are the shader's own, so a wider group than Apple's
+       * 32 lanes only has more of them. */
+      const bool down = !strcmp(op, "simd_shuffle_and_fill_down");
+      if (in->num_operands < 5)
+         return air_error(c, "intrinsic: air.%s with %u arguments", n->part[0], in->num_operands - 1);
+      nir_def *fill = air_get_ssa(c, in->operands[2]);
+      nir_def *delta = fill ? air_get_ssa(c, in->operands[3]) : NULL;
+      nir_def *mod = delta ? air_get_ssa(c, in->operands[4]) : NULL;
+      if (!mod)
+         return false;
+      delta = nir_u2u32(&c->b, delta);
+      mod = nir_u2u32(&c->b, mod);
+      nir_def *place = nir_umod(&c->b, nir_load_subgroup_invocation(&c->b), mod), *rest = nir_isub(&c->b, mod, delta);
+      nir_def *inside = down ? nir_ult(&c->b, place, rest) : nir_uge(&c->b, place, delta);
+      nir_def *own = down ? nir_shuffle_down(&c->b, a0, delta) : nir_shuffle_up(&c->b, a0, delta);
+      nir_def *next = down ? nir_shuffle_up(&c->b, fill, rest) : nir_shuffle_down(&c->b, fill, rest);
+      air_set(c, &in->base, air_val_ssa(c, nir_bcsel(&c->b, inside, own, next)));
+      return true;
    }
 
    if (!strcmp(op, "simd_shuffle_rotate_down") || !strcmp(op, "simd_shuffle_rotate_up")) {
-      /* A rotation inside the SIMD group: `(lane + delta) mod modulo`, which
-       * names a different lane at 32 than at 64 in EVERY lane rather than only
-       * near the edge. NIR has nir_rotate and ir3 lowers it
-       * (lower_rotate_clustered_to_shuffle), so the operation exists on both
-       * sides; what does not exist here is the window to rotate within.
-       *
-       * It is the fill's wall and not a second one, which Apple's own compiler
-       * says rather than this file inferring it: AGXCompilerCore carries
-       * `AGC_SIMD_ROTATE_AS_SHUFFLE_AND_FILL`, so the rotate is built out of
-       * the operation above. No module of either the corpus or the image calls
-       * one, so this is a refusal with no customer rather than a gap in reach.
-       */
-      return air_error(c, "intrinsic: air.%s -- a rotation in the SIMD group, which "
-                          "AGXCompilerCore builds out of shuffle-and-fill "
-                          "(AGC_SIMD_ROTATE_AS_SHUFFLE_AND_FILL), so it is that "
-                          "operation's wall: docs/air.md 10.3", n->part[0]);
+      /* (relish 402) lane l takes the value of l + delta (down) or l - delta (up), round the end of the group: measured with the
+       * above. The group here has its own size, as [[threads_per_simdgroup]] says. */
+      nir_def *delta = air_get_ssa(c, in->operands[2]);
+      if (!delta)
+         return false;
+      nir_def *size = nir_load_subgroup_size(&c->b), *lane = nir_load_subgroup_invocation(&c->b);
+      delta = nir_umod(&c->b, nir_u2u32(&c->b, delta), size);
+      if (!strcmp(op, "simd_shuffle_rotate_up"))
+         delta = nir_isub(&c->b, size, delta);
+      air_set(c, &in->base, air_val_ssa(c, nir_shuffle(&c->b, a0, nir_umod(&c->b, nir_iadd(&c->b, lane, delta), size))));
+      return true;
    }
 
    if (!strcmp(op, "quad_shuffle") || !strcmp(op, "quad_broadcast")) {
@@ -2223,7 +2254,14 @@ tex_coord_and_layer(struct air_ctx *c, const struct air_inst *in,
    if (!is_float)
       coord = nir_u2u32(&c->b, coord);
 
-   if (t->is_array) {
+#if RELISH_MORE
+   /* (relish 415) a cube written: the face is an argument of its own, air.write_texture_cube(ptr, <2 x i32>, i32 face, value, i32 lod,
+    * i32), and NIR's image of a cube has it last in the coordinate */
+   const bool face = t->dim == GLSL_SAMPLER_DIM_CUBE && !t->is_array && (!strcmp(t->op, "write") || (RELISH_GAPS && !strcmp(t->op, "read")));
+#else
+   const bool face = false;
+#endif
+   if (t->is_array || face) {
       if (in->num_operands <= *arg) {
          air_error(c, "intrinsic: air.%s without the array index its signature has",
                    n->part[0]);
@@ -2417,7 +2455,13 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
     * and every call in the corpus passes 1. What else it can be is not known
     * from the data, so anything else is refused rather than assumed.
     */
-   if (t.depth) {
+   if (t.depth
+#if RELISH_MORE
+       /* (relish 415) the size queries have none: air.get_width_depth_2d(ptr, i32 lod), as in ComputeRefinementWeight; a lod of 0 was
+        * refused as "aspect 0" and a lod of 1 taken for the aspect */
+       && strcmp(t.op, "get")
+#endif
+   ) {
       uint64_t plane;
       if (!tex_flag(c, in, arg, &plane))
          return false;
@@ -2508,7 +2552,15 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
 
    /* the iOS 27 read's offset, after the coordinate: a fetch at coordinate + offset */
    nir_def *read_offset = NULL;
-   if (read_sampled) {
+   if (read_sampled
+#if RELISH_MORE
+       /* (relish 415) a multisampled texture's read has none: (ptr, ptr sampler, <2 x i32>, i32 sample, i32 flags) */
+       && !t.is_ms
+#if RELISH_GAPS
+       && t.dim != GLSL_SAMPLER_DIM_CUBE /* (nor a cube's) */
+#endif
+#endif
+   ) {
       if (in->num_operands <= arg)
          return air_error(c, "intrinsic: air.%s without its offset", n->part[0]);
       read_offset = air_get_ssa(c, in->operands[arg++]);
@@ -2718,7 +2770,11 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
                                        .src = nir_src_for_ssa(nir_u2u32(&c->b, read_offset)) };
    }
 
+   const bool faces = RELISH_GAPS && t.dim == GLSL_SAMPLER_DIM_CUBE && !t.is_array && !strcmp(t.op, "read");
+   if (faces) /* (relish 421) there is no fetch from a cube: from the array its faces are */
+      t.dim = GLSL_SAMPLER_DIM_2D, t.is_array = true;
    nir_tex_instr *tex_instr = nir_tex_instr_create(c->nir, nsrc);
+   tex_instr->backend_flags = faces ? AIR_TEX_FACES : 0;
    tex_instr->op = op;
    tex_instr->sampler_dim = t.dim;
    tex_instr->is_array = t.is_array;

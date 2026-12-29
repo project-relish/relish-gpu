@@ -72,6 +72,7 @@ bool darwin_stats_take(uint64_t count[32], uint64_t ns[32], uint64_t max_ns[32])
 uint64_t darwin_thread_wait_ns(void);
 uint64_t darwin_now_ns(void);
 void darwin_flush_pending(void); /* 353 */
+bool darwin_memory_ready(void); /* 417 */
 uint32_t darwin_fence_near(uint64_t t_ns, int after);
 uint32_t darwin_others_between(uint64_t t0_ns, uint64_t t1_ns, uint32_t *ours);
 const char *darwin_method_name(unsigned method);

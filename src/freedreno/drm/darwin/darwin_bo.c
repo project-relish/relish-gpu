@@ -10,6 +10,7 @@
 #include <mach/mach.h>
 
 #include "darwin_priv.h"
+#include "compiler/air/relish_flags.h"
 
 #include <stdio.h>
 #include "util/os_time.h"
@@ -266,9 +267,122 @@ um_bo_new(struct fd_device *dev, uint32_t size)
    return bo;
 }
 
+#if RELISH_SPARE
+/*
+ * 417: freedreno checks none of its small buffers (a shader's code, texture and binding state): refused for good, every one of them ended the
+ * process. A few are kept back. When the kernel refuses a small buffer, one of these is given, at once, and what was being recorded
+ * ends as it should; until they could all be made again, darwin_memory_ready is false and relish starts nothing new (an encoder's
+ * command buffer fails with an error, a pipeline is not made).
+ */
+static const uint32_t spare_sizes[] = {16384, 16384, 16384, 16384, 16384, 16384, 16384, 16384, 65536, 65536, 131072};
+static struct { uint64_t handle, iova; } spare[ARRAY_SIZE(spare_sizes)];
+static simple_mtx_t spare_lock = SIMPLE_MTX_INITIALIZER;
+static bool spare_whole;
+static struct fd_device *spare_dev;
+
+static struct fd_bo *
+spare_take(struct fd_device *dev, uint32_t size)
+{
+   struct fd_bo *bo = NULL;
+   simple_mtx_lock(&spare_lock);
+   for (unsigned i = 0; i < ARRAY_SIZE(spare_sizes) && !bo && spare_dev == dev; i++) {
+      if (!spare[i].handle || spare_sizes[i] < size)
+         continue;
+      struct darwin_bo *db = calloc(1, sizeof(*db));
+      if (!db)
+         break;
+      bo = &db->base;
+      db->kernel_handle = spare[i].handle;
+      bo->size = spare_sizes[i];
+      bo->handle = (uint32_t)spare[i].handle;
+      bo->iova = spare[i].iova;
+      bo->funcs = &funcs;
+      fd_bo_init_common(bo, dev);
+      spare[i].handle = 0;
+      p_atomic_set(&spare_whole, false);
+   }
+   simple_mtx_unlock(&spare_lock);
+   return bo;
+}
+
+/* a wait that ended without memory is not begun again for two seconds: a process that makes 64 textures would stand for a minute */
+static uint64_t waited_in_vain;
+static unsigned
+wait_rounds(void)
+{
+   const uint64_t vain = p_atomic_read(&waited_in_vain);
+   return vain && os_time_get_nano() - vain < 2000000000ull ? 0 : 50;
+}
+
+static bool spare_fill(struct fd_device *dev);
+
+/* whether new work may begin: the buffers kept back are all there, or could be made now, or within a second */
+bool
+darwin_memory_ready(void)
+{
+   struct fd_device *dev = p_atomic_read(&spare_dev);
+   if (!dev || p_atomic_read(&spare_whole) || spare_fill(dev))
+      return true;
+   const unsigned rounds = wait_rounds();
+   for (unsigned i = 0; i < rounds; i++) {
+      usleep(20000);
+      if (spare_fill(dev))
+         return true;
+   }
+   if (rounds)
+      p_atomic_set(&waited_in_vain, os_time_get_nano());
+   note_refused("new GPU work", 0, 0xe00002bd);
+   return false;
+}
+
+static bool
+spare_fill(struct fd_device *dev)
+{
+   bool whole = true;
+   darwin_reap(dev, false);
+   simple_mtx_lock(&spare_lock);
+   for (unsigned i = 0; i < ARRAY_SIZE(spare_sizes) && whole; i++) {
+      if (spare[i].handle)
+         continue;
+      const uint64_t iova = alloc_iova(dev, spare_sizes[i]);
+      struct NativeAdrenoAbiBoAlloc alloc = {.bytes = spare_sizes[i], .align_log2 = 12, .contiguous = 0};
+      struct NativeAdrenoAbiBoAllocReply reply = {0};
+      if (!iova || darwin_call(dev, NativeAdrenoMethodBoAlloc, &alloc, sizeof(alloc), &reply, sizeof(reply)) != KERN_SUCCESS) {
+         if (iova)
+            darwin_free_iova(dev, iova, spare_sizes[i]);
+         whole = false;
+         break;
+      }
+      struct NativeAdrenoAbiBoMap map = {.handle = reply.handle, .iova = iova, .permissions = 3u, .writeback = 0, .shareability = 2};
+      struct NativeAdrenoAbiBoMapReply mapped = {0};
+      if (darwin_call(dev, NativeAdrenoMethodBoMap, &map, sizeof(map), &mapped, sizeof(mapped)) != KERN_SUCCESS) {
+         struct NativeAdrenoAbiBoFree undo = {.handle = reply.handle};
+         darwin_call(dev, NativeAdrenoMethodBoFree, &undo, sizeof(undo), NULL, 0);
+         darwin_free_iova(dev, iova, spare_sizes[i]);
+         whole = false;
+         break;
+      }
+      spare[i].handle = reply.handle;
+      spare[i].iova = iova;
+   }
+   p_atomic_set(&spare_whole, whole);
+   simple_mtx_unlock(&spare_lock);
+   return whole;
+}
+#else
+bool
+darwin_memory_ready(void)
+{
+   return true;
+}
+#endif
+
 struct fd_bo *
 darwin_bo_new(struct fd_device *dev, uint32_t size, uint32_t flags)
 {
+#if RELISH_SPARE
+   p_atomic_set(&spare_dev, dev);
+#endif
    size = align(size, 4096);
    if (to_darwin_device(dev)->um) {
       struct fd_bo *um = um_bo_new(dev, size);
@@ -301,14 +415,33 @@ darwin_bo_new(struct fd_device *dev, uint32_t size, uint32_t flags)
          return um;
       }
    }
+#if RELISH_SPARE
+   if (kr != KERN_SUCCESS) {
+      struct fd_bo *bo = spare_take(dev, size);
+      if (bo) {
+         note_refused("BoAlloc (one kept back was used)", size, kr);
+         darwin_free_iova(dev, iova, size);
+         return bo;
+      }
+   }
+#endif
    /* 395: freedreno does not check its small state buffers and crashes on a refused one (backboardd in
     * fd6_build_bindless_state, FitnessWidget, 2026-12-27, the pool empty for a moment in a respring). Up to a second for
     * others to give memory back; textures, which relish refuses cleanly, are larger and do not wait. */
-   for (unsigned i = 0; i < 50 && kr == 0xe00002bd && size <= (1u << 20); i++) {
+#if RELISH_SPARE
+   const unsigned rounds = wait_rounds();
+#else
+   const unsigned rounds = 50;
+#endif
+   for (unsigned i = 0; i < rounds && kr == 0xe00002bd && size <= (1u << 20); i++) {
       usleep(20000);
       darwin_reap(dev, true);
       kr = darwin_call(dev, NativeAdrenoMethodBoAlloc, &alloc, sizeof(alloc), &reply, sizeof(reply));
    }
+#if RELISH_SPARE
+   if (rounds && kr == 0xe00002bd && size <= (1u << 20))
+      p_atomic_set(&waited_in_vain, os_time_get_nano());
+#endif
    if (kr != KERN_SUCCESS) {
       ERROR_MSG("BoAlloc(%u) failed: 0x%x", size, kr);
       note_refused("BoAlloc", size, kr);

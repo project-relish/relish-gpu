@@ -1,6 +1,6 @@
 /*
  * relish-air-warm: precompile (327). Every Metal pipeline a relish process has drawn with leaves a recipe in
- * /var/local/relish-shader-cache/air-recipes (AIR pipelines and metal2vulkan's linked ones); this builds all of them
+ * /var/local/relish-shader-cache/air-recipes (render pipelines and kernels); this builds all of them
  * into the installed build's shader caches (relish's linked-NIR cache, ir3's disk cache of compiled variants), so the
  * processes that start after it -- backboardd after a respring, iconservicesagent each time iOS starts it again --
  * load their shaders instead of compiling them. Run it after tools/m5/install-plugin-ios.sh and before the respring:

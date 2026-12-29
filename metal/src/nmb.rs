@@ -100,7 +100,7 @@ fn thread_kind() -> usize {
 static HOLDS: Mutex<Vec<(&'static str, u64, u64, u64)>> = Mutex::new(Vec::new());
 
 /// 342: every 8th entry of a thread is timed (each clock read is a kernel trap on the phone), counted 8 times
-const HOLD_SAMPLE: u64 = 8;
+const HOLD_SAMPLE: u64 = if crate::flags::CHEAP { 64 } else { 8 };
 
 fn hold_sampled() -> bool {
     thread_local! { static N: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
@@ -334,6 +334,82 @@ pub(crate) fn replay_yield() {
     YIELDS.lock().unwrap_or_else(|e| e.into_inner()).0 += 1;
 }
 
+/// 410: runtime_flag without a lock or a search: a table by the string's address. One call in 512 looks at the clock, and once a second
+/// has passed that call looks at every switch's file (so a rarely asked one is no longer the last to know).
+mod switches {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
+    const N: usize = 256;
+    static KEYS: [AtomicUsize; N] = [const { AtomicUsize::new(0) }; N];
+    static ON: [AtomicBool; N] = [const { AtomicBool::new(false) }; N];
+    static KNOWN: Mutex<Vec<(&'static str, usize)>> = Mutex::new(Vec::new());
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    static CALLS: AtomicU32 = AtomicU32::new(0);
+
+    /// (two strings may begin at one address: the length is part of the key)
+    fn key(name: &'static str) -> usize {
+        name.as_ptr() as usize ^ name.len() << 48
+    }
+    fn there(name: &str) -> bool {
+        std::path::Path::new(&format!("/var/local/relish-nmb-{name}")).exists()
+    }
+    pub fn on(name: &'static str) -> bool {
+        if CALLS.fetch_add(1, Relaxed) % 512 == 511 {
+            look();
+        }
+        let k = key(name);
+        let first = (k ^ k >> 7 ^ k >> 48) % N;
+        for i in (first..N).chain(0..first) {
+            match KEYS[i].load(Acquire) {
+                0 => break,
+                have if have == k => return ON[i].load(Relaxed),
+                _ => {}
+            }
+        }
+        // the first time this string is asked for
+        let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+        let on = there(name);
+        if on {
+            note(&format!("switch {name}: on"));
+        }
+        for i in (first..N).chain(0..first) {
+            let have = KEYS[i].load(Acquire);
+            if have == k {
+                break;
+            }
+            if have == 0 {
+                ON[i].store(on, Relaxed);
+                KEYS[i].store(k, Release);
+                known.push((name, i));
+                break;
+            }
+        }
+        on
+    }
+    fn look() {
+        let Ok(mut last) = LAST.try_lock() else { return };
+        if last.is_some_and(|t| t.elapsed().as_millis() < 1000) {
+            return;
+        }
+        *last = Some(Instant::now());
+        let known = KNOWN.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for (name, i) in known {
+            let on = there(name);
+            if ON[i].swap(on, Relaxed) != on {
+                note(&format!("switch {name}: {}", if on { "on" } else { "off" }));
+            }
+        }
+    }
+}
+
+/// 410: the driver lock for the completion thread, which nobody waits for in a hurry: asleep at once, no spinning
+fn big_patient() -> MutexGuard<'static, ()> {
+    if !crate::flags::CHEAP || debug() {
+        return big();
+    }
+    unyielded(BIG.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// The driver lock. With debug on, a wait over 50 ms is noted with the thread that held it.
 fn big() -> MutexGuard<'static, ()> {
     if !debug() {
@@ -374,6 +450,9 @@ fn big() -> MutexGuard<'static, ()> {
 /// A switch flipped at run time with a file: /var/local/relish-nmb-NAME present = on. Looked at again at most once a
 /// second, so one boot can try several things (touch / rm the file and watch the screen). A change is noted.
 pub(crate) fn runtime_flag(name: &'static str) -> bool {
+    if crate::flags::CHEAP {
+        return switches::on(name);
+    }
     static FLAGS: Mutex<Vec<(&'static str, Instant, bool)>> = Mutex::new(Vec::new());
     // the clock is read every 64th call only: a clock read is a trap into the kernel on the phone, and these are
     // asked per draw and per commit (1% of backboardd in an iOS profile, 2026-12-13)
@@ -510,7 +589,7 @@ pub(crate) fn slow_clock() -> Option<Instant> {
 }
 
 /// Compiles inside the commit being replayed (frametimes, 2026-12-13): count and milliseconds of shader compiles
-/// (spirv_to_nir + ir3), render pipeline variants, compute pipeline variants and binding plans (metal2vulkan). launch
+/// (AIR to ir3), render pipeline variants, compute pipeline variants (the last count is unused since 404). launch
 /// clears them at its start; launch runs under the big lock, so only that commit's compiles land here.
 pub(crate) const COMPILE_NAMES: [&str; 4] = ["shaders", "render variants", "compute variants", "binding plans"];
 pub(crate) static COMPILES: Mutex<[(u32, f64); 4]> = Mutex::new([(0, 0.0); 4]);
@@ -699,13 +778,19 @@ fn entry_impl<T, F: FnOnce() -> Result<T>>(fail: T, f: F, polite: bool) -> T {
     // reads an entry, each a kernel trap on the phone; their lock waits are still counted (big)
     // 345: and of the rest every 4th a thread makes (clock reads were still ~1% of backboardd's samples in
     // prof344-switcher.txt): the slow-entry counts are of that sample
-    let timed = !std::any::type_name::<F>().contains("_set_") && {
+    let sampled = |every: u32| {
         thread_local! { static N: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
         N.with(|n| {
             let v = n.get().wrapping_add(1);
             n.set(v);
-            v % 4 == 0
+            v % every == 0
         })
+    };
+    // (410: counted first, the name searched only for one that would be timed)
+    let timed = if crate::flags::CHEAP {
+        sampled(32) && !std::any::type_name::<F>().contains("_set_")
+    } else {
+        !std::any::type_name::<F>().contains("_set_") && sampled(4)
     };
     let t0 = if timed { Some(Instant::now()) } else { None };
     let w0 = unsafe { crate::ffi::darwin_thread_wait_ns() };
@@ -904,6 +989,8 @@ enum ComputeCmd {
     /// setImageblockWidth:height: (392)
     Imageblock(u32, u32),
     Dispatch([u32; 3], [u32; 3], bool),
+    /// 408: the arguments' buffer and offset, threads per threadgroup
+    DispatchIndirect(Buffer, u64, [u32; 3]),
 }
 
 enum RenderCmd {
@@ -929,6 +1016,10 @@ enum RenderCmd {
     Gl(crate::ffi::rg_gl, [u32; 2]),
     /// setDepthBias:slopeScale:clamp:
     DepthBias(f32, f32, f32),
+    /// 416: patches; setTessellationFactorBuffer:offset:instanceStride:, setTessellationFactorScale:
+    Patches(Box<crate::render::PatchDraw>),
+    TessFactors(Option<(Buffer, u64, u64)>),
+    TessScale(f32),
 }
 
 enum BlitCmd {
@@ -1011,6 +1102,8 @@ pub struct NmbEncoder {
     kind: EncKind,
     /// the buffer each (stage, index) slot was last given, for setBufferOffset
     slots: HashMap<(u32, u32), Buffer>,
+    /// 406: where among the commands each buffer index was last bound (32 a stage), and what the last draw's argument buffers held
+    args: Option<Box<([u32; 96], u64)>>,
 }
 
 enum EncKind {
@@ -1431,7 +1524,7 @@ fn completer() -> &'static Mutex<std::sync::mpsc::Sender<InFlight>> {
                     }
                     let t_flush = now();
                     {
-                        let _g = big();
+                        let _g = big_patient();
                         let held = hold_sampled().then(Instant::now);
                         let (mut cb, recorded) = job.cb.0;
                         if let Some(g) = gpu_wall.filter(|g| *g > 40.0) {
@@ -1467,7 +1560,15 @@ fn completer() -> &'static Mutex<std::sync::mpsc::Sender<InFlight>> {
                             m.mirror_out();
                         }
                         drop(job.mirrors);
-                        drop(recorded);
+                        if crate::flags::CHEAP {
+                            for r in recorded {
+                                if let Recorded::Render(_, cmds) = r {
+                                    keep_cmds(cmds);
+                                }
+                            }
+                        } else {
+                            drop(recorded);
+                        }
                         drop(cb);
                         let mut st = job.shared.state.lock().unwrap_or_else(|e| e.into_inner());
                         *st = (if error.is_some() { 5 } else { 4 }, error);
@@ -1852,7 +1953,7 @@ pub unsafe extern "C" fn nmb_library_new(d: *mut NmbDevice, bytes: *const c_void
         let data = unsafe { std::slice::from_raw_parts(bytes as *const u8, length) };
         let mut lib = unsafe { obj(d, "device") }?.dev.new_library_with_data(data)?;
         // /var/local/relish-nmb-dump-libs: each library to /tmp/relish-lib-HASH.metallib once, with its function names
-        // in the log (for running metal2vulkan's own CLI on a function that comes out wrong; local files only)
+        // in the log (for relish-offline on a function that comes out wrong; local files only)
         if runtime_flag("dump-libs") {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -1897,7 +1998,7 @@ fn function(lib: &Library, name: *const c_char, constants: FunctionConstantValue
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_function_new(l: *mut NmbLibrary, name: *const c_char) -> *mut NmbFunction {
-    entry(std::ptr::null_mut(), || Ok(boxed(function(&unsafe { obj(l, "library") }?.lib, name, FunctionConstantValues::defaults())?)))
+    entry(std::ptr::null_mut(), || Ok(boxed(function(&unsafe { obj(l, "library") }?.lib, name, FunctionConstantValues::default())?)))
 }
 
 #[repr(C)]
@@ -1917,12 +2018,11 @@ pub unsafe extern "C" fn nmb_function_new_specialized(
     count: u32,
 ) -> *mut NmbFunction {
     entry(std::ptr::null_mut(), || {
-        let mut values = FunctionConstantValues::defaults();
+        let mut values = FunctionConstantValues::default();
         let list = if count == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(constants, count as usize) } };
         for c in list {
-            let ty = mtl::DataType::try_from(c.ty as u32)?;
             let bytes = unsafe { std::slice::from_raw_parts(c.bytes as *const u8, c.length as usize) }.to_vec();
-            let v = FunctionConstantValue::new(ty, bytes);
+            let v = FunctionConstantValue::new(c.ty as u32, bytes);
             values = if c.name.is_null() {
                 values.with_index(c.index as u32, v)
             } else {
@@ -1961,7 +2061,7 @@ pub unsafe extern "C" fn nmb_compute_pipeline_new(d: *mut NmbDevice, f: *mut Nmb
     let ready = kernel_ready(d, || Ok(unsafe { obj(f, "function") }?.desc.clone()));
     entry(std::ptr::null_mut(), || {
         let func = unsafe { obj(f, "function") }?;
-        let pso = unsafe { obj(d, "device") }?.dev.new_compute_pipeline_state_ready(func.desc.clone(), ready)?;
+        let pso = unsafe { obj(d, "device") }?.dev.new_compute_pipeline_state_ready(ready)?;
         note_compute_pipeline(&pso, func.alias.as_deref().unwrap_or(&func.name));
         capture_note_compute(pso.id(), func, Vec::new());
         Ok(boxed(NmbComputePipeline { pso }))
@@ -1969,20 +2069,20 @@ pub unsafe extern "C" fn nmb_compute_pipeline_new(d: *mut NmbDevice, f: *mut Nmb
 }
 
 /// 391: a compute pipeline's kernel translated and compiled without the driver lock held (as prewarm_render_pipeline): the
-/// description is read under it, briefly. None: metal2vulkan's to do, or an error the caller comes to by itself.
-fn kernel_ready(d: *mut NmbDevice, desc: impl FnOnce() -> Result<metal2vulkan::pipeline::FunctionDescriptor>) -> Option<crate::KernelReady> {
+/// description is read under it, briefly.
+fn kernel_ready(d: *mut NmbDevice, desc: impl FnOnce() -> Result<FunctionDescriptor>) -> Result<crate::KernelReady> {
     let (dev, desc) = {
         let _g = big();
-        catch_unwind(AssertUnwindSafe(|| -> Option<_> { Some((unsafe { obj(d, "device") }.ok()?.dev.raw_device(), desc().ok()?)) })).ok().flatten()?
+        catch_unwind(AssertUnwindSafe(|| -> Result<_> { Ok((unsafe { obj(d, "device") }?.dev.raw_device(), desc()?)) })).unwrap_or_else(|_| Err("a panic reading the kernel's description".into()))?
     };
-    catch_unwind(AssertUnwindSafe(|| crate::KernelReady::new(dev, &desc))).ok().flatten()
+    catch_unwind(AssertUnwindSafe(|| crate::KernelReady::new(dev, &desc))).unwrap_or_else(|_| Err("a panic translating the kernel".into()))
 }
 
 /// A compute pipeline descriptor's function with its linked ones.
-fn compute_function(desc: &NmbComputePipelineDescriptor) -> Result<metal2vulkan::pipeline::FunctionDescriptor> {
+fn compute_function(desc: &NmbComputePipelineDescriptor) -> Result<FunctionDescriptor> {
     let mut fdesc = unsafe { obj(desc.function, "function") }?.desc.clone();
     if desc.linked_count != 0 || desc.private_linked_count != 0 {
-        fdesc = fdesc.with_linked(linked_functions(desc.linked, desc.linked_count, desc.private_linked, desc.private_linked_count)?);
+        fdesc.linked = linked_functions(desc.linked, desc.linked_count, desc.private_linked, desc.private_linked_count)?;
     }
     Ok(fdesc)
 }
@@ -2029,7 +2129,7 @@ pub unsafe extern "C" fn nmb_compute_pipeline_new_with_descriptor(
         let desc = unsafe { obj(desc, "descriptor") }?;
         let func = unsafe { obj(desc.function, "function") }?;
         let fname = func.alias.clone().unwrap_or_else(|| func.name.clone());
-        let pso = unsafe { obj(d, "device") }?.dev.new_compute_pipeline_state_ready(compute_function(desc)?, ready)?;
+        let pso = unsafe { obj(d, "device") }?.dev.new_compute_pipeline_state_ready(ready)?;
         note_compute_pipeline(&pso, &fname);
         if debug() {
             let linked = [
@@ -2114,7 +2214,13 @@ pub struct NmbVertexLayout {
 #[repr(C)]
 pub struct NmbTessellation {
     tessellates: u64,
-    rest: [u64; 7],
+    max_factor: u64,
+    partition_mode: u64,
+    factor_format: u64,
+    factor_step_function: u64,
+    output_winding: u64,
+    control_point_index_type: u64,
+    factor_scale_enabled: u64,
 }
 #[repr(C)]
 pub struct NmbRenderPipelineDescriptor {
@@ -2140,46 +2246,33 @@ pub struct NmbRenderPipelineDescriptor {
     fragment_private_linked_count: u64,
 }
 
-/// A stage's MTLLinkedFunctions as metal2vulkan's: each `functions` and `privateFunctions` entry with its own constant
-/// values. The translator links every visible function a stage references by name and inlines it.
+/// A stage's MTLLinkedFunctions: each `functions` and `privateFunctions` entry with its own constant values and its
+/// specializedName, which is the symbol the calling shader names (Core Image's "custom_fn": com.apple.dock.extra's Apps grid,
+/// 2026-12-13).
 fn linked_functions(
     functions: *const *mut NmbFunction,
     count: u64,
     private: *const *mut NmbFunction,
     private_count: u64,
-) -> Result<metal2vulkan::pipeline::LinkedFunctions> {
-    use metal2vulkan::pipeline::{LinkedFunction, LinkedFunctions};
-    let mut out = LinkedFunctions::new();
-    let one = |p: *const *mut NmbFunction, i: u64| -> Result<LinkedFunction> {
-        let f = unsafe { obj(*p.add(i as usize), "linked function") }?;
-        // as the stock bridge links it (NativeMetalLibrary::linked_function): its constants and its specializedName,
-        // which is the symbol the calling shader names (Core Image's "custom_fn": com.apple.dock.extra's Apps grid was
-        // refused "needs pipeline input: LinkedFunction { symbol: custom_fn }" while only the library function's own
-        // name was passed, 2026-12-13). with_specialized_name is metal-work's local patch (m2v-specialized-name.patch).
-        let linked = LinkedFunction::new(f.desc.function.clone()).with_constants(f.desc.constants.clone());
-        Ok(match &f.alias {
-            Some(name) => linked.with_specialized_name(name.clone()),
-            None => linked,
-        })
-    };
-    for i in 0..count {
-        out = out.with_function(one(functions, i)?);
-    }
-    for i in 0..private_count {
-        out = out.with_private_function(one(private, i)?);
+) -> Result<Vec<crate::airlib::LinkedFunction>> {
+    let mut out = Vec::new();
+    for (p, n) in [(functions, count), (private, private_count)] {
+        for i in 0..n {
+            let f = unsafe { obj(*p.add(i as usize), "linked function") }?;
+            out.push(crate::airlib::LinkedFunction { function: f.desc.function.clone(), constants: f.desc.constants.clone(), specialized_name: f.alias.clone() });
+        }
     }
     Ok(out)
 }
 
-/// 333: metal2vulkan's pipeline for a descriptor made ready in its cache without the driver lock held: the descriptor
-/// is read under the lock (briefly), metal2vulkan keys and compiles without it (its device, libraries and functions
-/// are shared, immutable, Arc'd; its caches have their own locks). Failures are left for render_pipeline to report.
+/// 333, 384: a render pipeline's shaders made ready without the driver lock held: the descriptor is read under the lock
+/// (briefly), the shaders are built without it (libraries and functions are shared, immutable, Arc'd). Failures are left for render_pipeline to report.
 fn prewarm_render_pipeline(d: *mut NmbDevice, desc: *const NmbRenderPipelineDescriptor) {
     let job = {
         let _g = big();
         catch_unwind(AssertUnwindSafe(|| -> Option<_> {
             let (dev, vf, rd) = render_rd(d, desc).ok()?;
-            dev.m2v_render_job(&vf.lib, &rd).ok()
+            dev.render_job(&vf.lib, &rd).ok()
         }))
         .ok()
         .flatten()
@@ -2199,30 +2292,20 @@ fn render_rd<'a>(d: *mut NmbDevice, desc: *const NmbRenderPipelineDescriptor) ->
 /// 358: the vertex function and relish's description of a render pipeline descriptor (render_rd without the device)
 fn render_rd_parts<'a>(desc: *const NmbRenderPipelineDescriptor) -> Result<(&'a NmbFunction, RenderPipelineDescriptor)> {
     let n = unsafe { obj(desc, "descriptor") }?;
-    if n.tessellation.tessellates != 0 {
+    if n.tessellation.tessellates != 0 && !crate::flags::TESS {
         return Err("tessellation is not supported yet".into());
     }
-    // linked functions (MTLLinkedFunctions): metal2vulkan links and inlines them (refused before: com.apple.dock.extra)
+    // linked functions (MTLLinkedFunctions): linked and inlined (com.apple.dock.extra uses them)
     let vf = unsafe { obj(n.vertex, "vertex function") }?;
     let mut vdesc = vf.desc.clone();
     if n.vertex_linked_count + n.vertex_private_linked_count != 0 {
-        vdesc = vdesc.with_linked(linked_functions(
-            n.vertex_linked,
-            n.vertex_linked_count,
-            n.vertex_private_linked,
-            n.vertex_private_linked_count,
-        )?);
+        vdesc.linked = linked_functions(n.vertex_linked, n.vertex_linked_count, n.vertex_private_linked, n.vertex_private_linked_count)?;
     }
     let mut rd = RenderPipelineDescriptor { vertex: Some(vdesc), vertex_function: vf.name.clone(), ..Default::default() };
     if let Some(ff) = unsafe { n.fragment.as_ref() } {
         let mut fdesc = ff.desc.clone();
         if n.fragment_linked_count + n.fragment_private_linked_count != 0 {
-            fdesc = fdesc.with_linked(linked_functions(
-                n.fragment_linked,
-                n.fragment_linked_count,
-                n.fragment_private_linked,
-                n.fragment_private_linked_count,
-            )?);
+            fdesc.linked = linked_functions(n.fragment_linked, n.fragment_linked_count, n.fragment_private_linked, n.fragment_private_linked_count)?;
         }
         rd.fragment = Some(fdesc);
         rd.fragment_function = Some(ff.name.clone());
@@ -2247,6 +2330,20 @@ fn render_rd_parts<'a>(desc: *const NmbRenderPipelineDescriptor) -> Result<(&'a 
     rd.depth_format = (n.depth_format != 0).then_some(n.depth_format as u32);
     rd.stencil_format = (n.stencil_format != 0).then_some(n.stencil_format as u32);
     rd.sample_count = n.samples.max(1) as u32;
+    rd.no_raster = n.rasterization == 0;
+    if n.tessellation.tessellates != 0 {
+        // 416. MTLWinding: 0 clockwise. MTLTessellationControlPointIndexType: none, UInt16, UInt32
+        let t = &n.tessellation;
+        rd.tess = Some(crate::ffi::rg_air_tess {
+            partition: t.partition_mode as u32,
+            ccw: t.output_winding as u32,
+            index_size: [0, 2, 4][(t.control_point_index_type as usize).min(2)],
+            factor_step: t.factor_step_function as u32,
+            scaled: (t.factor_scale_enabled != 0) as u32,
+            max_factor: (t.max_factor.clamp(1, 64) as f32).to_bits(),
+            ..Default::default()
+        });
+    }
     if n.vertex_inputs != 0 {
         let mut vd = VertexDescriptor::default();
         let mut used = [false; 31];
@@ -2346,20 +2443,21 @@ pub struct NmbSamplerDescriptor {
 pub unsafe extern "C" fn nmb_sampler_new(d: *mut NmbDevice, desc: *const NmbSamplerDescriptor) -> *mut NmbSampler {
     entry(std::ptr::null_mut(), || {
         let n = unsafe { obj(desc, "descriptor") }?;
-        let mut s = SamplerDescriptor::new();
-        s.min_filter = mtl::SamplerMinMagFilter::try_from(n.min_filter as u32)?;
-        s.mag_filter = mtl::SamplerMinMagFilter::try_from(n.mag_filter as u32)?;
-        s.mip_filter = mtl::SamplerMipFilter::try_from(n.mip_filter as u32)?;
-        s.s_address_mode = mtl::SamplerAddressMode::try_from(n.s_address as u32)?;
-        s.t_address_mode = mtl::SamplerAddressMode::try_from(n.t_address as u32)?;
-        s.r_address_mode = mtl::SamplerAddressMode::try_from(n.r_address as u32)?;
-        s.border_color = mtl::SamplerBorderColor::try_from(n.border_color as u32)?;
-        s.normalized_coordinates = n.normalized != 0;
-        s.max_anisotropy = n.max_anisotropy.max(1) as u32;
-        s.compare_function = mtl::CompareFunction::try_from(n.compare as u32)?;
-        s.lod_average = n.lod_average != 0;
-        s.lod_min_clamp = n.lod_min;
-        s.lod_max_clamp = n.lod_max;
+        let s = SamplerDescriptor {
+            min_filter: n.min_filter as u32,
+            mag_filter: n.mag_filter as u32,
+            mip_filter: n.mip_filter as u32,
+            address: [n.s_address as u32, n.t_address as u32, n.r_address as u32],
+            border_color: n.border_color as u32,
+            normalized_coordinates: n.normalized != 0,
+            max_anisotropy: n.max_anisotropy.max(1) as u32,
+            compare_function: n.compare as u32,
+            lod_min_clamp: n.lod_min,
+            lod_max_clamp: n.lod_max,
+        };
+        if !s.is_valid() {
+            return Err(format!("a sampler descriptor with a value Metal does not have: {s:?}").into());
+        }
         let smp = unsafe { obj(d, "device") }?.dev.new_sampler_state(s);
         if debug() {
             capture_note_sampler(smp.id(), n);
@@ -2685,6 +2783,9 @@ fn imported_ranges(recorded: &[Recorded]) -> Imported {
         match r {
             Recorded::Compute(cmds) => {
                 for c in cmds {
+                    if let ComputeCmd::DispatchIndirect(b, ..) = c {
+                        add(b);
+                    }
                     if let ComputeCmd::Bind(b) = c {
                         // a compute pass may write anything it binds
                         if let Bind::Texture(_, t, _) = b {
@@ -2728,6 +2829,8 @@ fn imported_ranges(recorded: &[Recorded]) -> Imported {
                         RenderCmd::Bind(b) => bind(b, &mut add, &mut tex),
                         RenderCmd::DrawIndexed(_, _, _, ib, ..) => add(ib),
                         RenderCmd::DrawIndirect(_, b, _) => add(b),
+                        RenderCmd::Patches(p) => [&p.patch_indices, &p.point_indices, &p.indirect].into_iter().flatten().for_each(|b| add(&b.0)),
+                        RenderCmd::TessFactors(Some(f)) => add(&f.0),
                         RenderCmd::DrawIndexedIndirect(_, _, ib, _, b, _) => {
                             add(ib);
                             add(b);
@@ -2837,7 +2940,7 @@ fn drawn_rows(cmds: &[RenderCmd], pass: &RenderPassDescriptor) -> Option<(u32, u
             RenderCmd::ViewportAt(..) | RenderCmd::ScissorAt(..) => return None,
             // a target stored bottom up: its rows are not the viewport's
             RenderCmd::Gl(g, _) if g.invert != 0 => return None,
-            RenderCmd::Draw(..) | RenderCmd::DrawIndexed(..) | RenderCmd::DrawIndirect(..) | RenderCmd::DrawIndexedIndirect(..) => {
+            RenderCmd::Draw(..) | RenderCmd::DrawIndexed(..) | RenderCmd::DrawIndirect(..) | RenderCmd::DrawIndexedIndirect(..) | RenderCmd::Patches(..) => {
                 draws += 1;
                 if telling && seen.len() < 6 {
                     let v = format!("vp {:.0},{:.0},{:.0},{:.0} sc {},{},{},{}", vp[0], vp[1], vp[2], vp[3], sc[0], sc[1], sc[2] - sc[0], sc[3] - sc[1]);
@@ -2922,7 +3025,7 @@ fn flush_stat(i: usize, bytes: u64) {
 
 /// 330: render pipelines made these 10 s: (made, already made in this process, microseconds), and the descriptors seen
 static PIPE_STATS: Mutex<(u64, u64, f64, Option<std::collections::HashSet<u64>>)> = Mutex::new((0, 0, 0.0, None));
-/// 341: render pipeline creation these 10 s, us: outside the lock (metal2vulkan), waiting for the lock, under it; and
+/// 341: render pipeline creation these 10 s, us: outside the lock (the shaders), waiting for the lock, under it; and
 /// the longest one
 static PIPE_PHASES: Mutex<[u64; 4]> = Mutex::new([0; 4]);
 
@@ -2941,17 +3044,14 @@ fn flush_pipe_summary() -> String {
     unsafe { crate::ffi::fd_bo_cache_stats_take(bc.as_mut_ptr()) };
     let tp = std::mem::take(&mut *crate::TEX_POOL_STATS.lock().unwrap_or_else(|e| e.into_inner()));
     let ph = std::mem::take(&mut *PIPE_PHASES.lock().unwrap_or_else(|e| e.into_inner()));
-    let fk = std::mem::take(&mut *crate::m2v_cache::FRONT_STATS.lock().unwrap_or_else(|e| e.into_inner()));
     format!(
-        "; pipelines since the start: {} by relish alone, {} by metal2vulkan, {} of relish's that needed it later; compute {} / {} / {}; flush MB: commit {:.0} (written {:.0} in {}, no seed {:.0} in {}, seed moved {:.0} in {}), skipped seed {:.0} in {}, \
+        "; pipelines since the start: {} made, {} refused; compute {} / {}; flush MB: commit {:.0} (written {:.0} in {}, no seed {:.0} in {}, seed moved {:.0} in {}), skipped seed {:.0} in {}, \
          attachments {:.0} in {}, written skipped seed {:.0} in {}; completion {:.0} in {}, skipped {:.0} in {}, rows not drawn {:.0} in {}; \
-         pipelines {made} made ({again} made before), {:.0} ms (outside the lock {:.0}, lock wait {:.0}, under the lock {:.0}, longest {:.1}), front keys {} (found {}, new {}), texture pool: reused {}, new {} ({} of them evicted for room earlier), put back {}; bo cache: hits {}, missed busy {}, missed flags {}, too big {}, kept {}, refused {}, expired {}, last flags miss {:#x} (cached << 32 | asked), last busy fence {} vs done {}{waits}",
+         pipelines {made} made ({again} made before), {:.0} ms (outside the lock {:.0}, lock wait {:.0}, under the lock {:.0}, longest {:.1}), texture pool: reused {}, new {} ({} of them evicted for room earlier), put back {}; bo cache: hits {}, missed busy {}, missed flags {}, too big {}, kept {}, refused {}, expired {}, last flags miss {:#x} (cached << 32 | asked), last busy fence {} vs done {}{waits}",
         crate::render::OWN_STATS[0].load(std::sync::atomic::Ordering::Relaxed), crate::render::OWN_STATS[1].load(std::sync::atomic::Ordering::Relaxed),
-        crate::render::OWN_STATS[2].load(std::sync::atomic::Ordering::Relaxed),
         crate::KERNEL_STATS[0].load(std::sync::atomic::Ordering::Relaxed), crate::KERNEL_STATS[1].load(std::sync::atomic::Ordering::Relaxed),
-        crate::KERNEL_STATS[2].load(std::sync::atomic::Ordering::Relaxed),
         mb(f[1] + f[3] + f[5]), mb(f[1]), f[0], mb(f[3]), f[2], mb(f[5]), f[4], mb(f[7]), f[6], mb(f[9]), f[8],
-        mb(f[17]), f[16], mb(f[11]), f[10], mb(f[13]), f[12], mb(f[15]), f[14], us / 1000.0, ph[0] as f64 / 1000.0, ph[1] as f64 / 1000.0, ph[2] as f64 / 1000.0, ph[3] as f64 / 1000.0, fk[0], fk[1], fk[2], tp[0], tp[1], tp[3], tp[2], bc[0], bc[1], bc[2], bc[3], bc[4], bc[5], bc[6], bc[7], bc[8], bc[9]
+        mb(f[17]), f[16], mb(f[11]), f[10], mb(f[13]), f[12], mb(f[15]), f[14], us / 1000.0, ph[0] as f64 / 1000.0, ph[1] as f64 / 1000.0, ph[2] as f64 / 1000.0, ph[3] as f64 / 1000.0, tp[0], tp[1], tp[3], tp[2], bc[0], bc[1], bc[2], bc[3], bc[4], bc[5], bc[6], bc[7], bc[8], bc[9]
     )
 }
 
@@ -2959,10 +3059,6 @@ fn flush_pipe_summary() -> String {
 /// (the descriptor's bytes, its function objects included)
 fn counted_render_pipeline(d: *mut NmbDevice, desc: *const NmbRenderPipelineDescriptor) -> *mut NmbRenderPipeline {
     let t0 = Instant::now();
-    // 358: the device a pipeline reflection asked for next is answered with (the frontend asks right after creating)
-    if let Some(n) = unsafe { d.as_ref() } {
-        *REFLECT_DEV.lock().unwrap_or_else(|e| e.into_inner()) = Some(Locked(n.dev.clone()));
-    }
     let key = if desc.is_null() {
         0
     } else {
@@ -2972,15 +3068,15 @@ fn counted_render_pipeline(d: *mut NmbDevice, desc: *const NmbRenderPipelineDesc
         bytes.hash(&mut h);
         h.finish()
     };
-    // 333: metal2vulkan's part (key, and compile on a miss) first without the driver lock, so the other threads (Core
+    // 333: the shaders (read from the cache or built) first without the driver lock, so the other threads (Core
     // Animation encoding, the completion thread) are not held behind it: pipeline creation under the lock was the
     // longest wait inside backboardd's long frame gaps (counted_render_pipeline 40-76 ms with the lock waits and
     // nmb_encoder_end beside it; lock waits 2.2 s per 10 s, waits332.txt). The pipeline is then made under the lock as
-    // before, from metal2vulkan's cache. /var/local/relish-nmb-pipeline-under-lock: all of it under the lock (a test).
+    // before. /var/local/relish-nmb-pipeline-under-lock: all of it under the lock (a test).
     if !runtime_flag("pipeline-under-lock") {
         prewarm_render_pipeline(d, desc);
     }
-    // 341: where a pipeline's time goes: metal2vulkan's part outside the lock, the wait for the lock, the rest under it
+    // 341: where a pipeline's time goes: the shaders outside the lock, the wait for the lock, the rest under it
     let t1 = Instant::now();
     let built = std::cell::Cell::new((0u64, 0u64));
     let r = entry(std::ptr::null_mut(), || {
@@ -3238,7 +3334,7 @@ fn note_slow_gpu(ms: f64, recorded: &[Recorded]) {
                     let d = c.texture.descriptor();
                     format!("{}x{} f{} {:?}", d.width, d.height, d.pixel_format, c.load_action)
                 });
-                let draws = cmds.iter().filter(|c| matches!(c, RenderCmd::Draw(..) | RenderCmd::DrawIndexed(..) | RenderCmd::DrawIndirect(..) | RenderCmd::DrawIndexedIndirect(..))).count();
+                let draws = cmds.iter().filter(|c| matches!(c, RenderCmd::Draw(..) | RenderCmd::DrawIndexed(..) | RenderCmd::DrawIndirect(..) | RenderCmd::DrawIndexedIndirect(..) | RenderCmd::Patches(..))).count();
                 let mut pso: Vec<String> = Vec::new();
                 for c in cmds {
                     if let RenderCmd::Pipeline(p) = c {
@@ -3251,7 +3347,7 @@ fn note_slow_gpu(ms: f64, recorded: &[Recorded]) {
                 parts.push(format!("render {target}: {draws} draws [{}]", pso.join("; ")));
             }
             Recorded::Compute(cmds) => {
-                let n = cmds.iter().filter(|c| matches!(c, ComputeCmd::Dispatch(..))).count();
+                let n = cmds.iter().filter(|c| matches!(c, ComputeCmd::Dispatch(..) | ComputeCmd::DispatchIndirect(..))).count();
                 parts.push(format!("compute: {n} dispatches"));
             }
             Recorded::Blit(cmds) => parts.push(format!("blit: {} copies", cmds.len())),
@@ -3395,6 +3491,9 @@ fn run_render_cmds(enc: &mut crate::render::RenderCommandEncoder<'_>, cmds: &[Re
             RenderCmd::DrawIndirect(ty, b, off) => enc.draw_primitives_indirect(*ty, b, *off),
             RenderCmd::DrawIndexedIndirect(ty, it, ib, ioff, b, off) => enc.draw_indexed_primitives_indirect(*ty, *it, ib, *ioff, b, *off),
             RenderCmd::DepthClamp(clamp) => enc.set_depth_clamp(*clamp),
+            RenderCmd::Patches(p) => enc.draw_patches(p),
+            RenderCmd::TessFactors(f) => enc.set_tessellation_factor_buffer(f.clone()),
+            RenderCmd::TessScale(s) => enc.set_tessellation_factor_scale(*s),
             RenderCmd::Gl(g, size) => enc.set_gl(g, *size),
             RenderCmd::DepthBias(b, s, c) => enc.set_depth_bias(*b, *s, *c),
         }
@@ -3416,7 +3515,7 @@ fn gmem_check_before(cb: &mut CommandBuffer, pass: &RenderPassDescriptor, cmds: 
     if c.resolve.is_some() || d.texture_type != TextureType::D2 || d.sample_count > 1 || c.texture.bytes_per_pixel() == 0 {
         return None;
     }
-    let draws = cmds.iter().filter(|c| matches!(c, RenderCmd::Draw(..) | RenderCmd::DrawIndexed(..) | RenderCmd::DrawIndirect(..) | RenderCmd::DrawIndexedIndirect(..))).count();
+    let draws = cmds.iter().filter(|c| matches!(c, RenderCmd::Draw(..) | RenderCmd::DrawIndexed(..) | RenderCmd::DrawIndirect(..) | RenderCmd::DrawIndexedIndirect(..) | RenderCmd::Patches(..))).count();
     if draws == 0 {
         return None;
     }
@@ -3515,7 +3614,7 @@ fn gmem_check_after(cb: &mut CommandBuffer, pass: &RenderPassDescriptor, cmds: &
 /// `DontCare` as it is (a test).
 fn metal_dont_care_loads(pass: &mut RenderPassDescriptor, cmds: &[RenderCmd]) {
     let draws = cmds.iter().any(|c| {
-        matches!(c, RenderCmd::Draw(..) | RenderCmd::DrawIndexed(..) | RenderCmd::DrawIndirect(..) | RenderCmd::DrawIndexedIndirect(..))
+        matches!(c, RenderCmd::Draw(..) | RenderCmd::DrawIndexed(..) | RenderCmd::DrawIndirect(..) | RenderCmd::DrawIndexedIndirect(..) | RenderCmd::Patches(..))
     });
     let pipes: Vec<&RenderPipelineState> = cmds.iter().filter_map(|c| if let RenderCmd::Pipeline(p) = c { Some(p) } else { None }).collect();
     for (i, c) in pass.colors.iter_mut().enumerate() {
@@ -4110,7 +4209,7 @@ fn cull_pass(pass: &RenderPassDescriptor, cmds: &[RenderCmd]) -> Vec<bool> {
             RenderCmd::Scissor(s) => {
                 sc = [s[0] as i32, s[1] as i32, (s[0] + s[2]) as i32, (s[1] + s[3]) as i32];
             }
-            RenderCmd::ViewportAt(..) | RenderCmd::ScissorAt(..) | RenderCmd::Gl(..) => return Vec::new(),
+            RenderCmd::ViewportAt(..) | RenderCmd::ScissorAt(..) | RenderCmd::Gl(..) | RenderCmd::Patches(..) => return Vec::new(),
             RenderCmd::Raster(cull, _, _) => cull_none = *cull == CullMode::None,
             RenderCmd::Draw(..) | RenderCmd::DrawIndexed(..) | RenderCmd::DrawIndirect(..) | RenderCmd::DrawIndexedIndirect(..) => {
                 let Some(p) = &pso else { continue };
@@ -4275,6 +4374,11 @@ fn replay_into(
     let mut t = on.then(Instant::now);
     let mut snaps: Vec<(u64, Texture)> = Vec::new();
     for (ri, r) in recorded.into_iter().enumerate() {
+        if crate::flags::SPARE && !unsafe { crate::ffi::darwin_memory_ready() } {
+            cb.set_error(crate::NO_MEMORY.into());
+            keep.push(r);
+            continue;
+        }
         // YCbCr surfaces written since they were converted (372): before the pass, not in the middle of it
         match &r {
             Recorded::Compute(cmds) => cmds.iter().for_each(|c| {
@@ -4331,13 +4435,14 @@ fn replay_into(
                         ComputeCmd::Imageblock(w, h) => enc.set_imageblock_size(*w, *h),
                         ComputeCmd::Dispatch(n, per, true) => enc.dispatch_threads(*n, *per),
                         ComputeCmd::Dispatch(n, per, false) => enc.dispatch_threadgroups(*n, *per),
+                        ComputeCmd::DispatchIndirect(b, off, per) => enc.dispatch_threadgroups_indirect(b, *off, *per),
                     }
                     step.lap(|| format!("compute {}", match c {
                         ComputeCmd::Bind(_) => "bind",
                         ComputeCmd::Pipeline(_) => "pipeline",
                         ComputeCmd::Threadgroup(..) => "threadgroup memory",
                         ComputeCmd::Imageblock(..) => "imageblock size",
-                        ComputeCmd::Dispatch(..) => "dispatch",
+                        ComputeCmd::Dispatch(..) | ComputeCmd::DispatchIndirect(..) => "dispatch",
                     }));
                 }
                 enc.end_encoding();
@@ -4361,7 +4466,7 @@ fn replay_into(
                         step.lap(|| "render pass begin".to_string());
                         if debug() {
                             // what the pass does, for a trace: its target, its draws, the rects it was cut to
-                            let draws = cmds.iter().filter(|c| matches!(c, RenderCmd::Draw(..) | RenderCmd::DrawIndexed(..) | RenderCmd::DrawIndirect(..) | RenderCmd::DrawIndexedIndirect(..))).count();
+                            let draws = cmds.iter().filter(|c| matches!(c, RenderCmd::Draw(..) | RenderCmd::DrawIndexed(..) | RenderCmd::DrawIndirect(..) | RenderCmd::DrawIndexedIndirect(..) | RenderCmd::Patches(..))).count();
                             let rects: Vec<String> = cmds.iter().filter_map(|c| match c {
                                 RenderCmd::Scissor(s) => Some(format!("{s:?}")),
                                 _ => None,
@@ -4406,7 +4511,7 @@ fn replay_into(
                             }
                             if matches!(
                                 c,
-                                RenderCmd::Draw(..) | RenderCmd::DrawIndexed(..) | RenderCmd::DrawIndirect(..) | RenderCmd::DrawIndexedIndirect(..)
+                                RenderCmd::Draw(..) | RenderCmd::DrawIndexed(..) | RenderCmd::DrawIndirect(..) | RenderCmd::DrawIndexedIndirect(..) | RenderCmd::Patches(..)
                             ) && skip_draw(cur_pipe)
                             {
                                 continue;
@@ -4417,7 +4522,8 @@ fn replay_into(
                                 RenderCmd::Draw(..)
                                 | RenderCmd::DrawIndexed(..)
                                 | RenderCmd::DrawIndirect(..)
-                                | RenderCmd::DrawIndexedIndirect(..) => 3,
+                                | RenderCmd::DrawIndexedIndirect(..)
+                                | RenderCmd::Patches(..) => 3,
                                 _ => 4,
                             };
                             match c {
@@ -4444,6 +4550,9 @@ fn replay_into(
                                     enc.draw_indexed_primitives_indirect(*ty, *it, ib, *ioff, b, *off)
                                 }
                                 RenderCmd::DepthClamp(clamp) => enc.set_depth_clamp(*clamp),
+                                RenderCmd::Patches(p) => enc.draw_patches(p),
+                                RenderCmd::TessFactors(f) => enc.set_tessellation_factor_buffer(f.clone()),
+                                RenderCmd::TessScale(s) => enc.set_tessellation_factor_scale(*s),
                                 RenderCmd::Gl(g, size) => enc.set_gl(g, *size),
                                 RenderCmd::DepthBias(b, s, c) => enc.set_depth_bias(*b, *s, *c),
                             }
@@ -4946,6 +5055,29 @@ pub unsafe extern "C" fn nmb_command_buffer_uses_texture(_c: *const NmbCommandBu
 
 // ---- encoders ---------------------------------------------------------------------------------------------------
 
+/// 410: the lists of finished render encoders, emptied, for the next ones (a list grown from nothing was copied 5 times on its way to 64 commands)
+struct Spare(Vec<Vec<RenderCmd>>);
+unsafe impl Send for Spare {} // (they are empty)
+static SPARE: Mutex<Spare> = Mutex::new(Spare(Vec::new()));
+
+fn spare_cmds() -> Vec<RenderCmd> {
+    if !crate::flags::CHEAP {
+        return Vec::new();
+    }
+    SPARE.lock().unwrap_or_else(|e| e.into_inner()).0.pop().unwrap_or_else(|| Vec::with_capacity(64))
+}
+
+fn keep_cmds(mut cmds: Vec<RenderCmd>) {
+    cmds.clear();
+    // (at most 32 of at most 512 commands: under 2 MB)
+    if (1..=512).contains(&cmds.capacity()) {
+        let mut s = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        if s.0.len() < 32 {
+            s.0.push(cmds);
+        }
+    }
+}
+
 fn new_encoder(c: *mut NmbCommandBuffer, kind: EncKind) -> Result<*mut NmbEncoder> {
     let cb = unsafe { obj_mut(c, "command buffer") }?;
     if cb.committed {
@@ -4955,7 +5087,7 @@ fn new_encoder(c: *mut NmbCommandBuffer, kind: EncKind) -> Result<*mut NmbEncode
         return Err("an encoder while another is open".into());
     }
     cb.open = true;
-    Ok(boxed(NmbEncoder { cb: c, kind, slots: HashMap::new() }))
+    Ok(boxed(NmbEncoder { cb: c, kind, slots: HashMap::new(), args: None }))
 }
 
 #[no_mangle]
@@ -5066,11 +5198,29 @@ pub unsafe extern "C" fn nmb_render_encoder_new(c: *mut NmbCommandBuffer, desc: 
             dlog!("render pass {}x{} samples {}: c0 {} | c1 {} | depth {} | stencil {}", n.width, n.height, n.samples,
                       a(&n.colors[0]), a(&n.colors[1]), a(&n.depth), a(&n.stencil));
         }
-        let p = pass(n)?;
+        let mut p = pass(n)?;
+        if crate::flags::MORE && p.colors.is_empty() && p.depth.is_none() && n.width > 0 && n.height > 0 {
+            // 415: a pass for what its functions write into buffers and textures: a target of a byte a pixel that nobody sees
+            let mut d = TextureDescriptor::new_2d(10, n.width.min(16384) as u32, n.height.min(16384) as u32, false);
+            d.usage = crate::USAGE_RENDER_TARGET;
+            if n.samples > 1 {
+                (d.texture_type, d.sample_count) = (TextureType::D2Multisample, n.samples as u32);
+            }
+            let texture = Device(unsafe { obj(c, "command buffer") }?.queue.dev.0.clone()).new_texture(&d)?;
+            p.colors.push(Some(ColorAttachment {
+                texture,
+                level: 0,
+                slice: 0,
+                load_action: LoadAction::DontCare,
+                clear_color: [0.0; 4],
+                resolve: None,
+                resolve_flip: false,
+            }));
+        }
         if p.colors.is_empty() && p.depth.is_none() {
             return Err("a render pass without attachments is not supported yet".into());
         }
-        let e = new_encoder(c, EncKind::Render(Some(p), Vec::new()))?;
+        let e = new_encoder(c, EncKind::Render(Some(p), spare_cmds()))?;
         if let Some(vb) = unsafe { n.visibility.as_ref() } {
             let area = n.width.max(1) * n.height.max(1) * n.samples.max(1);
             VIS.lock().unwrap_or_else(|e| e.into_inner()).push((e as usize, Locked(vb.buf.clone()), area));
@@ -5993,6 +6143,15 @@ pub unsafe extern "C" fn nmb_encoder_discard(e: *mut NmbEncoder) {
 }
 
 fn push_bind(enc: &mut NmbEncoder, b: Bind) -> Result<bool> {
+    if let (Some(args), Bind::Buffer(s, _, _, i) | Bind::Bytes(s, _, i)) = (&mut enc.args, &b) {
+        if *i < 32 {
+            args.0[(s.min(&2) * 32 + i) as usize] = match &enc.kind {
+                EncKind::Compute(c) => c.len() as u32,
+                EncKind::Render(_, c) => c.len() as u32,
+                EncKind::Blit(_) => u32::MAX,
+            };
+        }
+    }
     match &mut enc.kind {
         EncKind::Compute(c) => c.push(ComputeCmd::Bind(b)),
         EncKind::Render(_, c) => c.push(RenderCmd::Bind(b)),
@@ -6024,6 +6183,99 @@ pub unsafe extern "C" fn nmb_encoder_set_buffer(e: *mut NmbEncoder, stage: u32, 
         enc.slots.insert((stage, index), buf.clone());
         push_bind(enc, Bind::Buffer(stage, buf, offset, index))
     })
+}
+
+/// 406: before a draw or dispatch: what its pipeline reads through argument buffers, bound (argbuf.rs)
+fn bind_arguments(e: *mut NmbEncoder) -> Result<()> {
+    if !crate::flags::ARGBUF {
+        return Ok(());
+    }
+    let enc = unsafe { obj_mut(e, "encoder") }?;
+    let Some(args) = &mut enc.args else { return Ok(()) }; // no pipeline of this encoder reads one
+    // (stage as recorded, members) of the pipeline set last
+    let (stages, id): (Vec<(u32, Vec<_>)>, u64) = match &enc.kind {
+        EncKind::Render(_, cmds) => {
+            let Some(p) = cmds.iter().rev().find_map(|c| if let RenderCmd::Pipeline(p) = c { Some(p) } else { None }) else { return Ok(()) };
+            (vec![(1, p.members(0).to_vec()), (2, p.members(1).to_vec())], p.id())
+        }
+        EncKind::Compute(cmds) => {
+            let Some(p) = cmds.iter().rev().find_map(|c| if let ComputeCmd::Pipeline(p) = c { Some(p) } else { None }) else { return Ok(()) };
+            (vec![(0, p.members().to_vec())], p.id())
+        }
+        _ => return Ok(()),
+    };
+    if stages.iter().all(|s| s.1.is_empty()) {
+        return Ok(());
+    }
+    let mut out = Vec::new();
+    {
+        let bound = |stage: u32, index: u32| -> Option<&[u8]> {
+            let at = *args.0.get((stage.min(2) * 32 + index) as usize)? as usize;
+            let bind = match &enc.kind {
+                EncKind::Render(_, c) => c.get(at).and_then(|c| if let RenderCmd::Bind(b) = c { Some(b) } else { None }),
+                EncKind::Compute(c) => c.get(at).and_then(|c| if let ComputeCmd::Bind(b) = c { Some(b) } else { None }),
+                _ => None,
+            }?;
+            match bind {
+                Bind::Buffer(_, b, off, i) if *i == index && *off < b.length() && !b.contents().is_null() => {
+                    Some(unsafe { std::slice::from_raw_parts(b.contents().add(*off as usize), (b.length() - off) as usize) })
+                }
+                Bind::Bytes(_, b, i) if *i == index => Some(b),
+                _ => None,
+            }
+        };
+        // the same pipeline and the same handles as at the last draw: bound already
+        let mut h = (0xcbf2_9ce4_8422_2325u64 ^ id).wrapping_mul(0x100_0000_01b3);
+        for (stage, members) in &stages {
+            for m in members {
+                let at = m.offset as usize;
+                let v = bound(*stage, m.set as u32).and_then(|b| b.get(at..at + 8)).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()));
+                h = (h ^ v).wrapping_mul(0x100_0000_01b3).rotate_left(17);
+            }
+        }
+        if h == args.1 {
+            return Ok(());
+        }
+        args.1 = h;
+        for (stage, members) in &stages {
+            crate::argbuf::resolve(members, |set| bound(*stage, set), |index, r| {
+                out.push(match r {
+                    crate::argbuf::Resource::Buffer(b, off) => Bind::Buffer(*stage, b, off, index),
+                    crate::argbuf::Resource::Texture(t) => Bind::Texture(*stage, t, index),
+                    crate::argbuf::Resource::Sampler(s) => Bind::Sampler(*stage, s, index),
+                })
+            });
+        }
+    }
+    for b in out {
+        match &mut enc.kind {
+            EncKind::Render(_, c) => c.push(RenderCmd::Bind(b)),
+            EncKind::Compute(c) => c.push(ComputeCmd::Bind(b)),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// 406: the encoder begins to follow its buffers when a pipeline that reads argument buffers is set; what was bound before is looked up once
+fn follow_arguments(enc: &mut NmbEncoder) {
+    if enc.args.is_some() {
+        return;
+    }
+    let mut at = [u32::MAX; 96];
+    let mut note = |i: usize, b: &Bind| {
+        if let Bind::Buffer(s, _, _, x) | Bind::Bytes(s, _, x) = b {
+            if *x < 32 {
+                at[(s.min(&2) * 32 + x) as usize] = i as u32;
+            }
+        }
+    };
+    match &enc.kind {
+        EncKind::Render(_, c) => c.iter().enumerate().for_each(|(i, c)| if let RenderCmd::Bind(b) = c { note(i, b) }),
+        EncKind::Compute(c) => c.iter().enumerate().for_each(|(i, c)| if let ComputeCmd::Bind(b) = c { note(i, b) }),
+        _ => {}
+    }
+    enc.args = Some(Box::new((at, 0)));
 }
 
 #[no_mangle]
@@ -6092,7 +6344,11 @@ fn blit_cmds(e: *mut NmbEncoder) -> Result<&'static mut Vec<BlitCmd>> {
 pub unsafe extern "C" fn nmb_compute_set_pipeline(e: *mut NmbEncoder, p: *mut NmbComputePipeline) -> bool {
     entry_split(false, || {
         let pso = unsafe { obj(p, "pipeline") }?.pso.clone();
+        let reads = !pso.members().is_empty();
         compute_cmds(e)?.push(ComputeCmd::Pipeline(pso));
+        if reads {
+            follow_arguments(unsafe { obj_mut(e, "encoder") }?);
+        }
         Ok(true)
     })
 }
@@ -6119,6 +6375,7 @@ fn three(p: *const u64) -> Result<[u32; 3]> {
 pub unsafe extern "C" fn nmb_compute_dispatch(e: *mut NmbEncoder, size: *const u64, per_group: *const u64, threads: bool) -> bool {
     entry_split(false, || {
         let (n, per) = (three(size)?, three(per_group)?);
+        bind_arguments(e)?;
         let cmds = compute_cmds(e)?;
         if debug() {
             // which kernel, over what grid (at most 4000 lines a process)
@@ -6141,7 +6398,11 @@ pub unsafe extern "C" fn nmb_compute_dispatch(e: *mut NmbEncoder, size: *const u
 pub unsafe extern "C" fn nmb_render_set_pipeline(e: *mut NmbEncoder, p: *mut NmbRenderPipeline) -> bool {
     entry_split(false, || {
         let pso = unsafe { obj(p, "pipeline") }?.pso.clone();
+        let reads = !pso.members(0).is_empty() || !pso.members(1).is_empty();
         render_cmds(e)?.push(RenderCmd::Pipeline(pso));
+        if reads {
+            follow_arguments(unsafe { obj_mut(e, "encoder") }?);
+        }
         Ok(true)
     })
 }
@@ -6336,6 +6597,7 @@ fn index_type(t: u64) -> IndexType {
 #[no_mangle]
 pub unsafe extern "C" fn nmb_render_draw(e: *mut NmbEncoder, prim: u64, start: u32, count: u32, instances: u32, base_instance: u32) -> bool {
     entry_split(false, || {
+        bind_arguments(e)?;
         render_cmds(e)?.push(RenderCmd::Draw(primitive(prim)?, start, count, instances, base_instance));
         Ok(true)
     })
@@ -6355,6 +6617,7 @@ pub unsafe extern "C" fn nmb_render_draw_indexed(
 ) -> bool {
     entry_split(false, || {
         let ib = unsafe { obj(indices, "index buffer") }?.buf.clone();
+        bind_arguments(e)?;
         render_cmds(e)?.push(RenderCmd::DrawIndexed(primitive(prim)?, count, index_type(it), ib, offset, instances, base_vertex, base_instance));
         Ok(true)
     })
@@ -6364,6 +6627,7 @@ pub unsafe extern "C" fn nmb_render_draw_indexed(
 pub unsafe extern "C" fn nmb_render_draw_indirect(e: *mut NmbEncoder, prim: u64, indirect: *mut NmbBuffer, offset: u64) -> bool {
     entry_split(false, || {
         let b = unsafe { obj(indirect, "indirect buffer") }?.buf.clone();
+        bind_arguments(e)?;
         render_cmds(e)?.push(RenderCmd::DrawIndirect(primitive(prim)?, b, offset));
         Ok(true)
     })
@@ -6382,6 +6646,7 @@ pub unsafe extern "C" fn nmb_render_draw_indexed_indirect(
     entry_split(false, || {
         let ib = unsafe { obj(indices, "index buffer") }?.buf.clone();
         let b = unsafe { obj(indirect, "indirect buffer") }?.buf.clone();
+        bind_arguments(e)?;
         render_cmds(e)?.push(RenderCmd::DrawIndexedIndirect(primitive(prim)?, index_type(it), ib, index_offset, b, indirect_offset));
         Ok(true)
     })
@@ -6460,15 +6725,18 @@ pub unsafe extern "C" fn nmb_buffer_set_surface_seed_source(b: *mut NmbBuffer, s
 #[no_mangle]
 pub unsafe extern "C" fn nmb_texture_set_surface_seed(_t: *const NmbTexture, _seed: u32) {}
 
-/// MTLPatchTypeNone: no tessellation functions yet
+/// 416: MTLPatchType: 0 none, 1 triangle, 2 quad
 #[no_mangle]
-pub unsafe extern "C" fn nmb_function_patch_type(_f: *const NmbFunction) -> u64 {
-    0
+pub unsafe extern "C" fn nmb_function_patch_type(f: *const NmbFunction) -> u64 {
+    unsafe { f.as_ref() }.map_or(0, |f| f.desc.function.patch().0 as u64)
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn nmb_function_patch_control_point_count(_f: *const NmbFunction) -> i64 {
-    -1
+pub unsafe extern "C" fn nmb_function_patch_control_point_count(f: *const NmbFunction) -> i64 {
+    match unsafe { f.as_ref() }.map_or((0, 0), |f| f.desc.function.patch()) {
+        (0, _) | (_, 0) => -1,
+        (_, n) => n as i64,
+    }
 }
 
 /// What the texture's memory takes: texels of every level and slice (an estimate: the a6xx's tiling and UBWC metadata
@@ -6629,7 +6897,7 @@ fn answer(dev: &Device, selector: &str, arg: u64) -> Result<u64> {
         "maxTileBuffers" | "maxTileTextures" | "maxTileSamplers" | "maxPredicatedNestingDepth" | "maxRasterizationRateLayerCount" => 0,
         "maxComputeThreadgroupMemory" | "maxThreadgroupMemoryLength" => l.max_threadgroup_memory as u64,
         // the threadgroup memory table's entries (setThreadgroupMemoryLength:atIndex:'s indices), not a size: 31, as
-        // metal2vulkan's table and the stock plugin answer (it said 32768, 2026-12-13)
+        // the stock plugin answers (it said 32768, 2026-12-13)
         "maxComputeLocalMemorySizes" => 31,
         "maxComputeThreadgroupMemoryAlignmentBytes" => 16,
         "maxTextureWidth2D" | "maxTextureHeight2D" => l.max_texture_2d as u64,
@@ -6639,26 +6907,11 @@ fn answer(dev: &Device, selector: &str, arg: u64) -> Result<u64> {
         "maxTotalComputeThreadsPerThreadgroup" => (l.max_threads_per_threadgroup as u64).min(1024),
         // gallium's 16 on the a6xx (rg_set_viewport_index, nmb_render_set_viewports), as the stock plugin answers
         "maxViewportCount" => l.max_viewports.min(16) as u64,
-        // what metal2vulkan derives from the profile, as the stock plugin answers: tier 2 argument buffers need device
-        // addresses (bufferDeviceAddress, an argument table in memory), which relish-metal does not have yet, so
-        // MTLArgumentBuffersTier1 (0) where the stock plugin says Tier2 (1); read-write textures from add_a6xx_formats'
-        // storage formats (Tier2, 2)
-        "argumentBuffersSupport" => {
-            if runtime_flag("argument-buffers-tier2") { 1 } else { dev.metal_properties().argument_buffers_tier.as_raw() as u64 }
-        }
-        "readWriteTextureSupport" => dev.metal_properties().read_write_texture_tier.as_raw() as u64,
-        // simdgroup functions: kernels' simdgroups run on metal2vulkan's emulated tier (workgroup memory and barriers,
-        // exact in uniform control flow) wherever no subgroup tier does, as on the stock plugin, which answers yes
-        "supportsSIMDGroup" | "supportsSIMDShuffleAndFill" => {
-            use metal2vulkan::device::OpBits;
-            let k = dev.metal_properties().simd.kernel.cross_lane;
-            let need = if selector == "supportsSIMDGroup" { OpBits::BALLOT.union(OpBits::SHUFFLE) } else { OpBits::SHUFFLE.union(OpBits::SHUFFLE_RELATIVE) };
-            k.contains(need) as u64
-        }
-        "supportsSIMDReduction" => {
-            let s = dev.metal_properties().simd.kernel;
-            (s.cross_lane.contains(metal2vulkan::device::OpBits::ARITHMETIC) && s.quad) as u64
-        }
+        // MTLArgumentBuffersTier1 (0), where the stock plugin says Tier2 (1): tier 2 needs buffers' addresses in the shaders, which
+        // they do not have; read-write textures of Tier2 (2): the a6xx reads and writes every format of both tiers in one shader
+        "argumentBuffersSupport" => runtime_flag("argument-buffers-tier2") as u64,
+        "readWriteTextureSupport" => 2,
+        "supportsSIMDGroup" | "supportsSIMDShuffleAndFill" | "supportsSIMDReduction" => 1,
         // a 2D multisample array is a gallium 2D array with samples (TextureType::D2MultisampleArray), made wherever a
         // multisample texture is
         "supportsTexture2DMultisampleArray" => (l.msaa[0] || l.msaa[1]) as u64,
@@ -6680,14 +6933,14 @@ fn answer(dev: &Device, selector: &str, arg: u64) -> Result<u64> {
         "supportsVertexAmplificationCount:" => (arg == 1) as u64,
         // point, line, line strip, triangle, triangle strip
         "supportsPrimitiveType:" => (arg <= 4) as u64,
-        // native, round to zero and round to nearest even (raw 0 to 2): every mode a pipeline descriptor takes, which
-        // metal2vulkan translates, as the stock plugin answers
+        // native, round to zero and round to nearest even (raw 0 to 2): every mode a pipeline descriptor takes, as
+        // the stock plugin answers
         "supportsTextureWriteRoundingMode:" => (arg <= 2) as u64,
         // Apple1-3 (1001-1003), Common1-2 (3001-3002), Mac1-2 (2001-2002) and Common3 (3003): what the stock plugin
         // reports on macOS, so a client sees the same families whichever driver its process has
         "supportsFamily:" => [1001, 1002, 1003, 2001, 2002, 3001, 3002, 3003].contains(&arg) as u64,
         "supportsRasterizationRateMapWithLayerCount:" => 0,
-        // framebuffer fetch is implemented (metal2vulkan's input attachments as freedreno's framebuffer fetch), as the
+        // framebuffer fetch is implemented (freedreno's framebuffer fetch), as the
         // stock plugin reports: answered 0, Core Animation took its opaque reduced-transparency path (solid dark menu
         // bar, opaque windows, no Dock glass; WindowServer, 2026-12-12)
         "isFramebufferReadSupported" => 1,
@@ -7010,7 +7263,7 @@ fn constant_bytes(raw: u32) -> usize {
 
 /// The caller's constant values, and the names and indices it set.
 fn constant_values(constants: *const NmbConstant, count: u32) -> Result<(FunctionConstantValues, Vec<String>, Vec<u32>)> {
-    let mut values = FunctionConstantValues::defaults();
+    let mut values = FunctionConstantValues::default();
     let (mut names, mut indices) = (Vec::new(), Vec::new());
     if count > 0 && constants.is_null() {
         return Err("constants are null".into());
@@ -7020,9 +7273,8 @@ fn constant_values(constants: *const NmbConstant, count: u32) -> Result<(Functio
         if c.bytes.is_null() {
             return Err("a constant without bytes".into());
         }
-        let ty = mtl::DataType::try_from(c.ty as u32)?;
         let bytes = unsafe { std::slice::from_raw_parts(c.bytes as *const u8, c.length as usize) }.to_vec();
-        let v = FunctionConstantValue::new(ty, bytes);
+        let v = FunctionConstantValue::new(c.ty as u32, bytes);
         values = if c.name.is_null() {
             indices.push(c.index as u32);
             values.with_index(c.index as u32, v)
@@ -7046,26 +7298,27 @@ fn zeroed_function(
     skip: impl Fn(&str, u32) -> bool,
 ) -> Result<NmbFunction> {
     let lib = &unsafe { obj(l, "library") }?.lib;
-    let generic = function(lib, name, FunctionConstantValues::defaults())?;
+    let generic = function(lib, name, FunctionConstantValues::default())?;
     let mut found_one = one.is_none();
-    for (key, c) in generic.desc.function.function_constants_dictionary()? {
-        if (required_only && !c.is_required()) || skip(&key, c.index()) {
+    for c in generic.desc.function.constants() {
+        let key = &c.name;
+        if (required_only && !c.required) || skip(key, c.index) {
             continue;
         }
-        let raw = c.data_type().as_raw();
+        let raw = c.data_type;
         let n = constant_bytes(raw);
         if n == 0 {
             return Err(format!("function constant {key} of type {raw}").into());
         }
         let mut bytes = vec![0u8; n];
-        if one == Some(c.index()) {
+        if one == Some(c.index) {
             if !matches!(raw, 29 | 33 | 37 | 41 | 45 | 49 | 81 | 85) {
-                return Err(format!("function constant {key} (index {}) is not a scalar integer", c.index()).into());
+                return Err(format!("function constant {key} (index {}) is not a scalar integer", c.index).into());
             }
             bytes[0] = 1;
             found_one = true;
         }
-        values = values.with_name(key, FunctionConstantValue::new(c.data_type(), bytes));
+        values = values.with_name(key.clone(), FunctionConstantValue::new(raw, bytes));
     }
     if !found_one {
         return Err(format!("no required constant of index {}", one.unwrap_or(0)).into());
@@ -7076,7 +7329,7 @@ fn zeroed_function(
 #[no_mangle]
 pub unsafe extern "C" fn nmb_function_new_zero_constants(l: *mut NmbLibrary, name: *const c_char) -> *mut NmbFunction {
     entry(std::ptr::null_mut(), || {
-        Ok(boxed(zeroed_function(l, name, FunctionConstantValues::defaults(), false, None, |_, _| false)?))
+        Ok(boxed(zeroed_function(l, name, FunctionConstantValues::default(), false, None, |_, _| false)?))
     })
 }
 
@@ -7084,7 +7337,7 @@ pub unsafe extern "C" fn nmb_function_new_zero_constants(l: *mut NmbLibrary, nam
 pub unsafe extern "C" fn nmb_function_new_required_constants(l: *mut NmbLibrary, name: *const c_char, one_index: u32) -> *mut NmbFunction {
     entry(std::ptr::null_mut(), || {
         let one = (one_index != u32::MAX).then_some(one_index);
-        Ok(boxed(zeroed_function(l, name, FunctionConstantValues::defaults(), true, one, |_, _| false)?))
+        Ok(boxed(zeroed_function(l, name, FunctionConstantValues::default(), true, one, |_, _| false)?))
     })
 }
 
@@ -7111,14 +7364,8 @@ pub unsafe extern "C" fn nmb_function_set_specialized_name(f: *mut NmbFunction, 
     })
 }
 
-fn constants_of(f: *const NmbFunction) -> Result<Vec<(String, mtl::DataType, u32, bool)>> {
-    let f = unsafe { obj(f, "function") }?;
-    Ok(f.desc
-        .function
-        .function_constants_dictionary()?
-        .into_iter()
-        .map(|(k, c)| (k, c.data_type(), c.index(), c.is_required()))
-        .collect())
+fn constants_of<'a>(f: *const NmbFunction) -> Result<&'a [crate::airlib::Constant]> {
+    Ok(unsafe { obj(f, "function") }?.desc.function.constants())
 }
 
 #[no_mangle]
@@ -7128,7 +7375,7 @@ pub unsafe extern "C" fn nmb_function_constant_count(f: *const NmbFunction) -> u
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_function_constant_name_size(f: *const NmbFunction, at: u32) -> usize {
-    entry(0, || Ok(constants_of(f)?.get(at as usize).ok_or("no such constant")?.0.len() + 1))
+    entry(0, || Ok(constants_of(f)?.get(at as usize).ok_or("no such constant")?.name.len() + 1))
 }
 
 #[no_mangle]
@@ -7146,34 +7393,19 @@ pub unsafe extern "C" fn nmb_function_constant_at(
             return Err("a null out pointer".into());
         }
         let list = constants_of(f)?;
-        let (key, ty, i, req) = list.get(at as usize).ok_or("no such constant")?;
-        copy_out(key, name, capacity);
+        let c = list.get(at as usize).ok_or("no such constant")?;
+        copy_out(&c.name, name, capacity);
         unsafe {
-            *index = *i as u64;
-            *data_type = ty.as_raw() as u64;
-            *required = *req;
+            *index = c.index as u64;
+            *data_type = c.data_type as u64;
+            *required = c.required;
         }
         Ok(true)
     })
 }
 
-fn attributes_of(f: *const NmbFunction) -> Result<Vec<(String, [u64; 5])>> {
-    let f = unsafe { obj(f, "function") }?;
-    let props = f.desc.function.properties(&metal2vulkan::Budget::standard())?;
-    Ok(props
-        .stage_input_attributes()
-        .unwrap_or_default()
-        .iter()
-        .map(|a| {
-            (a.name().to_string(), [
-                a.attribute_index() as u64,
-                a.attribute_type().as_raw() as u64,
-                a.is_active() as u64,
-                a.is_patch_data() as u64,
-                a.is_patch_control_point_data() as u64,
-            ])
-        })
-        .collect())
+fn attributes_of<'a>(f: *const NmbFunction) -> Result<&'a [crate::airlib::Attribute]> {
+    Ok(unsafe { obj(f, "function") }?.desc.function.attributes())
 }
 
 #[no_mangle]
@@ -7188,9 +7420,10 @@ pub unsafe extern "C" fn nmb_function_attribute_at(f: *const NmbFunction, at: u3
             return Err("null attribute facts".into());
         }
         let list = attributes_of(f)?;
-        let (n, v) = list.get(at as usize).ok_or("no such attribute")?;
+        let a = list.get(at as usize).ok_or("no such attribute")?;
+        let v = [a.index as u64, a.data_type as u64, a.active as u64, a.patch as u64, a.control_point as u64];
         unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), facts, 5) };
-        Ok(copy_out(n, name, capacity))
+        Ok(copy_out(&a.name, name, capacity))
     })
 }
 
@@ -7232,164 +7465,57 @@ pub unsafe extern "C" fn nmb_binary_archive_add_compute_descriptor(_a: *mut NmbB
 // The `reflection:` of a pipeline's creation, as the frontend's JSON (NativeBridgeMetalFrontend.mm reflectionJSON):
 // {"vertex":[..],"fragment":[..]} for a render pipeline, {"bindings":[..]} for a compute one, each argument with its
 // name, type (MTLBindingType, which MTLArgumentType's first values are), access, index, use and its buffer, threadgroup
-// or texture details. metal2vulkan derives it from the functions' AIR (RenderPipelineDescriptor::reflection). Refused
+// or texture details. The AIR frontend writes it from the functions' metadata (403: src/compiler/air/air_reflect.h). Refused
 // before ("pipeline reflection is not supported yet": minecraftpe, 2026-12-20, which reads its uniforms' layout from it).
 
 pub struct NmbReflection {
     json: CString,
 }
 
-/// the device of the last render pipeline made (a render pipeline's reflection needs one; the frontend asks for it
-/// right after making the pipeline)
-static REFLECT_DEV: Mutex<Option<Locked<Device>>> = Mutex::new(None);
-
-fn rj_struct(st: &metal2vulkan::reflection::StructType) -> String {
-    let m: Vec<String> = st.members().iter().map(rj_member).collect();
-    format!("{{\"members\":[{}]}}", m.join(","))
+/// 403: the buffers a pipeline's vertex descriptor reads, before the vertex function's own arguments, as Metal lists them:
+/// vertexBuffer.N, N counting from 0 by rising buffer index, used when the function reads one of the attributes in it
+fn vertex_buffers(desc: &RenderPipelineDescriptor) -> Vec<String> {
+    let (Some(vd), Some(f)) = (&desc.vertex_descriptor, &desc.vertex) else { return Vec::new() };
+    let mut layouts: Vec<_> = vd.layouts.iter().collect();
+    layouts.sort_by_key(|l| l.buffer_index);
+    let read = |index: u32| f.function.attributes().iter().any(|a| a.index == index && a.active);
+    layouts
+        .iter()
+        .enumerate()
+        .map(|(n, l)| {
+            let used = vd.attributes.iter().any(|a| a.buffer_index == l.buffer_index && read(a.index));
+            format!(
+                "{{\"name\":\"vertexBuffer.{n}\",\"type\":0,\"access\":0,\"index\":{},\"used\":{used},\"argument\":false,\"buffer\":{{\"alignment\":4,\"size\":{},\"dataType\":1,\
+                 \"pointer\":{{\"elementType\":1,\"access\":0,\"alignment\":4,\"size\":{},\"argumentBuffer\":false}}}}}}",
+                l.buffer_index, l.stride, l.stride
+            )
+        })
+        .collect()
 }
 
-fn rj_member(m: &metal2vulkan::reflection::StructMember) -> String {
-    let mut f = vec![
-        format!("\"name\":{}", jstr(m.name())),
-        format!("\"offset\":{}", m.offset()),
-        format!("\"dataType\":{}", u32::from(m.data_type())),
-        format!("\"argumentIndex\":{}", m.argument_index()),
-    ];
-    if let Some(x) = m.struct_type() {
-        f.push(format!("\"struct\":{}", rj_struct(x)));
-    }
-    if let Some(x) = m.array_type() {
-        f.push(format!("\"array\":{}", rj_array(x)));
-    }
-    if let Some(x) = m.pointer_type() {
-        f.push(format!("\"pointer\":{}", rj_pointer(x)));
-    }
-    if let Some(x) = m.texture_reference_type() {
-        f.push(format!("\"texture\":{}", rj_texref(x)));
-    }
-    format!("{{{}}}", f.join(","))
-}
-
-fn rj_array(a: &metal2vulkan::reflection::ArrayType) -> String {
-    let mut f = vec![
-        format!("\"elementType\":{}", u32::from(a.element_type())),
-        format!("\"length\":{}", a.array_length()),
-        format!("\"stride\":{}", a.stride()),
-        format!("\"argumentIndexStride\":{}", a.argument_index_stride()),
-    ];
-    if let Some(x) = a.element_struct_type() {
-        f.push(format!("\"struct\":{}", rj_struct(x)));
-    }
-    if let Some(x) = a.element_array_type() {
-        f.push(format!("\"array\":{}", rj_array(x)));
-    }
-    if let Some(x) = a.element_pointer_type() {
-        f.push(format!("\"pointer\":{}", rj_pointer(x)));
-    }
-    if let Some(x) = a.element_texture_reference_type() {
-        f.push(format!("\"texture\":{}", rj_texref(x)));
-    }
-    format!("{{{}}}", f.join(","))
-}
-
-fn rj_pointer(p: &metal2vulkan::reflection::PointerType) -> String {
-    let mut f = vec![
-        format!("\"elementType\":{}", u32::from(p.element_type())),
-        format!("\"access\":{}", u32::from(p.access())),
-        format!("\"alignment\":{}", p.alignment()),
-        format!("\"size\":{}", p.data_size()),
-        format!("\"argumentBuffer\":{}", p.element_is_argument_buffer()),
-    ];
-    if let Some(x) = p.element_struct_type() {
-        f.push(format!("\"struct\":{}", rj_struct(x)));
-    }
-    if let Some(x) = p.element_array_type() {
-        f.push(format!("\"array\":{}", rj_array(x)));
-    }
-    format!("{{{}}}", f.join(","))
-}
-
-fn rj_texref(t: &metal2vulkan::reflection::TextureReferenceType) -> String {
-    format!(
-        "{{\"dataType\":{},\"textureType\":{},\"access\":{},\"depth\":{}}}",
-        u32::from(t.texture_data_type()),
-        u32::from(t.texture_type()),
-        u32::from(t.access()),
-        t.is_depth_texture()
-    )
-}
-
-fn rj_binding(b: &metal2vulkan::reflection::Binding) -> String {
-    let mut f = vec![
-        format!("\"name\":{}", jstr(b.name())),
-        format!("\"type\":{}", u32::from(b.binding_type())),
-        format!("\"access\":{}", u32::from(b.access())),
-        format!("\"index\":{}", b.index()),
-        format!("\"used\":{}", b.is_used()),
-        format!("\"argument\":{}", b.is_argument()),
-    ];
-    if let Some(x) = b.buffer() {
-        let mut g = vec![
-            format!("\"alignment\":{}", x.buffer_alignment()),
-            format!("\"size\":{}", x.buffer_data_size()),
-            format!("\"dataType\":{}", u32::from(x.buffer_data_type())),
-        ];
-        if let Some(st) = x.buffer_struct_type() {
-            g.push(format!("\"struct\":{}", rj_struct(st)));
-        }
-        if let Some(pt) = x.buffer_pointer_type() {
-            g.push(format!("\"pointer\":{}", rj_pointer(pt)));
-        }
-        f.push(format!("\"buffer\":{{{}}}", g.join(",")));
-    }
-    if let Some(x) = b.threadgroup() {
-        f.push(format!(
-            "\"threadgroup\":{{\"alignment\":{},\"size\":{}}}",
-            x.threadgroup_memory_alignment(),
-            x.threadgroup_memory_data_size()
-        ));
-    }
-    if let Some(x) = b.texture() {
-        f.push(format!(
-            "\"texture\":{{\"textureType\":{},\"dataType\":{},\"depth\":{},\"arrayLength\":{}}}",
-            u32::from(x.texture_type()),
-            u32::from(x.texture_data_type()),
-            x.is_depth_texture(),
-            x.array_length()
-        ));
-    }
-    format!("{{{}}}", f.join(","))
-}
-
-fn rj_list(bs: &[metal2vulkan::reflection::Binding]) -> String {
-    let v: Vec<String> = bs.iter().map(rj_binding).collect();
-    format!("[{}]", v.join(","))
+fn reflection(json: String) -> Result<*mut NmbReflection> {
+    Ok(boxed(NmbReflection { json: CString::new(json).map_err(|_| "reflection with a NUL")? }))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_render_pipeline_reflection(desc: *const NmbRenderPipelineDescriptor) -> *mut NmbReflection {
     entry(std::ptr::null_mut(), || {
-        let dev = REFLECT_DEV.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|d| d.0.clone()).ok_or("no device made a render pipeline yet")?;
-        let (vf, rd) = render_rd_parts(desc)?;
-        let r = dev.render_reflection(&vf.lib, &rd)?;
-        let json = format!("{{\"vertex\":{},\"fragment\":{}}}", rj_list(r.vertex_bindings()), rj_list(r.fragment_bindings()));
-        Ok(boxed(NmbReflection { json: CString::new(json).map_err(|_| "reflection with a NUL")? }))
+        let (_, rd) = render_rd_parts(desc)?;
+        let mut vertex = vertex_buffers(&rd);
+        let own = crate::reflect(rd.vertex.as_ref().ok_or("no vertex function")?)?;
+        if own.len() > 2 {
+            vertex.push(own[1..own.len() - 1].to_string());
+        }
+        let fragment = rd.fragment.as_ref().map_or(Ok("[]".to_string()), crate::reflect)?;
+        reflection(format!("{{\"vertex\":[{}],\"fragment\":{fragment}}}", vertex.join(",")))
     })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_compute_pipeline_reflection(desc: *const NmbComputePipelineDescriptor) -> *mut NmbReflection {
     entry(std::ptr::null_mut(), || {
-        let n = unsafe { obj(desc, "descriptor") }?;
-        let f = unsafe { obj(n.function, "function") }?;
-        let mut fd = f.desc.clone();
-        if n.linked_count + n.private_linked_count != 0 {
-            fd = fd.with_linked(linked_functions(n.linked, n.linked_count, n.private_linked, n.private_linked_count)?);
-        }
-        let cd = metal2vulkan::pipeline::ComputePipelineDescriptor::new(metal2vulkan::pipeline::StageSource::Function(fd));
-        let r = cd.reflection(&metal2vulkan::Budget::standard())?;
-        let json = format!("{{\"bindings\":{}}}", rj_list(r.bindings()));
-        Ok(boxed(NmbReflection { json: CString::new(json).map_err(|_| "reflection with a NUL")? }))
+        let f = compute_function(unsafe { obj(desc, "descriptor") }?)?;
+        reflection(format!("{{\"bindings\":{}}}", crate::reflect(&f)?))
     })
 }
 
@@ -7883,7 +8009,21 @@ pub unsafe extern "C" fn nmb_buffer_is_aliasable(b: *const NmbBuffer) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn nmb_buffer_gpu_address(b: *const NmbBuffer) -> u64 {
-    unsafe { b.as_ref() }.map_or(0, |b| b.buf.gpu_address())
+    unsafe { b.as_ref() }.map_or(0, |b| if crate::flags::ARGBUF { crate::argbuf::buffer_address(&b.buf) } else { b.buf.gpu_address() })
+}
+
+/// 406: `gpuResourceID` of a texture and of a sampler, and one function's arguments (for its argument encoders): tools/m5/relish_argbuf.m
+#[no_mangle]
+pub unsafe extern "C" fn nmb_texture_resource_id(t: *const NmbTexture) -> u64 {
+    unsafe { t.as_ref() }.map_or(0, |t| crate::argbuf::texture_id(&t.tex))
+}
+#[no_mangle]
+pub unsafe extern "C" fn nmb_sampler_resource_id(s: *const NmbSampler) -> u64 {
+    unsafe { s.as_ref() }.map_or(0, |s| crate::argbuf::sampler_id(&s.smp))
+}
+#[no_mangle]
+pub unsafe extern "C" fn nmb_function_reflection(f: *const NmbFunction) -> *mut NmbReflection {
+    entry(std::ptr::null_mut(), || reflection(format!("{{\"bindings\":{}}}", crate::reflect(&unsafe { obj(f, "function") }?.desc)?)))
 }
 
 /// Not counted yet.
@@ -7958,37 +8098,73 @@ pub unsafe extern "C" fn nmb_render_dispatch_threads_per_tile_in_region(_e: *mut
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn nmb_render_set_tessellation_factor_buffer(_e: *mut NmbEncoder, _b: *mut NmbBuffer, _offset: u64, _stride: u64) -> bool {
-    entry(false, || Err("tessellation is not supported yet".into()))
+pub unsafe extern "C" fn nmb_render_set_tessellation_factor_buffer(e: *mut NmbEncoder, b: *mut NmbBuffer, offset: u64, stride: u64) -> bool {
+    entry_split(false, || {
+        tessellation()?;
+        render_cmds(e)?.push(RenderCmd::TessFactors(unsafe { b.as_ref() }.map(|b| (b.buf.clone(), offset, stride))));
+        Ok(true)
+    })
+}
+
+fn tessellation() -> Result<()> {
+    if crate::flags::TESS { Ok(()) } else { Err("tessellation is not supported yet".into()) }
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn nmb_render_set_tessellation_factor_scale(_e: *mut NmbEncoder, _scale: f32) -> bool {
-    entry(false, || Err("tessellation is not supported yet".into()))
+pub unsafe extern "C" fn nmb_render_set_tessellation_factor_scale(e: *mut NmbEncoder, scale: f32) -> bool {
+    entry_split(false, || {
+        tessellation()?;
+        render_cmds(e)?.push(RenderCmd::TessScale(scale));
+        Ok(true)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
 #[no_mangle]
 pub unsafe extern "C" fn nmb_render_draw_patches(
-    _e: *mut NmbEncoder,
-    _control_points: u32,
-    _patch_start: u32,
-    _patch_count: u32,
-    _patch_index: *mut NmbBuffer,
-    _patch_index_offset: u64,
-    _control_point_index: *mut NmbBuffer,
-    _control_point_index_offset: u64,
-    _instances: u32,
-    _base_instance: u32,
-    _indirect: *mut NmbBuffer,
-    _indirect_offset: u64,
+    e: *mut NmbEncoder,
+    control_points: u32,
+    patch_start: u32,
+    patch_count: u32,
+    patch_index: *mut NmbBuffer,
+    patch_index_offset: u64,
+    control_point_index: *mut NmbBuffer,
+    control_point_index_offset: u64,
+    instances: u32,
+    base_instance: u32,
+    indirect: *mut NmbBuffer,
+    indirect_offset: u64,
 ) -> bool {
-    entry(false, || Err("tessellation is not supported yet".into()))
+    entry_split(false, || {
+        tessellation()?;
+        let part = |b: *mut NmbBuffer, at: u64| unsafe { b.as_ref() }.map(|b| (b.buf.clone(), at));
+        let p = crate::render::PatchDraw {
+            control_points,
+            start: patch_start,
+            count: patch_count,
+            instances,
+            base_instance,
+            patch_indices: part(patch_index, patch_index_offset),
+            point_indices: part(control_point_index, control_point_index_offset),
+            indirect: part(indirect, indirect_offset),
+        };
+        bind_arguments(e)?;
+        render_cmds(e)?.push(RenderCmd::Patches(Box::new(p)));
+        Ok(true)
+    })
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn nmb_compute_dispatch_indirect(_e: *mut NmbEncoder, _b: *mut NmbBuffer, _offset: u64, _per_group: *const u64) -> bool {
-    entry(false, || Err("indirect compute dispatch is not supported yet".into()))
+pub unsafe extern "C" fn nmb_compute_dispatch_indirect(e: *mut NmbEncoder, b: *mut NmbBuffer, offset: u64, per_group: *const u64) -> bool {
+    entry_split(false, || {
+        if !crate::flags::INDIRECT {
+            return Err("indirect compute dispatch is not supported yet".into());
+        }
+        let (args, per) = (unsafe { obj(b, "indirect buffer") }?.buf.clone(), three(per_group)?);
+        bind_arguments(e)?;
+        compute_cmds(e)?.push(ComputeCmd::DispatchIndirect(args, offset, per));
+        Ok(true)
+    })
 }
 
 // ---- the stock bridge's statistics, probes and Turnip hooks: nothing behind them here
@@ -8715,10 +8891,10 @@ fn hex(bytes: &[u8]) -> String {
 fn constants_json(desc: &FunctionDescriptor) -> String {
     let mut out = Vec::new();
     for (i, v) in &desc.constants.by_index {
-        out.push(format!("{{\"index\":{i},\"type\":{},\"hex\":\"{}\"}}", v.ty.as_raw(), hex(&v.bytes)));
+        out.push(format!("{{\"index\":{i},\"type\":{},\"hex\":\"{}\"}}", v.ty, hex(&v.bytes)));
     }
     for (n, v) in &desc.constants.by_name {
-        out.push(format!("{{\"name\":{},\"type\":{},\"hex\":\"{}\"}}", jstr(n), v.ty.as_raw(), hex(&v.bytes)));
+        out.push(format!("{{\"name\":{},\"type\":{},\"hex\":\"{}\"}}", jstr(n), v.ty, hex(&v.bytes)));
     }
     format!("[{}]", out.join(","))
 }
@@ -8987,7 +9163,7 @@ fn capture_scan(recorded: &[Recorded]) -> Option<Capture> {
                         tg.retain(|(_, j)| j != i);
                         tg.push((*len, *i));
                     }
-                    ComputeCmd::Imageblock(..) => {}
+                    ComputeCmd::Imageblock(..) | ComputeCmd::DispatchIndirect(..) => {}
                     ComputeCmd::Dispatch(n, per, threads) => {
                         let Some(id) = cur else { continue };
                         let Some((name, json)) = pipes.get(&id) else { continue };

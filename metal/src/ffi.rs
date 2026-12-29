@@ -25,26 +25,11 @@ pub struct rg_texture {
     _p: [u8; 0],
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct rg_binding {
-    pub set: u32,
-    pub binding: u32,
-    pub index: u32,
-    pub uniform: bool,
-    pub kind: u32,
-}
-
-pub const RG_BIND_BUFFER: u32 = 0;
-pub const RG_BIND_TEXTURE: u32 = 1;
-pub const RG_BIND_SAMPLER: u32 = 2;
-pub const RG_BIND_IMAGE: u32 = 3;
-pub const RG_BIND_COMBINED: u32 = 4;
-pub const RG_BIND_ATTACHMENT: u32 = 5;
-
 pub const RG_STAGE_VS: u32 = 1;
 pub const RG_STAGE_FS: u32 = 2;
 pub const RG_STAGE_CS: u32 = 4;
+pub const RG_STAGE_DS: u32 = 8;
+pub const RG_STAGE_HS: u32 = 16;
 
 #[repr(C)]
 pub struct rg_shader {
@@ -100,8 +85,9 @@ pub struct rg_dsa_desc {
 pub struct rg_vertex_attr {
     pub location: u32,
     pub binding: u32,
-    pub vk_format: u32,
     pub offset: u32,
+    /// MTLVertexFormat
+    pub mtl_format: u32,
 }
 
 #[repr(C)]
@@ -194,14 +180,6 @@ pub struct rg_sampler_desc {
     pub unnormalized: u32,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct rg_spec {
-    pub id: u32,
-    pub size: u32,
-    pub value: u64,
-}
-
 extern "C" {
     pub fn rg_device_create() -> *mut rg_device;
     pub fn rg_device_destroy(dev: *mut rg_device);
@@ -220,16 +198,6 @@ extern "C" {
     pub fn rg_set_alias_sample_flush(on: bool);
     pub fn rg_fence_wait_detached(dev: *mut rg_device, fence: *mut rg_fence, timeout_ns: u64) -> bool;
 
-    pub fn rg_compute_create(
-        dev: *mut rg_device,
-        words: *const u32,
-        nwords: u32,
-        entry: *const c_char,
-        spec: *const rg_spec,
-        nspec: u32,
-        bindings: *const rg_binding,
-        nbindings: u32,
-    ) -> *mut rg_compute;
     pub fn rg_compute_block(cs: *mut rg_compute, block: *mut u32);
     pub fn rg_compute_destroy(dev: *mut rg_device, cs: *mut rg_compute);
 
@@ -239,6 +207,8 @@ extern "C" {
     pub fn rg_set_cbuf_bytes(dev: *mut rg_device, index: u32, bytes: *const c_void, size: u32);
     pub fn rg_set_ssbo_bytes(dev: *mut rg_device, index: u32, bytes: *const c_void, size: u32);
     pub fn rg_dispatch_barrier(dev: *mut rg_device);
+    pub fn rg_set_tess(dev: *mut rg_device, d: *const rg_tess_draw);
+    pub fn rg_dispatch_indirect(dev: *mut rg_device, args: *mut rg_buffer, offset: u64, block: *const u32);
     pub fn rg_dispatch(dev: *mut rg_device, groups: *const u32, block: *const u32);
 
     pub fn rg_copy_buffer(dev: *mut rg_device, src: *mut rg_buffer, src_offset: u64, dst: *mut rg_buffer, dst_offset: u64, size: u64);
@@ -248,26 +218,7 @@ extern "C" {
     pub fn rg_format_block(mtl_pixel_format: u32, w: *mut u32, h: *mut u32);
     /// linked-NIR cache hits, stores; ir3 variants created, disk cache hits, ns compiling, ns draws waited
     pub fn rg_shader_stats(out: *mut u64);
-    pub fn rg_set_shader_label(label: *const std::ffi::c_char);
-    /// AIR shadow mode (relish_gallium.c): whether /var/local/relish-nmb-air-shadow names this process
-    pub fn rg_air_shadow_on() -> bool;
-    /// AIR draw (relish_gallium.c): whether /var/local/relish-nmb-air-draw names this process
-    pub fn rg_air_draw_on() -> bool;
-    /// a pipeline plan's AIR shaders: 1 ready (vs/fs made, the caller owns them), 0 being built, -1 not possible
-    pub fn rg_air_render(
-        dev: *mut rg_device,
-        key: u64,
-        vs: *const rg_air_stage_in,
-        fs: *const rg_air_stage_in,
-        slots: *const rg_air_slot,
-        nslots: u32,
-        locs: *const u32,
-        nlocs: u32,
-        vs_out: *mut *mut rg_shader,
-        fs_out: *mut *mut rg_shader,
-        native: *mut rg_air_native,
-    ) -> i32;
-    /// a pipeline's native shaders built or loaded on this thread, without the driver lock (384): 1 ready, -1 refused
+    /// a pipeline's shaders built or loaded on this thread, without the driver lock (384), kept under `key`: 1 ready, -1 refused, why says
     pub fn rg_air_prepare(
         dev: *mut rg_device,
         key: u64,
@@ -275,26 +226,24 @@ extern "C" {
         fs: *const rg_air_stage_in,
         locs: *const u32,
         nlocs: u32,
+        why: *mut c_char,
+        whylen: usize,
     ) -> i32;
+    /// under the driver lock, once rg_air_prepare said ready: the shaders of `key` made now, the caller's to destroy: 1, else -1
+    pub fn rg_air_render(dev: *mut rg_device, key: u64, vs_out: *mut *mut rg_shader, fs_out: *mut *mut rg_shader, native: *mut rg_air_native) -> i32;
+    /// 403: a function's arguments for a pipeline's reflection, as JSON, and what a bare AIR module holds, as lines
+    /// (relish_gallium.h); the caller frees them (libc free)
+    pub fn rg_air_reflect(stage: *const rg_air_stage_in, why: *mut c_char, whylen: usize) -> *mut c_char;
+    pub fn rg_air_describe(bc: *const u8, size: usize, why: *mut c_char, whylen: usize) -> *mut c_char;
     /// a Metal kernel from its AIR (391), translated or read from the cache; no driver lock needed
     pub fn rg_air_kernel_create(dev: *mut rg_device, stage: *const rg_air_stage_in, why: *mut c_char, whylen: usize) -> *mut rg_air_kernel;
     pub fn rg_air_kernel_destroy(k: *mut rg_air_kernel);
     /// it takes a state per threadgroup size (a barrier, threadgroup memory)
     pub fn rg_air_kernel_is_sized(k: *const rg_air_kernel) -> bool;
     pub fn rg_air_kernel_info(dev: *mut rg_device, k: *const rg_air_kernel, out: *mut rg_air_cs_info);
-    pub fn rg_air_kernel_state(dev: *mut rg_device, k: *const rg_air_kernel, size: *const u32, tg_len: u32, srgb: u32, ib: *const u32) -> *mut rg_compute;
+    pub fn rg_air_kernel_state(dev: *mut rg_device, k: *const rg_air_kernel, size: *const u32, tg_lens: *const u32, srgb: u32, ib: *const u32) -> *mut rg_compute;
     pub fn rg_set_image_view(dev: *mut rg_device, index: u32, tex: *mut rg_texture);
     pub fn rg_texture_is_srgb(tex: *mut rg_texture) -> bool;
-    /// queues a Metal function's AIR for the shadow worker (AIR frontend + ir3, logged, kept nowhere); copies its inputs
-    pub fn rg_air_shadow(
-        dev: *mut rg_device,
-        stage: u32,
-        bc: *const u8,
-        size: usize,
-        entry: *const std::ffi::c_char,
-        consts: *const rg_air_const,
-        nconsts: u32,
-    );
     pub fn rg_texture_resource(tex: *mut rg_texture) -> *mut std::ffi::c_void;
     /// the freedreno darwin backend's kernel-call counts, wall ns and longest call per method since the last take
     pub fn darwin_stats_take(count: *mut u64, ns: *mut u64, max_ns: *mut u64) -> bool;
@@ -306,6 +255,8 @@ extern "C" {
     pub fn darwin_now_ns() -> u64;
     /// 353: freedreno's deferred submits to the kernel (the submit queue) now, without waiting for them
     pub fn darwin_flush_pending();
+    /// 417: false while GPU memory is refused and the buffers kept back for that are not all there
+    pub fn darwin_memory_ready() -> bool;
     pub fn darwin_others_between(t0_ns: u64, t1_ns: u64, ours: *mut u32) -> u32;
     /// 336: freedreno's BO cache: hits, misses (oldest busy, no flags match, no bucket), frees kept/refused, expired,
     /// -, last fence seen not passed, the pipe's completed fence then (patch 0031)
@@ -391,33 +342,7 @@ extern "C" {
     pub fn rg_set_image(dev: *mut rg_device, index: u32, tex: *mut rg_texture, level: u32);
 
     pub fn rg_bind_stages(dev: *mut rg_device, mask: u32);
-    pub fn rg_shader_create(
-        dev: *mut rg_device,
-        stage: u32,
-        words: *const u32,
-        nwords: u32,
-        entry: *const c_char,
-        spec: *const rg_spec,
-        nspec: u32,
-        bindings: *const rg_binding,
-        nbindings: u32,
-    ) -> *mut rg_shader;
     pub fn rg_shader_destroy(dev: *mut rg_device, sh: *mut rg_shader);
-    pub fn rg_shaders_create_linked(
-        dev: *mut rg_device,
-        vs_words: *const u32,
-        vs_nwords: u32,
-        vs_entry: *const c_char,
-        fs_words: *const u32,
-        fs_nwords: u32,
-        fs_entry: *const c_char,
-        spec: *const rg_spec,
-        nspec: u32,
-        bindings: *const rg_binding,
-        nbindings: u32,
-        vs_out: *mut *mut rg_shader,
-        fs_out: *mut *mut rg_shader,
-    ) -> bool;
     pub fn rg_render_state_create(dev: *mut rg_device, desc: *const rg_render_desc) -> *mut rg_render_state;
     pub fn rg_render_state_destroy(dev: *mut rg_device, rs: *mut rg_render_state);
     pub fn rg_begin_render(dev: *mut rg_device, pass: *const rg_pass_desc);
@@ -431,6 +356,7 @@ extern "C" {
         stride: u32,
         indices: *mut rg_buffer,
         index_size: u32,
+        first_index: u32,
     );
     pub fn rg_set_scissor(dev: *mut rg_device, x: u32, y: u32, w: u32, h: u32);
     pub fn rg_set_raster(dev: *mut rg_device, cull: u32, winding: u32, fill: u32, depth_clamp: u32);
@@ -463,6 +389,8 @@ extern "C" {
         bindings: *const rg_vertex_binding,
         nbindings: u32,
     ) -> *mut rg_velems;
+    /// 402: what a fetch of an MTLVertexFormat gives: 0 floats, 1 unsigned, 2 signed integers; -1: it cannot be fetched
+    pub fn rg_vertex_format_class(dev: *mut rg_device, mtl_format: u32) -> i32;
     pub fn rg_velems_destroy(dev: *mut rg_device, ve: *mut rg_velems);
     pub fn rg_set_vertex_buffers(dev: *mut rg_device, count: u32, vbs: *const rg_vb);
     pub fn rg_draw(dev: *mut rg_device, mode: u32, first_vertex: u32, vertex_count: u32, instance_count: u32, base_instance: u32);
@@ -481,21 +409,41 @@ pub struct rg_air_const {
     pub bits: u64,
 }
 
-/// one of a plan's gallium slots for the AIR shaders (relish_gallium.h rg_air_slot)
+/// 416: relish_gallium.h's of the same names
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct rg_air_slot {
-    pub stage: u32,
-    pub kind: u32,
-    pub uniform: u32,
-    pub index: u32,
-    pub a: i32,
-    pub b: i32,
-    /// the buffer's bind-offset residual's byte offset in the push block (SlotBindOffset), -1 none
-    pub bias: i32,
+pub struct rg_air_tess_attr {
+    pub there: u32,
+    pub format: u32,
+    pub buffer: u32,
+    pub offset: u32,
+    pub stride: u32,
+    pub step: u32,
+    pub rate: u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct rg_air_tess {
+    pub partition: u32,
+    pub ccw: u32,
+    pub index_size: u32,
+    pub factor_step: u32,
+    pub scaled: u32,
+    /// (a float's bits)
+    pub max_factor: u32,
+    pub attr: [rg_air_tess_attr; 31],
+}
+#[repr(C)]
+pub struct rg_tess_draw {
+    pub factors: *mut rg_buffer,
+    pub patches: *mut rg_buffer,
+    pub points: *mut rg_buffer,
+    pub factors_at: u64,
+    pub patches_at: u64,
+    pub points_at: u64,
 }
 
-/// one stage's AIR for rg_air_render (relish_gallium.h rg_air_stage_in)
+/// one stage's AIR for rg_air_prepare (relish_gallium.h rg_air_stage_in)
 #[repr(C)]
 pub struct rg_air_stage_in {
     pub bc: *const u8,
@@ -503,7 +451,33 @@ pub struct rg_air_stage_in {
     pub entry: *const std::ffi::c_char,
     pub consts: *const rg_air_const,
     pub nconsts: u32,
+    pub nlinked: u32,
+    pub linked: *const rg_air_linked,
+    pub tess: *const rg_air_tess,
 }
+
+/// 402: a function linked with a stage (relish_gallium.h rg_air_linked)
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct rg_air_linked {
+    pub name: *const std::ffi::c_char,
+    pub bc: *const u8,
+    pub size: usize,
+    pub consts: *const rg_air_const,
+    pub nconsts: u32,
+}
+
+/// 406: a member of an argument buffer (relish_gallium.h rg_air_member): kind 0 buffer, 1 texture, 2 sampler
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct rg_air_member {
+    pub kind: u8,
+    pub set: u8,
+    pub index: u8,
+    pub pad: u8,
+    pub offset: u32,
+}
+pub const RG_AIR_MEMBERS: usize = 96;
 
 /// what a pipeline's native-layout AIR shaders read, by Metal index per stage (relish_gallium.h rg_air_native)
 #[repr(C)]
@@ -522,6 +496,12 @@ pub struct rg_air_native {
     pub facts: u32,
     /// 393: the Metal texture in each slot of a stage
     pub tex_from: [[u8; 32]; 2],
+    /// 402: the Metal buffer in each constant buffer (past the push block) of a stage
+    pub cb_from: [[u8; 16]; 2],
+    /// 403: the samplers of a stage whose state must compare
+    pub smp_compare: [u32; 2],
+    pub nmembers: [u32; 2],
+    pub members: [[rg_air_member; RG_AIR_MEMBERS]; 2],
 }
 
 /// a kernel from its AIR (relish_gallium.h rg_air_kernel)
@@ -544,9 +524,18 @@ pub struct rg_air_cs_info {
     pub smp: [u8; 16],
     pub img: [u8; 16],
     pub sized: u32,
-    pub tg_arg: u32,
+    pub tg_args: u32,
     pub simd: u32,
     pub ib_stride: u32,
+    /// 402: it compares buffer addresses (rg_air_cs_push.address)
+    pub addresses: u32,
+    /// 403: the sampler slots whose state must compare
+    pub smp_compare: u32,
+    pub nmembers: u32,
+    pub members: [rg_air_member; RG_AIR_MEMBERS],
+    pub grid: u32,
+    /// 421: the texture slots that take a cube as the array of its faces
+    pub faces: u32,
     pub fixed: [*mut rg_sampler; 16],
 }
 
@@ -560,12 +549,22 @@ pub struct rg_air_cs_push {
     pub groups: [u32; 4],
     pub threads: [u32; 4],
     pub base: [u32; 4],
+    /// 402: 32 bits of each Metal buffer's address, 0 for none, when the kernel compares them
+    pub address: [u32; 32],
 }
 
 pub const RG_AIR_FACT_DISCARD: u32 = 1;
 pub const RG_AIR_FACT_SAMPLE_MASK: u32 = 2;
 pub const RG_AIR_FACT_FS_WRITES: u32 = 4;
 pub const RG_AIR_FACT_VS_WRITES: u32 = 8;
+/// 402: buffer addresses follow the push block (relish_gallium.h)
+pub const RG_AIR_FACT_ADDRESSES: u32 = 16;
+/// 402: where a location's vertex format class begins (relish_gallium.c RG_AIR_LOC_CLASS)
+pub const RG_AIR_LOC_CLASS: u32 = 8;
+/// 402: in `nlocs`: rasterizationEnabled = NO (relish_gallium.c RG_AIR_NO_RASTER)
+/// 418: constant buffers at any multiple of 4
+pub const RG_AIR_LOOSE: u32 = 0x2000_0000;
+pub const RG_AIR_NO_RASTER: u32 = 0x4000_0000;
 /// in `nlocs`: the locations are the vertex descriptor's attributes, the shader's live ones become the elements
 pub const RG_AIR_OWN_ATTRS: u32 = 0x8000_0000;
 
@@ -583,6 +582,10 @@ impl Default for rg_air_native {
             colors: 0,
             facts: 0,
             tex_from: [[0; 32]; 2],
+            cb_from: [[0; 16]; 2],
+            smp_compare: [0; 2],
+            nmembers: [0; 2],
+            members: [[rg_air_member::default(); RG_AIR_MEMBERS]; 2],
             fixed: [[std::ptr::null_mut(); 16]; 2],
         }
     }
