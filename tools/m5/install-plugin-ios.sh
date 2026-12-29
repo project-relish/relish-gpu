@@ -44,6 +44,7 @@ ssh $H guac "set -e; E=/System/Library/Extensions; \
 	for a in 0 1 2 3 4 5 6 7 8 9 a b c d e f; do for b in 0 1 2 3 4 5 6 7 8 9 a b c d e f; do mkdir -p \$C/\$a\$b; chmod 1777 \$C/\$a\$b; done; done; \
 	[ -f /var/local/relish-metal.log ] || install -o 0 -g 0 -m 0666 /dev/null /var/local/relish-metal.log; \
 	for g in backboardd SpringBoard; do [ -f /var/local/relish-metal-guard-\$g ] || install -o 0 -g 0 -m 0666 /dev/null /var/local/relish-metal-guard-\$g; done; \
+	[ -f /var/local/relish-rotation-try ] || install -o 0 -g 0 -m 0666 /dev/null /var/local/relish-rotation-try; \
 	ls -la \$E/NativeAdrenoMetal.bundle; head -5 \$E/NativeAdrenoMetal.bundle/gpu-build.json; \
 	rm -f /var/local/relish-driver.tag; \
 	echo previous bundle: /var/local/NativeAdrenoMetal.bundle.before-relish-$stamp"

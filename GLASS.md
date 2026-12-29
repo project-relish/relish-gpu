@@ -32,3 +32,13 @@ sets. So the missing tint is not made by our compiler's front half. What is left
 
 **Also cleared, the same night:** the vertex functions (69 recorded ones, same numbers as Metal's), and the binding of buffers, offsets, setBytes and textures up to freedreno's state (tools/offline/fuzz.sh, 282,000 random draws; suspect 2 above). 422's
 clamping is in uber_fragment but in none of the glass functions, so it is not expected to change the tint. Left: suspects 1 and 3 to 5, and freedreno's own command writing. The log of a wrong fill (`glass-log.sh`) decides between them.
+
+# Glass wrong while in landscape (2026-12-29, photos of three apps)
+Another bug than the missing tint above: that one stays after landscape, this one is there during it.
+- **Seen:** Minecraft's network alert: the panel is blurred, its buttons show a sharp strip of the game. Control Center: the AirPlay button has dark square corners, Not Playing a sharp piece of the background. Geometry Dash's alert: a sharp piece of another button in "Remind Me Later".
+- **434** (sysmem instead of GMEM for the landscape picture): no change. Tiles are not the cause.
+- **Safari's photo with 434 decided it:** its top bar shows "Suggestions" turned by 90 degrees. The blur reads the screen on its side.
+- **Cause** (QuartzCore 27.2, 24B119): MetalContext::get_surface asks for the screen's texture with rotation 3 when the display is turned (surface flag 0x400). update_projection_matrix then swaps x and y, so drawing comes out landscape, while the surface's own bounds,
+  and with them every texture coordinate for reading it, stay upright. On Apple's GPU the stored picture is upright. Ours (rotatedTextureOnSurface) is landscape until the turning pass at the end, so each read in between is sideways.
+- **436**: get_surface never asks for the rotation (what it does with framebuffer compression). README, above 433.
+- **436 works** (owner, 2026-12-29). Open: is the missing tint after landscape gone too?

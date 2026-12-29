@@ -5996,6 +5996,14 @@ fn replay_thread_on() -> bool {
     })
 }
 
+/// this process is Core Animation's render server
+fn is_render_server() -> bool {
+    extern "C" {
+        fn getprogname() -> *const c_char;
+    }
+    matches!(unsafe { CStr::from_ptr(getprogname()) }.to_bytes(), b"backboardd" | b"WindowServer")
+}
+
 enum ReplayJob {
     /// an ended encoder of command buffer `id`, replayed early onto its gallium command buffer (350: with its imported
     /// ranges, walked on the encode thread)
@@ -6042,7 +6050,10 @@ fn replayer() -> &'static Mutex<std::sync::mpsc::Sender<Locked<ReplayJob>>> {
                 let polls: u32 = std::fs::read_to_string("/var/local/relish-nmb-replay-spin")
                     .ok()
                     .and_then(|v| v.trim().parse().ok())
-                    .unwrap_or(4096)
+                    // 438: a game's frame has 10 ms and more between its encoders, all of them polled on a big core that its own
+                    // threads wanted (most of this thread's 6.4 s in 22 s of Minecraft, minecraftpe-1229-0930): 256 there,
+                    // ~100 us. The render server, whose frame is short and dense, keeps 4096.
+                    .unwrap_or(if is_render_server() { 4096 } else { 256 })
                     .min(1 << 20);
                 let next_job = || -> Option<Locked<ReplayJob>> {
                     for _ in 0..polls {
