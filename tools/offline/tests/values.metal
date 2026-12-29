@@ -72,3 +72,33 @@ kernel void cas(ARGS) {
 }
 // 408: the grid's size where only the GPU knows the number of groups (the CPU run gives the push block of an indirect dispatch)
 kernel void grid_indirect(ARGS, uint g [[threadgroups_per_grid]], uint t [[threads_per_grid]]) { out[i] = float4(g, t, i, 1); }
+// 422: a float that does not fit an 8 or 16 bit integer becomes the nearest one (in is -6.25 to 6.25)
+kernel void convert_small(ARGS) {
+	float4 x = in[i];
+	out[i] = float4(uchar4(x * 60)) + 256 * float4(char4(x * 30)) + 65536 * float4(uchar4(half4(x) * 60));
+	if (i & 1) out[i] = float4(ushort4(x * 15000)) + float4(short4(x.wzyx * 9000)) / 4;
+	if ((i & 3) == 3) out[i] = float4(short4(half4(x) * 9000)) + float4(char4(half4(x) * 40)) / 256;
+}
+// 423: byte swaps, rotations by a number only known here, atomic subtraction (the parts of a word apart: a float holds 24 bits)
+kernel void small_ops(ARGS) {
+	uint4 u = as_type<uint4>(in[i]); uint n = i & 31;
+	uint a = __builtin_bswap32(u.x), l = (u.y << n) | (u.y >> ((32 - n) & 31)), r = (u.z >> n) | (u.z << ((32 - n) & 31));
+	ushort h = __builtin_bswap16(ushort(u.w >> 12));
+	device atomic_uint *x = (device atomic_uint *)&out[i];
+	atomic_store_explicit(&x[0], u.x, memory_order_relaxed);
+	uint was = atomic_fetch_sub_explicit(&x[0], u.y >> 3, memory_order_relaxed), now = atomic_load_explicit(&x[0], memory_order_relaxed);
+	out[i] = float4((a & 0xffff) + (a >> 16) * 3, (l & 0xffff) + (l >> 16) * 3 + h, (r & 0xffff) + (r >> 16) * 3, (was & 0xffff) + (now & 0xffff) * 3 + (now >> 16) * 5);
+}
+// 424: functions that return structs of matrices, arrays and structs (they came back undefined)
+struct Inner { half2 h[2]; int n; };
+struct Deep { float3x3 m; Inner in[2]; float last; };
+[[gnu::noinline]] static Deep make_deep(float4 a, uint i) {
+	Deep d; d.m = float3x3(a.xyz, a.yzw * 2, a.zwx * 3); for (int k = 0; k < 2; k++) { d.in[k].h[0] = half2(a.xy) + k; d.in[k].h[1] = half2(a.zw) * (k + 2); d.in[k].n = int(i) * (k + 3); }
+	d.last = a.x + a.w; return d;
+}
+[[gnu::noinline]] static float3x3 turn(float4 a) { return float3x3(a.zyx, a.wzy, a.xwz); }
+[[gnu::noinline]] static Deep twice(float4 a, uint i) { Deep d = make_deep(a, i); d.m = d.m * turn(a); if (i & 1) d.in[1] = d.in[0]; return d; }
+kernel void returned(ARGS) {
+	Deep d = twice(in[i], i); float3 v = d.m * float3(1, 2, 3);
+	out[i] = float4(v.x + d.in[0].h[1].x, v.y + d.in[1].h[0].y * 3, v.z + d.in[1].n, d.last + d.in[1].h[1].y);
+}

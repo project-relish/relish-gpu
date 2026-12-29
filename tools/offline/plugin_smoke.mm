@@ -34,6 +34,70 @@ static MTLArgumentDescriptor *argument(NSUInteger index, MTLDataType type, NSUIn
 }
 #endif
 #define NEED(x, ...) do { if (!(x)) { printf("FAIL " __VA_ARGS__); printf("\n"); return 1; } printf("ok   " __VA_ARGS__); printf("\n"); } while (0)
+/* relish-plugin-smoke DIR fuzz [FRAMES] [SEED]: random bindings, by every setter there is, several encoders and command buffers in a row; before each
+ * draw reaches the hardware's command stream, what the shaders will really read is compared with what was last set (rg_bound). */
+#include <deque>
+#include <map>
+#include <random>
+extern "C" {
+struct rg_device;
+extern void (*rg_draw_hook)(rg_device *);
+uint64_t rg_bound(rg_device *, unsigned, unsigned, const void **);
+const void *rg_bound_texture(rg_device *, unsigned, unsigned);
+}
+struct Slot { int buffer = -1; uint64_t offset = 0; std::vector<uint8_t> bytes; };
+struct Want { Slot v[2], f; int tex[2]; int shader; };
+static std::deque<Want> gWant;
+static std::map<int, uint64_t> gBase;            /* a buffer's address, as the first draw with it had it */
+static std::map<int, const void *> gTexture;
+static uint64_t gChecked, gWrong;
+static void check(rg_device *dev) {
+	if (gWant.empty()) { gWrong++; printf("a draw nobody asked for\n"); return; }
+	const Want w = gWant.front(); gWant.pop_front(); gChecked++;
+	const void *cpu = nullptr;
+	auto slot = [&](const char *what, unsigned stage, unsigned metal, const Slot &s) {
+		const void *p = nullptr, *c = nullptr; rg_bound(dev, stage, 0, &p); uint32_t rest; memcpy(&rest, (const char *)p + stage * 128 + 4 * metal, 4);
+		const uint64_t at = rg_bound(dev, stage, 1 + metal, &c) + (s.buffer >= 0 ? rest : 0); bool ok;
+		if (s.buffer >= 0) { auto b = gBase.find(s.buffer); if (b == gBase.end()) b = gBase.emplace(s.buffer, at - s.offset).first; ok = at == b->second + s.offset; }
+		else ok = c && !rest && !memcmp(c, s.bytes.data(), s.bytes.size());
+		if (!ok && gWrong++ < 12) printf("draw %llu shader %d %s buffer %u: wanted %s %d + %llu, got %#llx (rest %u)\n", gChecked, w.shader, what, metal, s.buffer >= 0 ? "buffer" : "bytes", s.buffer, s.offset, at, rest);
+	};
+	(void)cpu; slot("vertex", 0, 0, w.v[0]); slot("vertex", 0, 1, w.v[1]); slot("fragment", 1, 0, w.f);
+	for (int t = 0; t < w.shader; t++) { const void *r = rg_bound_texture(dev, 1, t); auto x = gTexture.emplace(w.tex[t], r).first; if (x->second != r && gWrong++ < 12) printf("draw %llu texture %d: wanted %d\n", gChecked, t, w.tex[t]); }
+}
+static int fuzz(id<MTLDevice> d, id<MTLLibrary> lib, int frames, unsigned seed) {
+	NSError *e = nil; std::mt19937 rng(seed); auto R = [&](unsigned n) { return (unsigned)(rng() % n); };
+	id<MTLRenderPipelineState> ps[3]; NSString *fs[3] = {@"f_solid", @"f_image", @"f_image2"}; MTLRenderPipelineDescriptor *rp = [MTLRenderPipelineDescriptor new]; rp.vertexFunction = [lib newFunctionWithName:@"v_quad"]; rp.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+	for (int i = 0; i < 3; i++) { rp.fragmentFunction = [lib newFunctionWithName:fs[i]]; ps[i] = [d newRenderPipelineStateWithDescriptor:rp error:&e]; if (!ps[i]) return 1; }
+	MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:64 height:64 mipmapped:NO]; td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+	NSMutableArray<id<MTLTexture>> *t = [NSMutableArray array]; for (int i = 0; i < 12; i++) [t addObject:[d newTextureWithDescriptor:td]];
+	NSMutableArray<id<MTLBuffer>> *b = [NSMutableArray array]; for (int i = 0; i < 9; i++) [b addObject:[d newBufferWithLength:i == 8 ? 4096 : 65536 options:MTLResourceStorageModeShared]];
+	id<MTLSamplerState> smp = [d newSamplerStateWithDescriptor:[MTLSamplerDescriptor new]]; id<MTLCommandQueue> q = [d newCommandQueue]; rg_draw_hook = check;
+	for (int n = 0; n < frames; n++) @autoreleasepool {
+		id<MTLCommandBuffer> cb = [q commandBuffer];
+		for (unsigned pass = 0, passes = 1 + R(4); pass < passes; pass++) {
+			MTLRenderPassDescriptor *pd = [MTLRenderPassDescriptor renderPassDescriptor]; pd.colorAttachments[0].texture = t[R(4)]; pd.colorAttachments[0].loadAction = MTLLoadActionLoad; pd.colorAttachments[0].storeAction = MTLStoreActionStore;
+			id<MTLRenderCommandEncoder> r = [cb renderCommandEncoderWithDescriptor:pd]; [r setFragmentSamplerState:smp atIndex:0]; Want w = {}; w.shader = -1;
+			auto set = [&](bool frag, int index, Slot &s, bool first) {
+				const unsigned how = R(8); const uint64_t off = 4 * R(R(3) ? 64 * 16 : 16000) & (R(3) ? ~15ull : ~3ull);
+				if (how < 2) { std::vector<uint8_t> x(64 + 16 * R(5)); for (auto &y : x) y = rng(); if (frag) [r setFragmentBytes:x.data() length:x.size() atIndex:index]; else [r setVertexBytes:x.data() length:x.size() atIndex:index]; s = {-1, 0, x}; }
+				else if (how < 4 && !first && s.buffer >= 0) { if (frag) [r setFragmentBufferOffset:off atIndex:index]; else [r setVertexBufferOffset:off atIndex:index]; s.offset = off; }
+				else { const int k = R(8); if (frag) [r setFragmentBuffer:b[k] offset:off atIndex:index]; else [r setVertexBuffer:b[k] offset:off atIndex:index]; s = {k, off, {}}; } };
+			auto tex = [&](int i) { w.tex[i] = 4 + R(8); [r setFragmentTexture:t[w.tex[i]] atIndex:i]; };
+			set(false, 0, w.v[0], true); set(false, 1, w.v[1], true); set(true, 0, w.f, true); tex(0); tex(1);
+			for (unsigned i = 0, draws = 1 + R(24); i < draws; i++) {
+				if (w.shader < 0 || !R(3)) { w.shader = R(3); [r setRenderPipelineState:ps[w.shader]]; }
+				if (!R(2)) set(false, 0, w.v[0], false); if (!R(3)) set(false, 1, w.v[1], false); if (!R(2)) set(true, 0, w.f, false); if (!R(3)) tex(R(2));
+				gWant.push_back(w);
+				if (R(2)) [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; else [r drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16 indexBuffer:b[8] indexBufferOffset:0];
+			}
+			[r endEncoding];
+		}
+		[cb commit]; if (!R(4)) [cb waitUntilCompleted]; if (cb.error) { printf("FAIL %s\n", cb.error.localizedDescription.UTF8String); return 1; }
+	}
+	id<MTLCommandBuffer> last = [q commandBuffer]; [last commit]; [last waitUntilCompleted]; rg_draw_hook = nullptr;
+	printf("fuzz seed %u: %llu draws checked, %zu never drawn, %llu wrong\n%s\n", seed, gChecked, gWant.size(), gWrong, gWrong || gWant.size() ? "FAIL" : "PASS"); return gWrong || gWant.size();
+}
 /* relish-plugin-smoke DIR bench [SECONDS]: what drawing costs the CPU, everything but the GPU: command buffers as Core Animation makes them (short passes,
  * another texture for nearly every draw, a pass's target read by a later one). Prints ns a draw; `sample` it for where they go. */
 #include <mach/mach_time.h>
@@ -111,6 +175,10 @@ int main(int argc, char **argv) {
 		dispatch_data_t data = dispatch_data_create(file.bytes, file.length, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
 		id<MTLLibrary> lib = [d newLibraryWithData:data error:&e];
 		NEED(lib.functionNames.count, "library, %lu functions", (unsigned long)lib.functionNames.count);
+		if (argc > 2 && !strcmp(argv[2], "fuzz")) {
+			NSData *bf = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:@"bench.metallib"]];
+			return fuzz(d, [d newLibraryWithData:dispatch_data_create(bf.bytes, bf.length, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT) error:&e], argc > 3 ? atoi(argv[3]) : 300, argc > 4 ? atoi(argv[4]) : 1);
+		}
 		if (argc > 2 && !strcmp(argv[2], "bench")) {
 			NSData *bf = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:@"bench.metallib"]];
 			return bench(d, [d newLibraryWithData:dispatch_data_create(bf.bytes, bf.length, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT) error:&e], argc > 3 ? atof(argv[3]) : 3);

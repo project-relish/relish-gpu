@@ -16,6 +16,7 @@
 #include "relish_gallium.c"
 #include <fcntl.h>
 #include <signal.h>
+#include <ctype.h>
 #include <sys/wait.h>
 #include "nir_run.h"
 
@@ -559,6 +560,174 @@ run_pixels(rg_device *dev, const char *job)
    fclose(o);
 }
 
+/* relish-offline kernels JOB ...: kernels.m's jobs; NAME.ours: the buffers after, or NAME.why */
+static void
+run_kernels(rg_device *dev, const char *job)
+{
+   char name[1200], out[1300], line[70000], lib_path[1100], fn_name[600], why[400] = "";
+   snprintf(name, sizeof(name), "%s", job);
+   *strrchr(name, '.') = 0;
+   FILE *f = fopen(job, "r");
+   if (!f || !fgets(lib_path, sizeof(lib_path), f) || !fgets(fn_name, sizeof(fn_name), f))
+      return;
+   lib_path[strcspn(lib_path, "\n")] = fn_name[strcspn(fn_name, "\n")] = 0;
+   int at[31], n = 0;
+   while (n < 31 && fgets(line, sizeof(line), f))
+      at[n++] = atoi(line);
+   size_t size = 0, insize = 0;
+   void *mem = ralloc_context(NULL);
+   struct air_metallib lib;
+   const struct air_metallib_function *fn = NULL;
+   const char *err = NULL;
+   uint8_t *d = rg_air_read_all(lib_path, &size);
+   snprintf(out, sizeof(out), "%s.in", name);
+   uint8_t *in = rg_air_read_all(out, &insize), *buf[31] = {0};
+   if (d && air_metallib_parse(mem, d, size, &lib, &err))
+      for (unsigned i = 0; i < lib.num_functions; i++)
+         if (!strcmp(lib.functions[i].name, fn_name))
+            fn = &lib.functions[i];
+   rg_air_kernel *k = NULL;
+   if (fn && in && insize == (size_t)n * 65536) {
+      const rg_air_stage_in st = {.bc = fn->bitcode, .size = fn->bitcode_size, .entry = fn->name};
+      k = rg_air_kernel_create(dev, &st, why, sizeof(why));
+   } else
+      snprintf(why, sizeof(why), "not found in the library");
+   if (k && k->info.ncb < 15) {
+      struct nir_run *r = calloc(1, sizeof(*r));
+      rg_air_cs_push push = {.size = {16, 1, 1}, .groups = {4, 1, 1}, .threads = {64, 1, 1}};
+      for (int i = 0; i < n; i++)
+         buf[at[i]] = in + i * 65536, push.address[at[i]] = 0x100000ull * (at[i] + 1);
+      for (uint32_t i = 0; i < k->info.ncb; i++)
+         r->ubo[i + 1] = buf[k->info.cb[i]], r->ubo_size[i + 1] = buf[k->info.cb[i]] ? 65536 : 0;
+      for (uint32_t i = 0; i < k->info.nsb; i++)
+         r->ssbo[i] = buf[k->info.sb[i]], r->ssbo_size[i] = buf[k->info.sb[i]] ? 65536 : 0;
+      r->ubo[0] = (uint8_t *)&push, r->ubo_size[0] = sizeof(push);
+      memcpy(r->size, push.size, 12);
+      nir_shader *run = nir_shader_clone(NULL, k->nir);
+      uint32_t begins[31];
+      for (int i = 0; i < 31; i++)
+         begins[i] = k->tg_base;
+      NIR_PASS(_, run, nir_shader_intrinsics_pass, rg_cs_threadgroup_at, nir_metadata_control_flow, begins);
+      if (getenv("KERNEL_NIR"))
+         nir_print_shader(run, stdout);
+      if (nir_run_grid(r, run, 64)) {
+         snprintf(out, sizeof(out), "%s.%s", name, getenv("NIR_BACKWARDS") ? "back" : "ours");
+         rg_air_write_file(out, in, insize, NULL, 0);
+         return;
+      }
+      snprintf(why, sizeof(why), "cannot run: %s", r->error);
+   }
+   snprintf(out, sizeof(out), "%s.why", name);
+   rg_air_write_file(out, why, strlen(why), NULL, 0);
+}
+
+/* relish-offline vertices JOB ...: pixels.py's jobs of vertex functions; results in JOB.ours: SET VERTEX NAME four words */
+static void
+run_vertices(rg_device *dev, const char *job)
+{
+   char out[1200], why[400] = "", *line = malloc(4000000), *w[8];
+   snprintf(out, sizeof(out), "%s.%s", job, getenv("PIXELS_WIDE") ? "wide" : "ours");
+   FILE *f = fopen(job, "r"), *o = fopen(out, "w");
+   struct rg_air_recipe rc;
+   uint32_t any[31];
+   if (!f || !o || !fgets(line, 4000000, f))
+      return;
+   line[strcspn(line, "\n")] = 0;
+   if (!rg_air_recipe_read(line + 7, bc_folder(line + 7), &rc))
+      return;
+   const uint32_t n = rg_air_recipe_any(&rc, any);
+   if (rg_air_prepare(dev, 1, &rc.st[0], &rc.st[1], any, n, why, sizeof(why)) != 1) {
+      fprintf(o, "refused %s\n", why);
+      fclose(o);
+      return;
+   }
+   nir_shader *vs = nir_shader_clone(NULL, rg_air_entries->out[0]);
+   if (getenv("PIXELS_WIDE")) {
+      NIR_PASS(_, vs, rg_air_widen_f16);
+      NIR_PASS(_, vs, nir_opt_constant_folding);
+   }
+   const struct rg_air_meta *m = &rg_air_entries->meta;
+   void *mem = ralloc_context(NULL);
+   struct air_to_nir_options opt;
+   rg_air_options(mem, &opt, rc.st[0].consts, rc.st[0].nconsts, rc.st[0].linked, rc.st[0].nlinked);
+   const uint8_t *bc = rc.st[0].bc;
+   size_t size = rc.st[0].size;
+   struct air_shader_info vi;
+   const char *err = NULL;
+   rg_air_unwrap(&bc, &size);
+   if (!air_to_nir(mem, bc, size, rc.st[0].entry, &opt, dev->screen->nir_options[MESA_SHADER_VERTEX], &vi, &err))
+      return;
+   struct nir_run *r = calloc(1, sizeof(*r));
+   uint32_t push[128] = {0}, bytes[31] = {0};
+   uint8_t *buf[31] = {0};
+   struct { int attr; char type[16]; } in[16];
+   int nin = 0, set = -1;
+   r->vertex = true;
+   r->size[0] = 1;
+   for (;;) {
+      const bool more = fgets(line, 4000000, f) != NULL;
+      int k = 0;
+      for (char *t = more ? strtok(line, " \n") : NULL; t && k < 8; t = strtok(NULL, " \n"))
+         w[k++] = t;
+      if (!more || !strcmp(w[0], "set")) {
+         for (int v = 0; set >= 0 && v < 4; v++) {
+            r->ubo[0] = (uint8_t *)push, r->ubo_size[0] = sizeof(push);
+            u_foreach_bit (i, m->cb[0])
+               r->ubo[i + 1] = buf[m->cb_from[0][i]], r->ubo_size[i + 1] = bytes[m->cb_from[0][i]];
+            u_foreach_bit (i, m->sb[0])
+               r->ssbo[i] = buf[i], r->ssbo_size[i] = bytes[i];
+            memset(r->vary, 0, sizeof(r->vary));
+            r->number[0] = v, r->number[1] = set & 1;
+            for (int i = 0; i < nin; i++) {
+               const uint8_t *p = buf[29] + (v * 16 + i) * 16;
+               const char *t = in[i].type;
+               const int comps = isdigit(t[strlen(t) - 1]) ? t[strlen(t) - 1] - '0' : 1;
+               for (int c = 0; c < 4 && in[i].attr >= 0; c++) {
+                  uint32_t x = 0;
+                  if (c >= comps)
+                     x = 0;
+                  else if (!strncmp(t, "half", 4))
+                     x = fui(_mesa_half_to_float(((const uint16_t *)p)[c]));
+                  else if (strstr(t, "short"))
+                     x = t[0] == 'u' ? ((const uint16_t *)p)[c] : (uint32_t)((const int16_t *)p)[c];
+                  else if (strstr(t, "char"))
+                     x = t[0] == 'u' ? p[c] : (uint32_t)((const int8_t *)p)[c];
+                  else
+                     x = ((const uint32_t *)p)[c];
+                  r->attr[in[i].attr & 31][c] = x;
+               }
+            }
+            if (!nir_run_grid(r, vs, 1)) {
+               fprintf(o, "cannot %s\n", r->error);
+               fclose(o);
+               return;
+            }
+#define PUT(name, slot) fprintf(o, "%d %d %s %08x %08x %08x %08x\n", set, v, name, r->vary[(slot) & 63][0], r->vary[(slot) & 63][1], r->vary[(slot) & 63][2], r->vary[(slot) & 63][3])
+            PUT("pos", VARYING_SLOT_POS);
+            for (unsigned i = 0; i < vi.num_varyings; i++)
+               if (vi.varyings[i].name)
+                  PUT(vi.varyings[i].name, vi.varyings[i].slot);
+         }
+         if (!more)
+            break;
+         set++;
+         nin = 0;
+      } else if (!strcmp(w[0], "input")) {
+         const bool attr = !strcmp(w[2], "attr");
+         in[nin].attr = attr ? atoi(w[3]) : -1;
+         snprintf(in[nin++].type, sizeof(in[0].type), "%s", w[attr ? 4 : 3]);
+      } else if (!strcmp(w[0], "buf")) {
+         const int i = atoi(w[1]);
+         bytes[i] = strlen(w[2]) / 2;
+         buf[i] = calloc(1, bytes[i] + 16);
+         for (uint32_t b = 0; b < bytes[i]; b++)
+            buf[i][b] = HEX(w[2][2 * b]) << 4 | HEX(w[2][2 * b + 1]);
+         bytes[i] = align(bytes[i], 16);
+      }
+   }
+   fclose(o);
+}
+
 #if RELISH_TESS
 #include "tess-cases.h"
 /* relish-offline tess METALLIB OUT: tess-cases.h's draws, each patch's control shader and one run of its domain shader (tests/tess.sh).
@@ -746,7 +915,8 @@ main(int argc, char **argv)
          list_recipe(argv[a]);
       return 0;
    }
-   if (a + 1 < argc && !strcmp(argv[a], "pixels")) {
+   if (a + 1 < argc && (!strcmp(argv[a], "pixels") || !strcmp(argv[a], "vertices") || !strcmp(argv[a], "kernels"))) {
+      const bool vertices = argv[a][0] == 'v', kernels = argv[a][0] == 'k';
       setenv("FD_DARWIN_SERVICE", "NativeAdrenoGpuPublished", 1);
       setenv("RELISH_NO_SHADER_CACHE", "1", 1);
       unsigned live = 0;
@@ -759,7 +929,7 @@ main(int argc, char **argv)
          if (fork() == 0) {
             alarm(60);
             rg_warming = true;
-            run_pixels(rg_device_create(), argv[a]);
+            (kernels ? run_kernels : vertices ? run_vertices : run_pixels)(rg_device_create(), argv[a]);
             fflush(NULL);
             _exit(0);
          }

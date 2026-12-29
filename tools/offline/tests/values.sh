@@ -13,7 +13,7 @@ t() {
 	echo "$n $a $b" >> "$W/runs.txt"
 }
 L="link cs effect linked.metallib"
-for k in ${VALUES:-hyperbolic hyperbolic_half three nulls far_buffer groups3 cas grid_indirect}; do t $k "cs values.metallib $k"; done
+for k in ${VALUES:-hyperbolic hyperbolic_half three nulls far_buffer groups3 cas grid_indirect convert_small small_ops returned}; do t $k "cs values.metallib $k"; done
 for k in linked linked_loop pointer; do
 	BL="link cs blend linked.metallib blend_over"
 	t $k-tint "cs values.metallib $k" "$BL" "$L effect_tint"

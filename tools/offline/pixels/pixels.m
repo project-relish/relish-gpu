@@ -8,6 +8,7 @@ static NSString *run(NSString *path, NSMutableString *out) {
 	MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new]; MTLFunctionConstantValues *k = [MTLFunctionConstantValues new]; id<MTLLibrary> vl = nil, fl = nil; NSString *fn = nil; id<MTLRenderPipelineState> ps = nil;
 	NSMutableDictionary<NSNumber *, id<MTLBuffer>> *bufs = [NSMutableDictionary new]; NSMutableDictionary<NSNumber *, id<MTLTexture>> *texs = [NSMutableDictionary new]; NSMutableArray<NSNumber *> *vary = [NSMutableArray new];
 	NSMutableIndexSet *smp = [NSMutableIndexSet new]; NSMutableDictionary<NSNumber *, NSNumber *> *outs = [NSMutableDictionary new]; int set = -1;
+	NSString *kn = nil; id<MTLComputePipelineState> cs = nil;
 	for (NSUInteger li = 1; li <= lines.count; li++) {
 		NSArray<NSString *> *w = li < lines.count ? [lines[li] componentsSeparatedByString:@" "] : @[@"set"]; NSString *c = w[0];
 		if ([c isEqual:@"vlib"]) { if (!(vl = [d newLibraryWithURL:[NSURL fileURLWithPath:w[1]] error:&e])) return [@"vertex library " stringByAppendingString:e.localizedDescription]; }
@@ -23,6 +24,16 @@ static NSString *run(NSString *path, NSMutableString *out) {
 			for (int l = 0; l < L; l++) { for (int y = 0; y < H; y++) for (int xx = 0; xx < W; xx++) for (int ch = 0; ch < 4; ch++) px[(y * W + xx) * 4 + ch] = f[ch] + xx * f[4 + ch] + y * f[8 + ch] + l * f[12 + ch];
 				BOOL three = t.textureType == MTLTextureType3D; [x replaceRegion:three ? MTLRegionMake3D(0, 0, l, W, H, 1) : MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 slice:three ? 0 : l withBytes:px bytesPerRow:W * 16 bytesPerImage:W * H * 16]; }
 			free(px); texs[@(w[1].intValue)] = x; }
+		else if ([c isEqual:@"klib"]) { kn = w[2]; if (!(fl = [d newLibraryWithURL:[NSURL fileURLWithPath:w[1]] error:&e])) return [@"library " stringByAppendingString:e.localizedDescription]; }
+		else if ([c isEqual:@"set"] && kn) { /* a vertex function's kernel: 4 threads, 32 vectors of output each */
+			if (!cs) { id<MTLFunction> f = [fl newFunctionWithName:kn constantValues:k error:&e]; if (!f) return [@"function " stringByAppendingString:e.localizedDescription]; if (!(cs = [d newComputePipelineStateWithFunction:f error:&e])) return [@"pipeline " stringByAppendingString:e.localizedDescription]; }
+			if (set >= 0) {
+				id<MTLBuffer> o = [d newBufferWithLength:4 * 32 * 16 options:0]; id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLComputeCommandEncoder> en = [cb computeCommandEncoder]; [en setComputePipelineState:cs];
+				for (NSNumber *b in bufs) [en setBuffer:bufs[b] offset:0 atIndex:b.intValue]; [en setBuffer:o offset:0 atIndex:30]; [en dispatchThreads:MTLSizeMake(4, 1, 1) threadsPerThreadgroup:MTLSizeMake(4, 1, 1)]; [en endEncoding]; [cb commit]; [cb waitUntilCompleted];
+				if (cb.error) return [@"run " stringByAppendingString:cb.error.localizedDescription]; for (int i = 0; i < 2048; i++) [out appendFormat:@"%02x", ((uint8_t *)o.contents)[i]]; [out appendString:@"\n"];
+			}
+			set++;
+		}
 		else if ([c isEqual:@"set"]) {
 			if (!ps) {
 				p.vertexFunction = [vl newFunctionWithName:@"relish_vertex"]; id<MTLFunction> f = [fl newFunctionWithName:fn constantValues:k error:&e]; if (!f) return [@"function " stringByAppendingString:e.localizedDescription]; p.fragmentFunction = f;

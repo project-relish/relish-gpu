@@ -160,6 +160,111 @@ def jobs(work, listing):
     print(len(seen), 'functions with constants,', len(glob.glob(work + '/job/' + '?' * 16)), 'jobs,', len(sources), 'vertex functions,', len(bad), 'of them not made'); print(bad[:2] or ''); print('left out:', skipped)
     open(work + '/names.txt', 'w').writelines(f'{j}\t{n}\t{r[0][:8]}\n' for r, (j, n) in seen.items())
 
+def vertices(work, listing):
+    """a kernel around each recorded vertex function: what it is given comes from a buffer (29), all it returns goes to one (30); 4 vertices a set"""
+    os.makedirs(work + '/vjob', exist_ok=True); os.makedirs(work + '/vmod', exist_ok=True); seen = {}; mods = {}; skipped = {}; made = {}
+    tools = os.path.dirname(subprocess.run(['xcrun', '-sdk', 'macosx', '-f', 'metal'], capture_output=True, text=True).stdout.strip()) + '/'
+    for line in open(listing):
+        path, h, name, linked, consts, *_ = line.rstrip('\n').split('\t')
+        if (h, consts) in seen: continue
+        seen[h, consts] = 1
+        def no(why): skipped[why] = skipped.get(why, 0) + 1
+        if not os.path.exists(f'{work}/mod/{h}.ll'): no('module not made'); continue
+        if linked != '0': no('linked functions'); continue
+        ll = open(f'{work}/mod/{h}.ll').read(); mod = mods.get(h) or mods.setdefault(h, Module(f'{work}/mod/{h}.ll')); entry = mod.node(mod.named['air.vertex'][0])
+        m = re.match(r'(.*) \((.*)\)\* (@.*)$', entry[0])
+        if not m: no('a type not read'); continue
+        rt, ptypes, fn = m[1], split(m[2]), m[3]; outs, ins = mod.node(entry[1]), mod.node(entry[2]); why = None
+        fields = split(rt[2:-2]) if rt.startswith('<{') else split(rt[1:-1]) if rt.startswith('{') else [rt]
+        if len(fields) != len(outs) or len(ins) != len(ptypes): no('fields and metadata'); continue
+        given = {int(c.split(':')[0], 16): int(c.split(':')[1], 16) for c in consts.split(',') if c}; job = hashlib.md5((h + consts).encode()).hexdigest()[:16]
+        head = [f'recipe {path}', f'klib {work}/vmod/{h}.metallib relish_run']
+        for ref in mod.named.get('air.function_constants', []):
+            n = mod.node(ref); ty, idx = text(n[1]), num(n[3])
+            if idx in given and ty in TYPES:
+                if TYPES[ty][1] * TYPES[ty][2] > 8 and idx | 0x80000000 not in given: why = 'a recipe with half a constant'
+                b = struct.pack('<QQ', given[idx], given.get(idx | 0x80000000, 0)); head.append(f'const {idx} {TYPES[ty][0]} {b[:TYPES[ty][1] * TYPES[ty][2]].hex()}')
+        params, meta, calls, body, bufs, values = [], [], [], '', [], []
+        for i, ref in enumerate(ins):
+            n = mod.node(ref); ty = text(after(n, 'air.arg_type_name') or '') or ''; at = num(after(n, 'air.location_index') or '')
+            if has(n, 'air.buffer') and not has(n, 'air.indirect_buffer'):
+                k = len(params); params.append(f'{ptypes[i]} %b{i}'); meta.append('!{' + ', '.join([f'i32 {k}'] + n[1:]) + '}'); calls.append(f'{ptypes[i]} %b{i}')
+                bufs.append((at, num(after(n, 'air.buffer_size') or '') or 0, num(after(n, 'air.arg_type_size') or '') or 16, ty, mod.node(after(n, 'air.struct_type_info')) if has(n, 'air.struct_type_info') else None))
+            elif has(n, 'air.vertex_input') or has(n, 'air.vertex_id') or has(n, 'air.instance_id') or has(n, 'air.base_instance') or has(n, 'air.base_vertex') or has(n, 'air.amplification_id'):
+                if ty not in TYPES: why = 'an input of type ' + ty; break
+                j = len(values); values.append(('attr %d' % at if has(n, 'air.vertex_input') else 'vid' if has(n, 'air.vertex_id') else 'iid' if has(n, 'air.instance_id') else 'zero', ty))
+                body += f'  %o{j} = add i32 %base, {j}\n  %p{j} = getelementptr inbounds <4 x i32>, <4 x i32> addrspace(1)* %in, i32 %o{j}\n  %q{j} = bitcast <4 x i32> addrspace(1)* %p{j} to {ptypes[i]} addrspace(1)*\n  %v{j} = load {ptypes[i]}, {ptypes[i]} addrspace(1)* %q{j}, align 16\n'
+                calls.append(f'{ptypes[i]} %v{j}')
+            else: why = 'an input of a kind not made: ' + str([text(x) for x in n if text(x) and text(x).startswith('air.')][:2]); break
+        names = []
+        for ref in outs:
+            n = mod.node(ref); ty = text(after(n, 'air.arg_type_name') or '') or ''
+            if ty not in TYPES: why = why or 'an output of type ' + ty
+            names.append(('pos' if has(n, 'air.position') else text(after(n, 'air.vertex_output')) if has(n, 'air.vertex_output') else '-', ty, has(n, 'air.function_constant')))
+        if len(values) > 16 or len(fields) > 32: why = why or 'too many'
+        if why: no(why); continue
+        if h not in made:
+            body2 = f'  %r = call {rt} {fn}({", ".join(calls)})\n'
+            for j, f in enumerate(fields):
+                val = '%r' if len(fields) == 1 and not rt.startswith(('<{', '{')) else f'%f{j}'
+                if val != '%r': body2 += f'  %f{j} = extractvalue {rt} %r, {j}\n'
+                body2 += f'  %a{j} = add i32 %obase, {j}\n  %w{j} = getelementptr inbounds <4 x i32>, <4 x i32> addrspace(1)* %out, i32 %a{j}\n  %x{j} = bitcast <4 x i32> addrspace(1)* %w{j} to {f} addrspace(1)*\n  store {f} {val}, {f} addrspace(1)* %x{j}, align 16\n'
+            k = len(params); sig = [p.rsplit(' ', 1)[0] for p in params] + ['<4 x i32> addrspace(1)*', '<4 x i32> addrspace(1)*', 'i32']
+            t = re.sub(r'^!air\.vertex = .*$', '!air.kernel = !{!980000}', ll, flags=re.M)
+            t += f'\ndefine void @relish_run({", ".join(params + ["<4 x i32> addrspace(1)* %in", "<4 x i32> addrspace(1)* %out", "i32 %tid"])}) {{\n  %base = mul i32 %tid, 16\n  %obase = mul i32 %tid, 32\n{body}{body2}  ret void\n}}\n'
+            arg = lambda i, at, rw, nm: '!{i32 %d, !"air.buffer", !"air.location_index", i32 %d, i32 1, !"air.%s", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"uint4", !"air.arg_name", !"%s"}' % (i, at, rw, nm)
+            meta += [arg(k, 29, 'read', 'in'), arg(k + 1, 30, 'read_write', 'out'), '!{i32 %d, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}' % (k + 2)]
+            t += f'!980000 = !{{void ({", ".join(sig)})* @relish_run, !980001, !980002}}\n!980001 = !{{}}\n!980002 = !{{{", ".join("!%d" % (980010 + i) for i in range(len(meta)))}}}\n' + ''.join(f'!{980010 + i} = {x}\n' for i, x in enumerate(meta))
+            b = f'{work}/vmod/{h}'; open(b + '.ll', 'w').write(t); r = subprocess.run([tools + 'metal-as', b + '.ll', '-o', b + '.air'], capture_output=True, text=True); r2 = subprocess.run([tools + 'metallib', b + '.air', '-o', b + '.metallib'], capture_output=True, text=True); made[h] = (r.stderr + r2.stderr)[:200]
+            if made[h]: print(name, made[h])
+        if made[h]: no('kernel not made'); continue
+        rng = random.Random(job); lines = head + [f'field {j} {n} {t} {int(p)}' for j, (n, t, p) in enumerate(names)]
+        for k in range(SETS):
+            lines.append('set'); block = bytearray(4 * 16 * 16)
+            for v in range(4):
+                for j, (kind, ty) in enumerate(values):
+                    _, size, n, ch = TYPES[ty]; base = ty.rstrip('234')
+                    for c in range(n): scalar(block, (v * 16 + j) * 16 + c * size, base, ch, size, v if kind == 'vid' else k & 1 if kind == 'iid' else 0 if kind == 'zero' else value(rng, base, k))
+            lines += [f'input {j} {kind} {ty}' for j, (kind, ty) in enumerate(values)] + [f'buf 29 {block.hex()}']
+            for at, size, one, ty, info in bufs:
+                n = size or min(max(one * 16, 256), 8192); b = bytearray(n)
+                for e in range(0, n, max(one, 1)): fill(rng, k, b, e, one, ty, info, mod)
+                lines.append(f'buf {at} {b.hex()}')
+        open(f'{work}/vjob/{job}', 'w').write('\n'.join(lines) + '\n')
+    print(len(seen), 'vertex functions with constants,', len(glob.glob(work + '/vjob/' + '?' * 16)), 'jobs; left out:', skipped)
+
+def vcompare(work):
+    """JOB.metal: the kernel's output buffer a set, in hex. JOB.ours: SET VERTEX SLOT-NAME four words, 32-bit floats"""
+    rows = []; odd = {}; dropped = set()
+    for j in sorted(glob.glob(work + '/vjob/' + '?' * 16)):
+        head = open(j).read().split('\nset\n')[0].split('\n'); fields = [l.split()[1:] for l in head if l.startswith('field ')]; name = open(head[0].split()[1], 'rb') and j
+        a, b = (open(j + e).read().split('\n') if os.path.exists(j + e) else [''] for e in ('.metal', '.ours'))
+        bad = next((x for x in a + b if x.startswith(('refused', 'cannot'))), None if a[0] and b[0] else 'no result')
+        if bad: odd[bad[:110]] = odd.get(bad[:110], 0) + 1; continue
+        ours = {}; near = {}
+        for d, src in ((ours, b), (near, open(j + '.wide').read().split('\n') if os.path.exists(j + '.wide') else [])):
+            for l in src:
+                p = l.split()
+                if len(p) == 7: d[p[0], p[1], p[2]] = [struct.unpack('>f', bytes.fromhex(x))[0] for x in p[3:]]
+        off = {link for i, link, ty, pred in fields if pred == '1' and not any(any(v) for k, v in ours.items() if k[2] == link)}  # (behind a constant that is off: the pipeline has no such output)
+        dropped |= off; worst = (0, ''); n = 0
+        for s, l in enumerate(x for x in a if x):
+            buf = bytes.fromhex(l)
+            for v in range(4):
+                for i, link, ty, pred in fields:
+                    got = ours.get((str(s), str(v), link))
+                    if got is None or link == '-' or link in off: continue
+                    _, size, comps, ch = TYPES[ty]; x = struct.unpack_from('<%d%s' % (comps, ch), buf, (v * 32 + int(i)) * 16)
+                    for c in range(comps):
+                        n += 1; y = got[c] if ch in 'fe' else struct.unpack('<i', struct.pack('<f', got[c]))[0]; w = near.get((str(s), str(v), link), got)[c]
+                        if not math.isfinite(x[c]) and not math.isfinite(y): continue
+                        e = abs(x[c] - y) / max(1, abs(x[c]), abs(y)) if math.isfinite(x[c]) and math.isfinite(y) else 9
+                        if e > worst[0] and not abs(x[c] - w) <= 1e-3 * max(1, abs(w)): worst = (e, f'set {s} vertex {v} {link} {"xyzw"[c]}: Metal {x[c]:.6g}, ours {y:.6g}')
+        rows.append((worst[0], os.path.basename(j), n, worst[1]))
+    far = sorted([r for r in rows if r[0] > 4e-3], reverse=True); print(len(rows), 'vertex functions compared,', len(rows) - len(far), 'alike;', sum(r[2] for r in rows), 'numbers; outputs some pipelines switch off:', sorted(dropped)[:6])
+    for r in far[:25]: print(' ', *r)
+    for w, n in odd.items(): print(' ', n, w)
+
 def compare(work, only=None):
     good = bad = 0; odd = {}; rows = []; unsteady = []; f32 = lambda h: struct.unpack('>f', bytes.fromhex(h))[0]
     for j in sorted(glob.glob(work + '/job/' + '?' * 16)):
@@ -191,4 +296,4 @@ def compare(work, only=None):
     for r in far[:60]: print(f'  {r[0]:.3g} {r[1]} {r[2]} {r[3]}')
     for w, n in sorted(odd.items(), key=lambda x: -len(x[1])): print(' ', len(n), w, sorted(set(n))[:4])
 c, work, *rest = sys.argv[1:]
-modules(work, rest) if c == 'modules' else jobs(work, rest[0]) if c == 'jobs' else compare(work, *rest)
+modules(work, rest) if c == 'modules' else vertices(work, rest[0]) if c == 'vertices' else vcompare(work) if c == 'vcompare' else jobs(work, rest[0]) if c == 'jobs' else compare(work, *rest)

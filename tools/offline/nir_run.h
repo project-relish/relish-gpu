@@ -35,6 +35,8 @@ struct nir_run {
    nir_function_impl *impl;
    nir_const_value local_memory[1024][4];
    bool fragment, gone;
+   bool vertex; /* its attributes (32 bits each) by location, what it writes by slot, vertex and instance number */
+   uint32_t attr[32][4], number[2];
    uint32_t vary[64][4], color[8][4], held[8][4];
    uint8_t wrote[8];
    float at[4];
@@ -273,6 +275,31 @@ nr_intrinsic(struct nir_run *r, nir_intrinsic_instr *in)
          else if (nir_intrinsic_write_mask(in) & (1u << c))
             r->local_memory[at][c] = r->v[in->src[1].ssa->index][c];
       return true;
+   }
+   if (r->vertex) {
+      switch (in->intrinsic) {
+      case nir_intrinsic_load_input:
+         for (unsigned c = 0; c < d->num_components; c++) {
+            const uint32_t x = r->attr[(nir_intrinsic_io_semantics(in).location - VERT_ATTRIB_GENERIC0) & 31][(nir_intrinsic_component(in) + c) & 3];
+            r->v[d->index][c] = d->bit_size == 32 ? nir_const_value_for_raw_uint(x, 32) : nir_const_value_for_float(uif(x), d->bit_size);
+         }
+         return true;
+      case nir_intrinsic_load_vertex_id:
+      case nir_intrinsic_load_vertex_id_zero_base: r->v[d->index][0] = nir_const_value_for_raw_uint(r->number[0], d->bit_size); return true;
+      case nir_intrinsic_load_instance_id: r->v[d->index][0] = nir_const_value_for_raw_uint(r->number[1], d->bit_size); return true;
+      case nir_intrinsic_load_first_vertex:
+      case nir_intrinsic_load_base_vertex:
+      case nir_intrinsic_load_base_instance: r->v[d->index][0] = nir_const_value_for_raw_uint(0, d->bit_size); return true;
+      case nir_intrinsic_store_output: {
+         const unsigned loc = nir_intrinsic_io_semantics(in).location & 63;
+         for (unsigned c = 0; c < in->src[0].ssa->num_components; c++)
+            if (nir_intrinsic_write_mask(in) & (1u << c))
+               r->vary[loc][(nir_intrinsic_component(in) + c) & 3] = in->src[0].ssa->bit_size == 32 ? (uint32_t)nr_uint(r, in->src[0], c)
+                                                                       : fui((float)nir_const_value_as_float(r->v[in->src[0].ssa->index][c], in->src[0].ssa->bit_size));
+         return true;
+      }
+      default: break;
+      }
    }
    if (r->fragment) {
       const int did = nr_fragment(r, in);
@@ -519,7 +546,9 @@ nir_run_grid(struct nir_run *r, nir_shader *nir, uint32_t threads)
    r->constant = nir->constant_data;
    r->constant_size = nir->constant_data_size;
    bool ok = true;
-   for (uint32_t t = 0; t < threads && ok; t++) {
+   const bool backwards = getenv("NIR_BACKWARDS") != NULL; /* a result that changes with it depends on the order */
+   for (uint32_t i = 0; i < threads && ok; i++) {
+      const uint32_t t = backwards ? threads - 1 - i : i;
       r->group[0] = t / r->size[0];
       r->local[0] = t % r->size[0];
       r->jump = NR_NEXT;
