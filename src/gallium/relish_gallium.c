@@ -97,6 +97,7 @@ struct rg_device {
    driOptionCache driconf_info, driconf;
    /* Constant-buffer bytes (setBytes, push constants) live here: freedreno reads a user buffer when it emits the
     * dispatch, so the pointer it holds stays valid until the slot is set again. */
+   bool copy_run_alias; /* 431: this run of copies (rg_copy_run) had its rg_alias_flush */
    bool tess_bound; /* 416: the last pipeline bound was one of patches */
    uint8_t cbuf[5][RG_MAX_CBUF][RG_CBUF_BYTES] __attribute__((aligned(16)));
    /* which stages rg_set_* bind into (RG_STAGE_x): the compute encoder sets CS, a render encoder VS|FS */
@@ -743,12 +744,33 @@ rg_alias_flush(rg_device *dev, const char *why)
 }
 
 void
+rg_copy_run(rg_device *dev, bool on)
+{
+   struct fd_context *fctx = fd_context(dev->ctx);
+   fd_context_access_begin(fctx);
+   fctx->relish_copy_run = on;
+   dev->copy_run_alias = false;
+   if (!on && fctx->relish_copy_batch) {
+      fd_batch_flush(fctx->relish_copy_batch);
+      fd_batch_reference(&fctx->relish_copy_batch, NULL);
+   }
+   fd_context_access_end(fctx);
+}
+
+void
 rg_copy_buffer(rg_device *dev, rg_buffer *src, uint64_t src_offset, rg_buffer *dst, uint64_t dst_offset, uint64_t size)
 {
    if (!size)
       return;
-   if (src->aliased || dst->aliased)
+   /* in a run no draw can have come between, so once its batch is open nothing older is pending: only the copies, in order */
+   struct fd_context *fctx = fd_context(dev->ctx);
+   fd_context_access_begin(fctx);
+   const bool open = fctx->relish_copy_batch && !fctx->relish_copy_batch->flushed && dev->copy_run_alias;
+   fd_context_access_end(fctx);
+   if ((src->aliased || dst->aliased) && !open) {
       rg_alias_flush(dev, "buffer copy");
+      dev->copy_run_alias = true;
+   }
    struct pipe_box box;
    u_box_1d((int)src_offset, (int)size, &box);
    dev->ctx->resource_copy_region(dev->ctx, dst->res, 0, (unsigned)dst_offset, 0, 0, src->res, 0, &box);

@@ -2164,6 +2164,11 @@ pub struct BlitCommandEncoder<'a> {
 }
 
 impl BlitCommandEncoder<'_> {
+    /// The buffer copies between `true` and `false` go to the GPU together (431); nothing but them in between.
+    pub(crate) fn copy_run(&mut self, on: bool) {
+        unsafe { rg_copy_run(self.cb.dev.0.raw, on) }
+    }
+
     /// `copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:`
     pub fn copy_from_buffer(&mut self, src: &Buffer, src_offset: u64, dst: &Buffer, dst_offset: u64, size: u64) {
         if src_offset.checked_add(size).is_none_or(|e| e > src.0.length)

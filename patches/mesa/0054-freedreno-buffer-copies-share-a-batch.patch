@@ -1,0 +1,61 @@
+From: relish-gpu
+Subject: freedreno: consecutive buffer copies share one batch
+
+diff -ru a/src/gallium/drivers/freedreno/a6xx/fd6_blitter.cc b/src/gallium/drivers/freedreno/a6xx/fd6_blitter.cc
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_blitter.cc	2026-12-29 07:18:58.487003247 +0000
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_blitter.cc	2026-12-29 07:18:58.489003247 +0000
+@@ -1297,7 +1297,25 @@
+    fd6_validate_format(ctx, src, info->src.format);
+    fd6_validate_format(ctx, dst, info->dst.format);
+ 
+-   batch = fd_bc_alloc_batch(ctx, true);
++   /* relish-gpu (0054): each copy had a batch of its own: 64 KB of rings and a kernel submission. A game's thousands of small buffer
++    * copies filled its GPU address range before they were submitted (Dune, 2026-12-29). The copies of a run follow each other in one
++    * batch, each with the flushes and waits it had. */
++   const bool run = ctx->relish_copy_run && info->src.resource->target == PIPE_BUFFER &&
++                    info->dst.resource->target == PIPE_BUFFER;
++   batch = NULL;
++   if (run && ctx->relish_copy_batch) {
++      if (ctx->relish_copy_batch->flushed)
++         fd_batch_reference(&ctx->relish_copy_batch, NULL);
++      else
++         fd_batch_reference(&batch, ctx->relish_copy_batch);
++   }
++   if (!batch) {
++      batch = fd_bc_alloc_batch(ctx, true);
++      if (run) {
++         fd_batch_reference(&ctx->relish_copy_batch, batch);
++         ctx->relish_copies = 0;
++      }
++   }
+ 
+    fd_screen_lock(ctx->screen);
+ 
+@@ -1345,7 +1363,11 @@
+                           FD6_FLUSH_CACHE |
+                           FD6_WAIT_FOR_IDLE);
+ 
+-   fd_batch_flush(batch);
++   if (!run || ++ctx->relish_copies >= 256) {
++      fd_batch_flush(batch);
++      if (run)
++         fd_batch_reference(&ctx->relish_copy_batch, NULL);
++   }
+    fd_batch_reference(&batch, NULL);
+ 
+    /* Acc query state will have been dirtied by our fd_batch_update_queries, so
+diff -ru a/src/gallium/drivers/freedreno/freedreno_context.h b/src/gallium/drivers/freedreno/freedreno_context.h
+--- a/src/gallium/drivers/freedreno/freedreno_context.h	2026-12-29 07:18:58.486003247 +0000
++++ b/src/gallium/drivers/freedreno/freedreno_context.h	2026-12-29 07:18:58.489003247 +0000
+@@ -352,6 +352,11 @@
+     */
+    struct fd_batch *batch_nondraw dt;
+ 
++   /* relish-gpu (0054): a run of buffer copies (rg_copy_run) shares one batch */
++   struct fd_batch *relish_copy_batch dt;
++   unsigned relish_copies dt;
++   bool relish_copy_run dt;
++
+    /* NULL if there has been rendering since last flush.  Otherwise
+     * keeps a reference to the last fence so we can re-use it rather
+     * than having to flush no-op batch.

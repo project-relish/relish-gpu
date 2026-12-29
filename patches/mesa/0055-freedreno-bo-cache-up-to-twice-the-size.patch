@@ -1,0 +1,64 @@
+relish-gpu: the BO cache gives an idle buffer of up to twice the size asked (64 KB and more) before a new one is made, and the compositor
+keeps up to 512 MB of idle ones on a phone with more than 8 GB. No compiled shader changes.
+X-Relish-Cache-Id: same
+
+diff -ru a/src/freedreno/drm/freedreno_bo_cache.c b/src/freedreno/drm/freedreno_bo_cache.c
+--- a/src/freedreno/drm/freedreno_bo_cache.c	2026-12-29 07:02:55
++++ b/src/freedreno/drm/freedreno_bo_cache.c	2026-12-29 07:02:55
+@@ -6,6 +6,10 @@
+  *    Rob Clark <robclark@freedesktop.org>
+  */
+ 
++#include <stdlib.h>
++#include <string.h>
++#include <sys/types.h>
++#include <sys/sysctl.h>
+ #include "freedreno_drmif.h"
+ #include "freedreno_drm_perfetto.h"
+ #include "freedreno_priv.h"
+@@ -33,7 +37,24 @@
+ /* relish-gpu (0049): what the caches of this process hold, idle, and the most they may: 12 s (0041) of an animation whose
+  * full-screen textures have another size each frame came to gigabytes. */
+ int64_t fd_bo_cached_bytes;
+-#define RELISH_BO_CACHE_MAX (384ll << 20)
++/* relish-gpu (0055): the compositor 512 MB on a phone with more than 8 GB: at 384 it threw away what the next swipe asked for again */
++#define RELISH_BO_CACHE_MAX relish_bo_cache_max()
++static int64_t
++relish_bo_cache_max(void)
++{
++   static int64_t most;
++   int64_t m = p_atomic_read(&most);
++   if (!m) {
++      uint64_t memory = 0;
++      size_t n = sizeof(memory);
++      const char *name = getprogname();
++      m = 384ll << 20;
++      if (name && !strcmp(name, "backboardd") && sysctlbyname("hw.memsize", &memory, &n, NULL, 0) == 0 && memory > (9ull << 30))
++         m = 512ll << 20;
++      p_atomic_set(&most, m);
++   }
++   return m;
++}
+ 
+ static void
+ bo_remove_from_bucket(struct fd_bo_bucket *bucket, struct fd_bo *bo)
+@@ -314,6 +335,19 @@
+          if (bo) {
+             bucket = bucket + 2;
+             *size = bucket->size;
++         }
++      }
++      /* relish-gpu (0055): and up to twice the size for what is 64 KB and more: a new one costs Core Animation's thread 1.3 ms on average and
++       * up to 4.6 (memory wired, cleared and taken out of the caches), 130 times in 10 s of page swipes, while hundreds of MB lay idle one
++       * bucket further on (frametimes, 2026-12-29). The four buckets of a power of two are a quarter of it apart. */
++      if (!bo && bucket->size >= 65536) {
++         const uint32_t most = 2 * bucket->size;
++         for (struct fd_bo_bucket *b = bucket + 3; !bo && b < &cache->cache_bucket[cache->num_buckets] && b->size <= most; b++) {
++            bo = find_in_bucket(b, flags);
++            if (bo) {
++               bucket = b;
++               *size = b->size;
++            }
+          }
+       }
+       simple_mtx_unlock(&cache->lock);

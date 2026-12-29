@@ -396,8 +396,18 @@ darwin_bo_new(struct fd_device *dev, uint32_t size, uint32_t flags)
       iova = alloc_iova(dev, size);
    }
    if (!iova) {
+      /* 431: the idle buffers in the cache hold addresses too */
+      fd_bo_cache_cleanup(&dev->bo_cache, 0);
+      darwin_reap(dev, true);
+      iova = alloc_iova(dev, size);
+   }
+   if (!iova) {
       note_refused("GPU address range for a buffer", size, 0);
+#if RELISH_SPARE
+      return spare_take(dev, size);
+#else
       return NULL;
+#endif
    }
 
    struct NativeAdrenoAbiBoAlloc alloc = {.bytes = size, .align_log2 = 12, .contiguous = 0};

@@ -120,10 +120,41 @@ probe_selector(struct darwin_device *d)
    return false;
 }
 
+/* 432: frames promised (relish109's kernel, SweetFramePromise): the render server does not wait until its frame is put together; the
+ * display holds the swap until the driver says that the work is on the GPU's ring. One device: the first one opened. */
+static struct fd_device *frame_dev;
+uint64_t darwin_frame_promise(uint32_t surface, bool ask);
+void darwin_frame_kept(uint64_t ticket);
+
+uint64_t
+darwin_frame_promise(uint32_t surface, bool ask)
+{
+   static bool none;                 /* a kernel without it: not asked again */
+   struct fd_device *dev = p_atomic_read(&frame_dev);
+   uint64_t in = surface | (ask ? 1ull << 63 : 0), ticket = 0;
+   if (!dev || p_atomic_read(&none))
+      return 0;
+   if (darwin_call(dev, 21, &in, sizeof(in), &ticket, sizeof(ticket)) != KERN_SUCCESS) {
+      p_atomic_set(&none, true);
+      return 0;
+   }
+   return ticket;
+}
+
+void
+darwin_frame_kept(uint64_t ticket)
+{
+   struct fd_device *dev = p_atomic_read(&frame_dev);
+   if (dev && ticket)
+      darwin_call(dev, 22, &ticket, sizeof(ticket), NULL, 0);
+}
+
 static void
 darwin_device_destroy(struct fd_device *dev)
 {
    struct darwin_device *d = to_darwin_device(dev);
+   if (p_atomic_read(&frame_dev) == dev)
+      p_atomic_set(&frame_dev, NULL);
    if (stats)
       print_stats();
    darwin_reap(dev, true);
@@ -230,6 +261,8 @@ darwin_device_new(void)
    d->um = access("/var/local/relish-nmb-pool-first", F_OK) != 0;
    if (access("/var/local/relish-nmb-sync-submit", F_OK) != 0)
       util_queue_init(&dev->submit_queue, "relish-sq", 8, 1, 0, NULL);
+   if (!p_atomic_read(&frame_dev))
+      p_atomic_set(&frame_dev, dev);
    return dev;
 }
 

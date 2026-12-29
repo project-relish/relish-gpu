@@ -253,6 +253,8 @@ void rg_set_image(rg_device *dev, uint32_t index, rg_texture *tex, uint32_t leve
  * Ordered with dispatches on the same context by freedreno's resource tracking. */
 void rg_copy_buffer(rg_device *dev, rg_buffer *src, uint64_t src_offset, rg_buffer *dst, uint64_t dst_offset,
                     uint64_t size);
+/* The rg_copy_buffer calls between true and false go to the GPU together; nothing but copies in between. */
+void rg_copy_run(rg_device *dev, bool on);
 void rg_fill_buffer(rg_device *dev, rg_buffer *buf, uint64_t offset, uint64_t size, uint8_t value);
 
 /* ---- render (M5) ---- */

@@ -744,6 +744,24 @@ pub(crate) fn note(line: &str) {
     }
 }
 
+extern "C" {
+    fn darwin_frame_promise(surface: u32, ask: bool) -> u64;
+    fn darwin_frame_kept(ticket: u64);
+}
+
+/// 432: the render server's next swap may come before its work: a ticket when the kernel's display will hold it until
+/// nmb_frame_kept(ticket), 0 when the caller has to wait as before (another surface than those on the display, an older kernel). `ask`: no promise yet, 1 or 0.
+#[no_mangle]
+pub unsafe extern "C" fn nmb_frame_promise(surface: u32, ask: bool) -> u64 {
+    unsafe { darwin_frame_promise(surface, ask) }
+}
+
+/// 432: the promised work is in the kernel (or will never come).
+#[no_mangle]
+pub unsafe extern "C" fn nmb_frame_kept(ticket: u64) {
+    unsafe { darwin_frame_kept(ticket) }
+}
+
 /// Mesa's own reasons (patch 0016: an ir3 compile error), into the same log.
 #[no_mangle]
 pub unsafe extern "C" fn relish_note_c(line: *const c_char) {
@@ -4578,7 +4596,14 @@ fn replay_into(
             }
             Recorded::Blit(cmds) => {
                 let mut enc = cb.blit_command_encoder();
-                for c in &cmds {
+                let mut run = false;
+                for (i, c) in cmds.iter().enumerate() {
+                    let copies = matches!(c, BlitCmd::CopyBuffer(..))
+                        && (run || matches!(cmds.get(i + 1), Some(BlitCmd::CopyBuffer(..))));
+                    if copies != run {
+                        enc.copy_run(copies);
+                        run = copies;
+                    }
                     match c {
                         BlitCmd::CopyBuffer(s, so, d, dof, n) => enc.copy_from_buffer(s, *so, d, *dof, *n),
                         BlitCmd::Fill(b, start, end, v) => enc.fill_buffer(b, *start..*end, *v),
@@ -4612,6 +4637,9 @@ fn replay_into(
                         BlitCmd::Mipmaps(..) => "mipmaps",
                         BlitCmd::Compressed(..) => "copy compressed",
                     }));
+                }
+                if run {
+                    enc.copy_run(false);
                 }
                 enc.end_encoding();
                 phase(on, 6, &mut t);

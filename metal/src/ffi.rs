@@ -212,6 +212,7 @@ extern "C" {
     pub fn rg_dispatch(dev: *mut rg_device, groups: *const u32, block: *const u32);
 
     pub fn rg_copy_buffer(dev: *mut rg_device, src: *mut rg_buffer, src_offset: u64, dst: *mut rg_buffer, dst_offset: u64, size: u64);
+    pub fn rg_copy_run(dev: *mut rg_device, on: bool);
     pub fn rg_fill_buffer(dev: *mut rg_device, buf: *mut rg_buffer, offset: u64, size: u64, value: u8);
 
     pub fn rg_format_bytes(mtl_pixel_format: u32) -> u32;
