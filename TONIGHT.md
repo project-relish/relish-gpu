@@ -52,7 +52,10 @@ Every command starts in the `ProjectRelish` folder, unless it says otherwise. Wh
 15. **Updates in the app** (needs `server/relish-server` running here and paired): the helpers first, then the driver; a boot image only when 14 was good, and do not restart before it says "Written". Good: every one ends with its version shown. Else `--log` as in 13.
 16. **Sileo and tweaks, last.** Install Sileo, switch tweaks on, respring. Good: it comes back; a tweak that crashes SpringBoard four times in 15 minutes is left out by itself. By hand: `ssh -o HostName=PHONE_IP guac "touch /var/local/tweaks/safe"` and respring.
 
-## D. macOS on relish107
+## D. macOS on relish116 with driver 441 (2026-12-29)
+Steps 17 to 22 as written, with this changed: the kernel is relish116 (relish107's macOS work is in it), the driver is 441. Build it for macOS first, in `relish-gpu`:
+`(sh build-m4.sh && sh build-m5-plugin.sh && echo BUILD OK) 2>&1 | tee build-mac441.log | tail -5`. iOS restarts into the boot menu with `ssh -o HostName=PHONE_IP guac "/var/local/bin/relish-settingsd do restart"` (it has no `reboot`).
+Read in the code: the kernel gives macOS no frame promises (432), so WindowServer waits as before; the landscape change (436) and the game threads (437) are iOS only; the early hand-over (441) and the video fix (relish116) hold for macOS too.
 17. **Start macOS** with the driver it has: `ssh -o HostName=PHONE_IP guac reboot`, choose macOS. This judges the new way to the phone's own screen alone.
    `ssh -o HostName=PHONE_IP guacmac "sysctl kern.sweet_fb_panel_frames=0"`, move a window and the cursor for 20 s, then `ssh -o HostName=PHONE_IP guacmac "sysctl kern.sweet_fb_panel_frames"`
    Good: the picture is right and the right way up, "on", most frames "gpu" or "cursor only", "wrong" 0. "gave up: ..." means it went back to the CPU by itself: send the line. Look for a cursor that is cut, doubled or left behind, and sleep and wake once.

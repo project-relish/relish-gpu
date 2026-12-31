@@ -19,6 +19,7 @@
 #include <ctype.h>
 #include <sys/wait.h>
 #include "nir_run.h"
+#include "isa/ir3-isa.h"
 
 void
 relish_note_c(const char *line)
@@ -61,9 +62,12 @@ stats(char *out, size_t n, const char *tag, struct ir3_shader *sh, bool binning)
    }
    if (getenv("OFFLINE_DISASM")) {
       printf("== %s\n", tag);
-      struct ir3_compiler *c = sh->compiler;
-      (void)c;
-      ir3_shader_disasm(v, v->bin, stdout);
+      for (unsigned i = 0; i < v->num_sampler_prefetch; i++) /* fetched before the shader starts, not in the code */
+         printf("; prefetch: src %u, s#%u, t#%u -> %sr%u.%c, mask %x, cmd %u\n", v->sampler_prefetch[i].src, v->sampler_prefetch[i].samp_id, v->sampler_prefetch[i].tex_id,
+                v->sampler_prefetch[i].half_precision ? "h" : "", v->sampler_prefetch[i].dst >> 2, "xyzw"[v->sampler_prefetch[i].dst & 3], v->sampler_prefetch[i].wrmask, v->sampler_prefetch[i].tex_opc);
+      /* the code alone: ir3_shader_disasm wants the compiler's own form too, which is freed by now */
+      ir3_isa_disasm(v->bin, v->info.sizedwords * 4, stdout, &(struct isa_decode_options){.gpu_id = 640, .show_errors = true, .branch_labels = true});
+      fflush(stdout);
    }
 }
 

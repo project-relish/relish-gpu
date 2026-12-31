@@ -21,6 +21,7 @@ uber[0-9]*.txt
 ssbo[0-9]*.txt
 
 /*.txt
+!/LICENSE.txt
 *.log~
 out-*/
 .DS_Store

@@ -35,7 +35,15 @@ echo "== 8 what macOS says"
 log show --last 3m --style compact --predicate 'process == "WindowServer" OR (eventMessage CONTAINS[c] "metal" AND messageType >= error)' 2>/dev/null | grep -iE 'metal|gpu|display|error|fail|abort' | tail -30 | cut -c1-260
 echo "== 9 where WindowServer is"
 W=$(pgrep -x WindowServer | head -1); [ -z "$W" ] || { sample "$W" 1 -file /tmp/ws.txt >/dev/null 2>&1; sed -n '/Call graph/,/Total number/p' /tmp/ws.txt 2>/dev/null | head -45 | cut -c1-170; rm -f /tmp/ws.txt; }
+echo "== 10 the displays (relish119: the panel, and one for the dock's monitor)"
+for s in kern.sweet_pd kern.sweet_fb_dp_on kern.sweet_fb_dp_mode kern.sweet_fb_dp_want kern.sweet_try; do echo "$s: $(sysctl -n $s 2>&1 | head -4)"; done
+ioreg -l -w0 -r -c AppleCLCD 2>/dev/null | grep -vE 'Metal|IOGL' | cut -c1-900 | head -120
+echo "-- since the start"; dmesg 2>/dev/null | grep -aE 'SWEET (FB|HID)' | grep -avE ' 5s: |compose swap' | head -150 | cut -c1-260
+echo "-- dockd"; tail -15 /var/local/dp/dockd.log 2>/dev/null | cut -c1-240
+echo "== 11 reports of today: $(find /Library/Logs/DiagnosticReports /Users/*/Library/Logs/DiagnosticReports -type f -mtime -1 2>/dev/null | sed 's|.*/||' | sort | tail -30 | tr '\n' ' ')"
+f=$(ls -t /Library/Logs/DiagnosticReports/WindowServer* 2>/dev/null | head -1); [ -z "$f" ] || { echo "-- $f, whole"; head -c 200000 "$f"; echo; }
+echo "-- WindowServer and QuartzCore, since the start"; log show --last 15m --style compact --predicate 'process == "WindowServer"' 2>/dev/null | head -400 | cut -c1-400
 PHONE
 s=$?
-sed -n '/^== 1/,/^== 4/p; /^== 6/,/^== 7/p' "$O" | cut -c1-200 | head -60
+sed -n '/^== 1 /,/^== 4/p; /^== 6/,/^== 7/p; /^== 11/p' "$O" | cut -c1-200 | head -60
 echo "whole: $O ($(wc -l < "$O") lines, ssh $s)"

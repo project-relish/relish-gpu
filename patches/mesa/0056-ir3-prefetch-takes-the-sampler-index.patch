@@ -1,0 +1,18 @@
+ir3: a texture fetched before the shader starts gets its own sampler (relish 442)
+
+emit_tex's info.samp_idx, which only the sampler prefetch (SP_PS_INITIAL_TEX_LOAD_CMD) reads, was the texture's index. The
+two are nearly always equal in OpenGL; in Metal they are not: Core Animation's glass_background_cr_lph samples texture 4 with
+sampler 1, and the prefetch read sampler 4 of a list of two: whatever lay behind it in memory, usually another draw's texture
+descriptors. A width with bit 5 set there means "unnormalized coordinates": the glass's shape was read at its corner, empty.
+Not Project Relish's own: the same line is in upstream Mesa (85fda3b, 2026-06-30).
+--- a/src/freedreno/ir3/ir3_compiler_nir.c	2026-12-30 10:19:19
++++ b/src/freedreno/ir3/ir3_compiler_nir.c	2026-12-30 10:19:19
+@@ -3692,7 +3692,7 @@
+          sampler = ir3_COV(b, sampler, TYPE_U32, TYPE_U16);
+       } else {
+          sampler = create_immed_typed(b, tex->sampler_index, TYPE_U16);
+-         info.samp_idx = tex->texture_index;
++         info.samp_idx = tex->sampler_index;
+       }
+ 
+       info.samp_tex = ir3_collect(b, texture, sampler);
